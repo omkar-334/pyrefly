@@ -80,7 +80,7 @@ use vec1::vec1;
 
 use crate::ModuleInfo;
 use crate::alt::answers::Index;
-use crate::alt::answers::IndexedAttribute;
+use crate::alt::answers::IndexedAttributeReference;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::attr::AttrDefinition;
 use crate::alt::attr::AttrInfo;
@@ -2163,9 +2163,10 @@ impl<'a> Transaction<'a> {
     fn recorded_attribute_references(
         &self,
         handle: &Handle,
-        references_by_module: &SmallMap<ModulePath, Vec<(IndexedAttribute, TextRange)>>,
+        references_by_module: &SmallMap<ModulePath, Vec<IndexedAttributeReference>>,
         module: &Module,
         definition_range: TextRange,
+        options: ReferenceOptions,
     ) -> Vec<TextRange> {
         let Some(references) = references_by_module.get(module.path()) else {
             return Vec::new();
@@ -2180,12 +2181,16 @@ impl<'a> Transaction<'a> {
         let matches_definition = definition_matcher(module, definition_range);
         references
             .iter()
-            .filter(|(attribute, _)| {
-                attribute
-                    .current_range(&metadata)
-                    .is_some_and(|range| matches_definition(range, attribute.name.as_str()))
+            .filter(|reference| {
+                (reference.may_dispatch_to_override || !options.only_dispatching_references)
+                    && reference
+                        .attribute
+                        .current_range(&metadata)
+                        .is_some_and(|range| {
+                            matches_definition(range, reference.attribute.name.as_str())
+                        })
             })
-            .map(|(_, reference_range)| *reference_range)
+            .map(|reference| reference.range)
             .collect()
     }
 
@@ -5145,22 +5150,13 @@ impl<'a> Transaction<'a> {
                 references.extend(ranges.iter().copied());
             }
         }
-        let mut attribute_references = self.recorded_attribute_references(
+        references.extend(self.recorded_attribute_references(
             handle,
             &index.externally_defined_attribute_references,
             module,
             definition_range,
-        );
-        if options.only_dispatching_references {
-            let non_dispatching = self.recorded_attribute_references(
-                handle,
-                &index.non_dispatching_attribute_references,
-                module,
-                definition_range,
-            );
-            attribute_references.retain(|range| !non_dispatching.contains(range));
-        }
-        references.extend(attribute_references);
+            options,
+        ));
         Some(references)
     }
 
@@ -5361,6 +5357,7 @@ impl<'a> Transaction<'a> {
                 &definition_metadata,
                 definition_range,
                 module,
+                options,
             ));
         }
         // Only callable parameters need an AST scan for keyword arguments.
@@ -5373,10 +5370,7 @@ impl<'a> Transaction<'a> {
                 &definition_name,
             ));
         }
-        // Slot names and constructor keywords name the attribute without accessing it through a
-        // receiver, so they cannot dispatch to an override.
         if is_attribute
-            && !options.only_dispatching_references
             && let Some(index) = self
                 .get_solutions(handle)
                 .and_then(|solutions| solutions.get_index())
@@ -5389,6 +5383,7 @@ impl<'a> Transaction<'a> {
                     attribute_references,
                     module,
                     definition_range,
+                    options,
                 ));
             }
         }
@@ -5410,6 +5405,7 @@ impl<'a> Transaction<'a> {
         definition_metadata: &DefinitionMetadata,
         definition_range: TextRange,
         module: &Module,
+        options: ReferenceOptions,
     ) -> Vec<TextRange> {
         // `find_definition` identifies methods as `Attribute`, while callers that do not have
         // identifier context may conservatively use `VariableOrAttribute`.
@@ -5430,6 +5426,7 @@ impl<'a> Transaction<'a> {
             &index.lock().constructor_references,
             module,
             definition_range,
+            options,
         )
     }
 
