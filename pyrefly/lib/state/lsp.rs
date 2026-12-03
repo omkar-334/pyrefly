@@ -76,6 +76,7 @@ use vec1::vec1;
 
 use crate::ModuleInfo;
 use crate::alt::answers::Index;
+use crate::alt::answers::IndexedReference;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::attr::AttrDefinition;
 use crate::alt::attr::AttrInfo;
@@ -339,6 +340,11 @@ pub struct ReferenceOptions {
     /// Like constructor call sites, rename must set this to false, or it would rewrite the
     /// overridden member's references.
     pub include_overridden_references: bool,
+    /// Only include attribute accesses that may dispatch to an override of the definition in a
+    /// subclass. This leaves out `super().f()`, `Base.f(self)`, and receivers whose class
+    /// resolves the name to a different declaration. The search for an overridden member sets
+    /// it, because those accesses cannot reach the override.
+    pub only_dispatching_references: bool,
 }
 
 impl ReferenceOptions {
@@ -349,6 +355,7 @@ impl ReferenceOptions {
             include_interface_declaration: true,
             include_constructor_call_sites: true,
             include_overridden_references: true,
+            only_dispatching_references: false,
         }
     }
 
@@ -358,6 +365,7 @@ impl ReferenceOptions {
         Self {
             include_declaration: false,
             include_constructor_call_sites: false,
+            only_dispatching_references: true,
             ..self
         }
     }
@@ -370,6 +378,7 @@ impl ReferenceOptions {
             include_interface_declaration: true,
             include_constructor_call_sites: false,
             include_overridden_references: false,
+            only_dispatching_references: false,
         }
     }
 }
@@ -394,17 +403,21 @@ fn definition_matcher(
 /// The references in `references_by_module` that point at the definition at `definition_range`
 /// in `module`. Both `Index` reference maps are keyed and shaped alike, so they share this scan.
 fn recorded_references(
-    references_by_module: &SmallMap<ModulePath, Vec<(TextRange, TextRange)>>,
+    references_by_module: &SmallMap<ModulePath, Vec<IndexedReference>>,
     module: &Module,
     definition_range: TextRange,
+    options: ReferenceOptions,
 ) -> Vec<TextRange> {
     let matches_definition = definition_matcher(module, definition_range);
     references_by_module
         .get(module.path())
         .into_iter()
         .flatten()
-        .filter(|(def_range, _)| matches_definition(*def_range, module.code_at(*def_range)))
-        .map(|(_, ref_range)| *ref_range)
+        .filter(|reference| {
+            matches_definition(reference.definition, module.code_at(reference.definition))
+                && (reference.may_dispatch_to_override || !options.only_dispatching_references)
+        })
+        .map(|reference| reference.reference)
         .collect()
 }
 
@@ -4604,6 +4617,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         definition_range: TextRange,
         module: &Module,
+        options: ReferenceOptions,
     ) -> Option<Vec<TextRange>> {
         let index = self.get_solutions(handle)?.get_index()?;
         let index = index.lock();
@@ -4630,6 +4644,7 @@ impl<'a> Transaction<'a> {
             &index.externally_defined_attribute_references,
             module,
             definition_range,
+            options,
         ));
         Some(references)
     }
@@ -4640,13 +4655,14 @@ impl<'a> Transaction<'a> {
         definition_metadata: &DefinitionMetadata,
         definition_name: &Name,
         definition_range: TextRange,
-        include_declaration: bool,
+        options: ReferenceOptions,
     ) -> Option<Vec<TextRange>> {
         let mut references = match definition_metadata {
             DefinitionMetadata::Attribute => self.local_attribute_references_from_local_definition(
                 handle,
                 definition_range,
                 definition_name,
+                options,
             ),
             DefinitionMetadata::Module => Vec::new(),
             DefinitionMetadata::Variable(_) => self
@@ -4661,6 +4677,7 @@ impl<'a> Transaction<'a> {
                     handle,
                     definition_range,
                     definition_name,
+                    options,
                 ),
                 self.local_variable_references_from_local_definition(
                     handle,
@@ -4709,7 +4726,7 @@ impl<'a> Transaction<'a> {
                 }
             }
         }
-        if include_declaration {
+        if options.include_declaration {
             references.push(definition_range);
         }
         Some(references)
@@ -4727,14 +4744,19 @@ impl<'a> Transaction<'a> {
         let is_parameter_definition =
             definition_metadata.symbol_kind() == Some(SymbolKind::Parameter);
         let mut references = if handle.path() != module.path() {
-            self.local_references_from_external_definition(handle, definition_range, module)?
+            self.local_references_from_external_definition(
+                handle,
+                definition_range,
+                module,
+                options,
+            )?
         } else {
             self.local_references_from_local_definition(
                 handle,
                 &definition_metadata,
                 &definition_name,
                 definition_range,
-                options.include_declaration,
+                options,
             )?
         };
         // Constructor call sites are indexed separately because the AST scan for
@@ -4745,6 +4767,7 @@ impl<'a> Transaction<'a> {
                 &definition_metadata,
                 definition_range,
                 module,
+                options,
             ));
         }
         // Only callable parameters can be referenced by keyword arguments. Attributes, modules,
@@ -4769,6 +4792,7 @@ impl<'a> Transaction<'a> {
         definition_metadata: &DefinitionMetadata,
         definition_range: TextRange,
         module: &Module,
+        options: ReferenceOptions,
     ) -> Vec<TextRange> {
         // `find_definition` identifies methods as `Attribute`, while callers that do not have
         // identifier context may conservatively use `VariableOrAttribute`.
@@ -4788,6 +4812,7 @@ impl<'a> Transaction<'a> {
             &index.lock().constructor_references,
             module,
             definition_range,
+            options,
         )
     }
 
@@ -4796,6 +4821,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         definition_range: TextRange,
         expected_name: &Name,
+        options: ReferenceOptions,
     ) -> Vec<TextRange> {
         // We first find all the attributes of the form `<expr>.<expected_name>`.
         // These are candidates for the references of `definition`.
@@ -4822,22 +4848,26 @@ impl<'a> Transaction<'a> {
                 if let Some(answers) = self.get_answers(handle)
                     && let Some(base_type) = answers.get_type_trace(attribute.value.range())
                 {
-                    for AttrInfo {
-                        name,
-                        ty: _,
-                        is_deprecated: _,
-                        definition,
-                        is_reexport: _,
-                        is_from_object: _,
-                    } in solver.completions(base_type, Some(expected_name), false, false)
+                    for (
+                        AttrInfo {
+                            name,
+                            ty: _,
+                            is_deprecated: _,
+                            definition,
+                            is_reexport: _,
+                            is_from_object: _,
+                        },
+                        may_dispatch_to_override,
+                    ) in solver.completions_with_dispatch(base_type, expected_name)
                     {
-                        if let Some((TextRangeWithModule { module, range }, _)) = self
-                            .resolve_attribute_definition(
-                                handle,
-                                &name,
-                                definition,
-                                FindPreference::default(),
-                            )
+                        if (may_dispatch_to_override || !options.only_dispatching_references)
+                            && let Some((TextRangeWithModule { module, range }, _)) = self
+                                .resolve_attribute_definition(
+                                    handle,
+                                    &name,
+                                    definition,
+                                    FindPreference::default(),
+                                )
                             && module.path() == module.path()
                             && range == definition_range
                         {

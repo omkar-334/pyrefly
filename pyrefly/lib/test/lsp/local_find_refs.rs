@@ -850,3 +850,120 @@ References:
         report.trim(),
     );
 }
+
+// `super().f()` and `Base.f(self)` are bound to `Base.f`, so they cannot reach `Child.f`.
+#[test]
+fn overridden_method_ignores_statically_bound_calls() {
+    let code = r#"
+class Base:
+    def f(self) -> None: ...
+
+class Child(Base):
+    def f(self) -> None:
+    #   ^
+        super().f()
+        Base.f(self)
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_global_test_report(state, handle, position)
+    });
+    assert_eq!(
+        r#"
+# main.py
+6 |     def f(self) -> None:
+            ^
+References:
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// The same, when the overridden method is defined in another module.
+#[test]
+fn overridden_method_ignores_statically_bound_calls_across_modules() {
+    let base = r#"
+class Base:
+    def f(self) -> None: ...
+"#;
+    let main = r#"
+from base import Base
+
+class Child(Base):
+    def f(self) -> None:
+    #   ^
+        super().f()
+        Base.f(self)
+"#;
+    let report = get_batched_lsp_operations_report(
+        &[("base", base), ("main", main)],
+        |state, handle, position| get_global_test_report(state, handle, position),
+    );
+    assert!(
+        report.contains("References:\n")
+            && !report.contains("super()")
+            && !report.contains("Base.f"),
+        "{report}"
+    );
+}
+
+// A receiver of a sibling class resolves `f` to its own override, so it cannot reach `Child.f`.
+// A receiver of the base class can.
+#[test]
+fn overridden_method_ignores_sibling_override_receivers() {
+    let code = r#"
+class Base:
+    def f(self) -> None: ...
+
+class Child(Base):
+    def f(self) -> None: ...
+    #   ^
+
+class Other(Base):
+    def f(self) -> None: ...
+
+def via_other(x: Other) -> None:
+    x.f()
+
+def via_base(x: Base) -> None:
+    x.f()
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_global_test_report(state, handle, position)
+    });
+    assert_eq!(
+        r#"
+# main.py
+6 |     def f(self) -> None: ...
+            ^
+References:
+16 |     x.f()
+           ^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// A union receiver may hold the base class, so the access counts.
+#[test]
+fn overridden_method_keeps_union_receivers_with_base() {
+    let code = r#"
+class Base:
+    def f(self) -> None: ...
+
+class Child(Base):
+    def f(self) -> None: ...
+    #   ^
+
+class Other(Base):
+    def f(self) -> None: ...
+
+def via_union(x: Base | Other) -> None:
+    x.f()
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_global_test_report(state, handle, position)
+    });
+    assert!(report.contains("13 |     x.f()"), "{report}");
+}

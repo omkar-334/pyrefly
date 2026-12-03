@@ -99,17 +99,29 @@ pub struct Index {
     /// A map from (import specifier (ModuleName), imported symbol (Name)) to all references to it
     /// in the current module.
     pub renamed_imports: SmallMap<(ModuleName, Name), Vec<TextRange>>,
-    /// A map from (attribute definition module) to a list of pairs of
-    /// (range of attribute definition in the definition, range of reference in the current module).
-    pub externally_defined_attribute_references: SmallMap<ModulePath, Vec<(TextRange, TextRange)>>,
-    /// A map from (constructor definition module) to a list of pairs of
-    /// (range of the constructor definition, range of the call site in the current module).
-    /// The call-site range spells the class name, not the definition's own name, so these are
+    /// A map from (attribute definition module) to the references in the current module to
+    /// attributes defined there.
+    pub externally_defined_attribute_references: SmallMap<ModulePath, Vec<IndexedReference>>,
+    /// A map from (constructor definition module) to the implicit constructor call sites in the
+    /// current module. The call-site range spells the class name, not the definition's own name, so these are
     /// gated behind `ReferenceOptions::include_constructor_call_sites`.
-    pub constructor_references: SmallMap<ModulePath, Vec<(TextRange, TextRange)>>,
+    pub constructor_references: SmallMap<ModulePath, Vec<IndexedReference>>,
     /// A map from (child method range) to a list of parent method definitions (ModulePath, parent method range).
     /// This is used to find reimplementations when doing find-references on parent methods.
     pub parent_methods_map: SmallMap<TextRange, Vec<(ModulePath, TextRange)>>,
+}
+
+/// An attribute reference recorded in the index.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexedReference {
+    /// The range of the attribute definition that the reference resolves to.
+    pub definition: TextRange,
+    /// The range of the reference in the current module.
+    pub reference: TextRange,
+    /// Whether the access may dispatch to an override of the definition in a subclass.
+    /// False for statically bound accesses such as `super().f()` and `Base.f(self)`, and for
+    /// definitions that a closer class in the receiver's MRO shadows.
+    pub may_dispatch_to_override: bool,
 }
 
 /// How the source text at a reference range relates to the attribute it resolves to.
@@ -1772,14 +1784,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         reference_kind: AttributeReferenceKind,
     ) {
         if let Some(index) = &self.current().index {
-            for AttrInfo {
-                name: _,
-                ty: _,
-                is_deprecated: _,
-                definition,
-                is_reexport: _,
-                is_from_object: _,
-            } in self.completions(base.clone(), Some(attribute_name), false, false)
+            for (
+                AttrInfo {
+                    name: _,
+                    ty: _,
+                    is_deprecated: _,
+                    definition,
+                    is_reexport: _,
+                    is_from_object: _,
+                },
+                may_dispatch_to_override,
+            ) in self.completions_with_dispatch(base.clone(), attribute_name)
             {
                 match definition {
                     AttrDefinition::FullyResolved {
@@ -1792,7 +1807,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .constructor_references
                             .entry(cls.module_path().dupe())
                             .or_default()
-                            .push((range, attribute_reference_range)),
+                            .push(IndexedReference {
+                                definition: range,
+                                reference: attribute_reference_range,
+                                // A constructor call names the class it constructs.
+                                may_dispatch_to_override: false,
+                            }),
                         AttributeReferenceKind::Textual => {
                             // Textual references to an attribute defined in this module are
                             // recovered by scanning the AST for `<expr>.<name>`, so only
@@ -1803,7 +1823,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                     .externally_defined_attribute_references
                                     .entry(cls.module_path().dupe())
                                     .or_default()
-                                    .push((range, attribute_reference_range))
+                                    .push(IndexedReference {
+                                        definition: range,
+                                        reference: attribute_reference_range,
+                                        may_dispatch_to_override,
+                                    })
                             }
                         }
                     },
