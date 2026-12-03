@@ -6,6 +6,7 @@
  */
 
 use std::fmt;
+use std::mem;
 
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
@@ -31,6 +32,7 @@ use ruff_python_ast::ExprUnaryOp;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Number;
 use ruff_python_ast::UnaryOp;
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -43,6 +45,7 @@ use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::polars::PolarsMutationKind;
+use crate::binding::scope::FlowIdx;
 use crate::export::special::SpecialExport;
 use crate::module::module_info::ModuleInfo;
 use crate::types::facet::UnresolvedFacetChain;
@@ -68,6 +71,17 @@ pub enum AtomicNarrowOp {
     IsNot(Expr),
     Eq(Expr),
     NotEq(Expr),
+    /// Ordering comparisons. They narrow no types, but let a repeated test guard
+    /// initialization. Negating one gives its `Not` form rather than the opposite
+    /// comparison, because the two differ for values such as NaN.
+    Gt(Expr),
+    Gte(Expr),
+    Lt(Expr),
+    Lte(Expr),
+    NotGt(Expr),
+    NotGte(Expr),
+    NotLt(Expr),
+    NotLte(Expr),
     /// The source indicates whether this came from an isinstance() call (already validated)
     /// or a match pattern (needs validation during narrowing).
     IsInstance(Expr, NarrowSource),
@@ -99,6 +113,22 @@ pub enum AtomicNarrowOp {
     LenGte(Expr),
     LenLt(Expr),
     LenLte(Expr),
+    /// At least one subject element is `None`. Does not narrow when true.
+    AnyElementIsNone,
+    /// No element of the subject is `None`.
+    NoElementIsNone,
+    /// Narrow an original variable through an element of the evaluated match subject.
+    /// For `match (a, b):`, an anonymous binding `$S` stores the evaluated tuple.
+    /// Each case narrows `$S` with its pattern and exclusions from previous cases.
+    /// `MatchSubjectElement($S, 1)` narrows the original `b` to that case's `$S[1]` type.
+    /// The binding index identifies the narrowed `$S` for the current case.
+    MatchSubjectElement(Idx<Key>, usize),
+    /// The subject was just assigned by a walrus, and the key is that assignment's binding;
+    /// narrows the subject to the assigned type. A walrus in a later operand of a boolean
+    /// operation only runs when the earlier operands pass, so the flow merge after the
+    /// operation widens the name again. In a position where the whole test is known to have
+    /// passed, such as the body of `if u and (u := str(u)):`, this restores the assigned type.
+    WalrusValue(Idx<Key>),
     /// Narrowing for sequence pattern matching - confirms the subject is a sequence type
     IsSequence,
     /// Negation of IsSequence - confirms the subject is NOT a sequence type
@@ -146,6 +176,14 @@ impl NarrowOp {
                     | AtomicNarrowOp::IsNot(_)
                     | AtomicNarrowOp::Eq(_)
                     | AtomicNarrowOp::NotEq(_)
+                    | AtomicNarrowOp::Gt(_)
+                    | AtomicNarrowOp::Gte(_)
+                    | AtomicNarrowOp::Lt(_)
+                    | AtomicNarrowOp::Lte(_)
+                    | AtomicNarrowOp::NotGt(_)
+                    | AtomicNarrowOp::NotGte(_)
+                    | AtomicNarrowOp::NotLt(_)
+                    | AtomicNarrowOp::NotLte(_)
                     | AtomicNarrowOp::IsInstance(_, _)
                     | AtomicNarrowOp::IsNotInstance(_, _)
                     | AtomicNarrowOp::IsSubclass(_)
@@ -156,6 +194,8 @@ impl NarrowOp {
                     | AtomicNarrowOp::NotCall(_, _)
                     | AtomicNarrowOp::IsTruthy
                     | AtomicNarrowOp::IsFalsy
+                    | AtomicNarrowOp::MatchSubjectElement(_, _)
+                    | AtomicNarrowOp::WalrusValue(_)
                     | AtomicNarrowOp::Placeholder
             ),
             Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
@@ -171,6 +211,14 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
             AtomicNarrowOp::IsNot(expr) => write!(f, "IsNot({})", expr.display_with(ctx)),
             AtomicNarrowOp::Eq(expr) => write!(f, "Eq({})", expr.display_with(ctx)),
             AtomicNarrowOp::NotEq(expr) => write!(f, "NotEq({})", expr.display_with(ctx)),
+            AtomicNarrowOp::Gt(expr) => write!(f, "Gt({})", expr.display_with(ctx)),
+            AtomicNarrowOp::Gte(expr) => write!(f, "Gte({})", expr.display_with(ctx)),
+            AtomicNarrowOp::Lt(expr) => write!(f, "Lt({})", expr.display_with(ctx)),
+            AtomicNarrowOp::Lte(expr) => write!(f, "Lte({})", expr.display_with(ctx)),
+            AtomicNarrowOp::NotGt(expr) => write!(f, "NotGt({})", expr.display_with(ctx)),
+            AtomicNarrowOp::NotGte(expr) => write!(f, "NotGte({})", expr.display_with(ctx)),
+            AtomicNarrowOp::NotLt(expr) => write!(f, "NotLt({})", expr.display_with(ctx)),
+            AtomicNarrowOp::NotLte(expr) => write!(f, "NotLte({})", expr.display_with(ctx)),
             AtomicNarrowOp::IsInstance(expr, source) => {
                 let source_str = match source {
                     NarrowSource::Call => "Call",
@@ -213,16 +261,16 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
                 write!(f, "NotGetAttr({attr}, None)")
             }
             AtomicNarrowOp::TypeGuard(t, arguments) => {
-                write!(f, "TypeGuard({t}, {})", arguments.display_with(ctx))
+                write!(f, "TypeGuard({t:?}, {})", arguments.display_with(ctx))
             }
             AtomicNarrowOp::NotTypeGuard(t, arguments) => {
-                write!(f, "NotTypeGuard({t}, {})", arguments.display_with(ctx))
+                write!(f, "NotTypeGuard({t:?}, {})", arguments.display_with(ctx))
             }
             AtomicNarrowOp::TypeIs(t, arguments) => {
-                write!(f, "TypeIs({t}, {})", arguments.display_with(ctx))
+                write!(f, "TypeIs({t:?}, {})", arguments.display_with(ctx))
             }
             AtomicNarrowOp::NotTypeIs(t, arguments) => {
-                write!(f, "NotTypeIs({t}, {})", arguments.display_with(ctx))
+                write!(f, "NotTypeIs({t:?}, {})", arguments.display_with(ctx))
             }
             AtomicNarrowOp::TypeEq(expr) => write!(f, "TypeEq({})", expr.display_with(ctx)),
             AtomicNarrowOp::TypeNotEq(expr) => write!(f, "TypeNotEq({})", expr.display_with(ctx)),
@@ -237,6 +285,12 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
             AtomicNarrowOp::LenLt(expr) => write!(f, "LenLt({})", expr.display_with(ctx)),
             AtomicNarrowOp::LenLte(expr) => write!(f, "LenLte({})", expr.display_with(ctx)),
             AtomicNarrowOp::IsSequence => write!(f, "IsSequence"),
+            AtomicNarrowOp::AnyElementIsNone => write!(f, "AnyElementIsNone"),
+            AtomicNarrowOp::NoElementIsNone => write!(f, "NoElementIsNone"),
+            AtomicNarrowOp::MatchSubjectElement(subject, index) => {
+                write!(f, "MatchSubjectElement({subject:?}, {index})")
+            }
+            AtomicNarrowOp::WalrusValue(value) => write!(f, "WalrusValue({value:?})"),
             AtomicNarrowOp::IsNotSequence => write!(f, "IsNotSequence"),
             AtomicNarrowOp::IsMapping => write!(f, "IsMapping"),
             AtomicNarrowOp::IsNotMapping => write!(f, "IsNotMapping"),
@@ -306,6 +360,14 @@ impl AtomicNarrowOp {
             Self::IsNot(expr) => Some(format!("{subject} is not {}", snippet(expr.range())?)),
             Self::Eq(expr) => Some(format!("{subject} == {}", snippet(expr.range())?)),
             Self::NotEq(expr) => Some(format!("{subject} != {}", snippet(expr.range())?)),
+            Self::Gt(expr) => Some(format!("{subject} > {}", snippet(expr.range())?)),
+            Self::Gte(expr) => Some(format!("{subject} >= {}", snippet(expr.range())?)),
+            Self::Lt(expr) => Some(format!("{subject} < {}", snippet(expr.range())?)),
+            Self::Lte(expr) => Some(format!("{subject} <= {}", snippet(expr.range())?)),
+            Self::NotGt(expr) => Some(format!("not {subject} > {}", snippet(expr.range())?)),
+            Self::NotGte(expr) => Some(format!("not {subject} >= {}", snippet(expr.range())?)),
+            Self::NotLt(expr) => Some(format!("not {subject} < {}", snippet(expr.range())?)),
+            Self::NotLte(expr) => Some(format!("not {subject} <= {}", snippet(expr.range())?)),
             Self::IsInstance(expr, _) => {
                 Some(format!("isinstance({subject}, {})", snippet(expr.range())?))
             }
@@ -348,6 +410,8 @@ impl AtomicNarrowOp {
             Self::LenGte(expr) => Some(format!("len({subject}) >= {}", snippet(expr.range())?)),
             Self::LenLt(expr) => Some(format!("len({subject}) < {}", snippet(expr.range())?)),
             Self::LenLte(expr) => Some(format!("len({subject}) <= {}", snippet(expr.range())?)),
+            Self::AnyElementIsNone => Some(format!("any(x is None for x in {subject})")),
+            Self::NoElementIsNone => Some(format!("not any(x is None for x in {subject})")),
             Self::IsSequence => Some(format!("isinstance({subject}, Sequence)")),
             Self::IsNotSequence => Some(format!("not isinstance({subject}, Sequence)")),
             Self::IsMapping => Some(format!("isinstance({subject}, Mapping)")),
@@ -382,6 +446,8 @@ impl AtomicNarrowOp {
                 snippet(arguments.range()).unwrap_or_default()
             )),
             Self::Placeholder => None,
+            Self::MatchSubjectElement(_, _) => None,
+            Self::WalrusValue(_) => None,
             Self::ClassCoverageGate(_) | Self::ClassCoverageGateNeg(_) => None,
         }
     }
@@ -400,6 +466,14 @@ impl AtomicNarrowOp {
             Self::NotGetAttr(attr, default) => Self::GetAttr(attr.clone(), default.clone()),
             Self::Eq(v) => Self::NotEq(v.clone()),
             Self::NotEq(v) => Self::Eq(v.clone()),
+            Self::Gt(v) => Self::NotGt(v.clone()),
+            Self::NotGt(v) => Self::Gt(v.clone()),
+            Self::Gte(v) => Self::NotGte(v.clone()),
+            Self::NotGte(v) => Self::Gte(v.clone()),
+            Self::Lt(v) => Self::NotLt(v.clone()),
+            Self::NotLt(v) => Self::Lt(v.clone()),
+            Self::Lte(v) => Self::NotLte(v.clone()),
+            Self::NotLte(v) => Self::Lte(v.clone()),
             Self::In(v) => Self::NotIn(v.clone()),
             Self::NotIn(v) => Self::In(v.clone()),
             Self::HasKey(k) => Self::NotHasKey(k.clone()),
@@ -410,6 +484,8 @@ impl AtomicNarrowOp {
             Self::LenLte(v) => Self::LenGt(v.clone()),
             Self::LenLt(v) => Self::LenGte(v.clone()),
             Self::LenNotEq(v) => Self::LenEq(v.clone()),
+            Self::AnyElementIsNone => Self::NoElementIsNone,
+            Self::NoElementIsNone => Self::AnyElementIsNone,
             Self::IsSequence => Self::IsNotSequence,
             Self::IsNotSequence => Self::IsSequence,
             Self::IsMapping => Self::IsNotMapping,
@@ -426,6 +502,10 @@ impl AtomicNarrowOp {
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
             Self::Placeholder => Self::Placeholder,
+            // Element projections apply only within the current case.
+            Self::MatchSubjectElement(_, _) => Self::Placeholder,
+            // Whether the test passed or failed, an evaluated walrus has assigned its value.
+            Self::WalrusValue(value) => Self::WalrusValue(*value),
             Self::ClassCoverageGate(ks) => Self::ClassCoverageGateNeg(ks.clone()),
             Self::ClassCoverageGateNeg(ks) => Self::ClassCoverageGate(ks.clone()),
         }
@@ -549,6 +629,16 @@ impl NarrowOp {
     pub fn negate(&self) -> Self {
         match self {
             Self::Atomic(attr, op) => Self::Atomic(attr.clone(), op.negate()),
+            // A walrus assigns its value whether or not the test passes, so that fact stays
+            // in front of the negation; only the conditions on the value are negated.
+            Self::And(ops)
+                if let [
+                    fact @ Self::Atomic(None, AtomicNarrowOp::WalrusValue(_)),
+                    conditions @ ..,
+                ] = ops.as_slice() =>
+            {
+                Self::And(vec![fact.clone(), Self::And(conditions.to_vec()).negate()])
+            }
             Self::And(ops) => Self::Or(ops.map(|op| op.negate())),
             Self::Or(ops) => Self::And(ops.map(|op| op.negate())),
         }
@@ -770,6 +860,64 @@ impl NarrowOp {
 
 #[derive(Clone, Debug, Default)]
 pub struct NarrowOps(pub SmallMap<Name, (NarrowOp, TextRange)>);
+
+impl AtomicNarrowOp {
+    /// Whether both ops are the same truthiness test or the same comparison against a
+    /// literal, so that they agree while the tested name is not reassigned.
+    pub fn is_same_value_test(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::IsTruthy, Self::IsTruthy) | (Self::IsFalsy, Self::IsFalsy) => true,
+            (Self::Is(x), Self::Is(y))
+            | (Self::IsNot(x), Self::IsNot(y))
+            | (Self::Eq(x), Self::Eq(y))
+            | (Self::NotEq(x), Self::NotEq(y))
+            | (Self::Gt(x), Self::Gt(y))
+            | (Self::Gte(x), Self::Gte(y))
+            | (Self::Lt(x), Self::Lt(y))
+            | (Self::Lte(x), Self::Lte(y))
+            | (Self::NotGt(x), Self::NotGt(y))
+            | (Self::NotGte(x), Self::NotGte(y))
+            | (Self::NotLt(x), Self::NotLt(y))
+            | (Self::NotLte(x), Self::NotLte(y)) => {
+                matches!(
+                    x,
+                    Expr::NoneLiteral(_)
+                        | Expr::BooleanLiteral(_)
+                        | Expr::NumberLiteral(_)
+                        | Expr::StringLiteral(_)
+                        | Expr::BytesLiteral(_)
+                ) && ComparableExpr::from(x) == ComparableExpr::from(y)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl NarrowOp {
+    /// Whether this op guarantees the value test `test`.
+    pub fn implies(&self, test: &AtomicNarrowOp) -> bool {
+        match self {
+            Self::Atomic(None, op) => op.is_same_value_test(test),
+            Self::Atomic(Some(_), _) => false,
+            Self::And(ops) => ops.iter().any(|op| op.implies(test)),
+            Self::Or(ops) => !ops.is_empty() && ops.iter().all(|op| op.implies(test)),
+        }
+    }
+}
+
+impl NarrowOps {
+    /// The name and value test that these ops consist of, if they are a single value test.
+    pub fn as_value_test(&self) -> Option<(&Name, &AtomicNarrowOp)> {
+        if self.0.len() != 1 {
+            return None;
+        }
+        let (name, (NarrowOp::Atomic(None, op), _)) = self.0.iter().next()? else {
+            return None;
+        };
+        // A value test is the same test as itself.
+        op.is_same_value_test(op).then_some((name, op))
+    }
+}
 
 /// A canonical pair of distinct names that cannot both be `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1124,6 +1272,10 @@ impl NarrowOps {
                             }
                             (CmpOp::Eq, _) => AtomicNarrowOp::Eq(right.clone()),
                             (CmpOp::NotEq, _) => AtomicNarrowOp::NotEq(right.clone()),
+                            (CmpOp::Gt, None) => AtomicNarrowOp::Gt(right.clone()),
+                            (CmpOp::GtE, None) => AtomicNarrowOp::Gte(right.clone()),
+                            (CmpOp::Lt, None) => AtomicNarrowOp::Lt(right.clone()),
+                            (CmpOp::LtE, None) => AtomicNarrowOp::Lte(right.clone()),
                             (CmpOp::In, None) => {
                                 if let Expr::StringLiteral(ExprStringLiteral {
                                     value: key, ..
@@ -1230,8 +1382,10 @@ impl NarrowOps {
                     func,
                     arguments,
                 },
-            ) if builder.as_special_export(func) == Some(SpecialExport::Bool)
-                && arguments.args.len() == 1
+            ) if matches!(
+                builder.as_special_export(func),
+                Some(SpecialExport::Bool | SpecialExport::OperatorTruth)
+            ) && arguments.args.len() == 1
                 && arguments.keywords.is_empty() =>
             {
                 Self::from_single_narrow_op(
@@ -1239,6 +1393,16 @@ impl NarrowOps {
                     AtomicNarrowOp::IsTruthy,
                     test.range(),
                 )
+            }
+            Expr::Call(
+                test @ ExprCall {
+                    node_index: _,
+                    range_start: _,
+                    func,
+                    arguments,
+                },
+            ) if let Some((iterable, op)) = Self::element_none_check(builder, func, arguments) => {
+                Self::from_single_narrow_op(iterable, op, test.range())
             }
             Expr::Call(
                 test @ ExprCall {
@@ -1313,6 +1477,21 @@ impl NarrowOps {
                     AtomicNarrowOp::IsTruthy,
                     named.target.range(),
                 );
+                // Where this test is known to have passed, the target holds the assigned value,
+                // even if the walrus sits in a later operand of a boolean operation and the
+                // flow after the operation merges it with the earlier value of the name.
+                if let Expr::Name(name) = &*named.target
+                    && let Some(value) =
+                        builder.promised_idx(&Key::Definition(ShortIdentifier::expr_name(name)))
+                {
+                    for (op, _) in target_narrow.0.values_mut() {
+                        let is_truthy = mem::replace(
+                            op,
+                            NarrowOp::Atomic(None, AtomicNarrowOp::WalrusValue(value)),
+                        );
+                        op.and(is_truthy);
+                    }
+                }
                 let value_narrow =
                     Self::from_expr_helper(builder, Some(*named.value.clone()).as_ref(), seen);
                 // Merge the entries from the two `NarrowOps`
@@ -1359,6 +1538,42 @@ impl NarrowOps {
         }
     }
 
+    /// Matches `any(x is None for x in S)` and `all(x is not None for x in S)`, where the
+    /// callee is the builtin and the generator is single, unconditional and synchronous.
+    /// Returns `S` and the op describing the call being true.
+    fn element_none_check<'a>(
+        builder: &BindingsBuilder,
+        func: &Expr,
+        arguments: &'a Arguments,
+    ) -> Option<(&'a Expr, AtomicNarrowOp)> {
+        if !arguments.keywords.is_empty() {
+            return None;
+        }
+        let [Expr::Generator(generator)] = &*arguments.args else {
+            return None;
+        };
+        let [comprehension] = &*generator.generators else {
+            return None;
+        };
+        let Expr::Compare(ExprCompare { ops, operands, .. }) = &*generator.elt else {
+            return None;
+        };
+        let ([op], [Expr::Name(elt), Expr::NoneLiteral(_)], Expr::Name(target)) =
+            (&**ops, &**operands, &comprehension.target)
+        else {
+            return None;
+        };
+        if elt.id != target.id || !comprehension.ifs.is_empty() || comprehension.is_async {
+            return None;
+        }
+        let op = match (builder.as_special_export(func)?, op) {
+            (SpecialExport::Any, CmpOp::Is) => AtomicNarrowOp::AnyElementIsNone,
+            (SpecialExport::All, CmpOp::IsNot) => AtomicNarrowOp::NoElementIsNone,
+            _ => return None,
+        };
+        Some((&comprehension.iter, op))
+    }
+
     fn get_original_binding<'a>(
         builder: &'a BindingsBuilder,
         name: &ExprName,
@@ -1386,6 +1601,14 @@ impl NarrowOps {
                 | AtomicNarrowOp::IsNot(..)
                 | AtomicNarrowOp::Eq(..)
                 | AtomicNarrowOp::NotEq(..)
+                | AtomicNarrowOp::Gt(..)
+                | AtomicNarrowOp::Gte(..)
+                | AtomicNarrowOp::Lt(..)
+                | AtomicNarrowOp::Lte(..)
+                | AtomicNarrowOp::NotGt(..)
+                | AtomicNarrowOp::NotGte(..)
+                | AtomicNarrowOp::NotLt(..)
+                | AtomicNarrowOp::NotLte(..)
                 // Technically the `__class__` attribute can be mutated, but code that does that
                 // probably isn't statically analyzable anyway.
                 | AtomicNarrowOp::IsInstance(..)
@@ -1401,6 +1624,10 @@ impl NarrowOps {
                 | AtomicNarrowOp::LenGte(..)
                 | AtomicNarrowOp::LenLt(..)
                 | AtomicNarrowOp::LenLte(..)
+                // Non-concrete union members are unchanged, and concrete tuple elements cannot
+                // become `None` without reassigning the subject.
+                | AtomicNarrowOp::AnyElementIsNone
+                | AtomicNarrowOp::NoElementIsNone
                 // This is technically unsafe, because it marks arbitrary TypeGuard/TypeIs results
                 // as still valid, but we need to allow this for `isinstance` and friends to work.
                 | AtomicNarrowOp::Call(..)
@@ -1415,9 +1642,11 @@ impl NarrowOps {
                     match builder.scopes.binding_idx_for_name(name) {
                         // Make sure the last definition of `name` is before the narrowing
                         // operation, so we know `name` hasn't been redefined post-narrowing.
-                        Some((idx, _)) => {
+                        Some((FlowIdx::Key(idx), _)) => {
                             builder.idx_to_key(idx).range().end() <= op_range.start()
                         }
+                        // The loop the narrow is in may redefine the name.
+                        Some((FlowIdx::LoopHead(_), _)) => false,
                         None => true,
                     }
                 }

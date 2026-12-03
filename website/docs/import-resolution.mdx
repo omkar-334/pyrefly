@@ -39,7 +39,16 @@ more information on the contents of the search path.
 4. Try to import from the site package path. See the
 [site package path section](#site-packages-path) for more information on the contents
 of the site package path.
-5. Return an import error.
+5. <Since version="1.5.0">If `--module-names` is given, look the module up in that file, a JSON object mapping file
+paths to module names, for files that a build system imports under a name their path doesn't
+give. When several files have the name, Pyrefly picks the one sharing the longest path prefix
+with the importing file. The listed files are also checked under these names. Because this
+comes after `typeshed` and the site package path, a file given a stdlib or installed module's
+name doesn't shadow that module.</Since>
+6. <Since version="1.1.0">If [`enable-fallback-search-path`](configuration.mdx#enable-fallback-search-path) is
+set, try to import relative to the directories containing the importing file, skipping
+directories that belong to a regular package. This is a last resort: it only applies when nothing above found a match, not even a namespace package.</Since>
+7. Return an import error.
 
 When searching for a match in one of the above groups, Pyrefly performs the following process
 over two passes, one looking for stub *packages*, and the other looking for source *packages*. See
@@ -120,6 +129,14 @@ resolve imports.
    See [Environment Autoconfiguration](configuration.mdx#environment-autoconfiguration)
    for more information on finding interpreters.
 
+A module found through the site package path is part of the importer's environment. When
+files use different configurations, as in the language server or `pyrefly check` with file
+arguments, the module's own configuration may have a different site package path. So may
+the default configuration, which a module outside any configuration uses. Pyrefly then
+resolves the module's imports through the importer's site package path, as Python does at
+runtime. See
+[IDE configuration selection](./IDE.mdx#configuration-selection) for an example.
+
 ## Stub Files vs Source Files
 
 A
@@ -137,8 +154,12 @@ example of this includes the popular library [`pandas`](https://github.com/panda
 and its stub package, [`pandas-stubs`](https://github.com/pandas-dev/pandas-stubs).
 
 When importing from a non-stubs package, Pyrefly loads typing information from
-imports by first searching for a relevant `-stubs` package, then by looking at
-the non-stubs package's `.pyi` files, then falls back to a `.py` file. See
+imports by first searching for a relevant `-shape-stubs` package, then a `-stubs`
+package, then the non-stubs package's `.pyi` files, and finally a `.py` file.
+<Since version="1.5.0">`-shape-stubs` packages are specific to Pyrefly and are ignored when
+[`use-shape-comments-and-stubs`](./configuration.mdx#use-shape-comments-and-stubs) is `false`.</Since>
+A stub directory only overrides modules it provides: a stub package without a top-level
+`__init__.pyi` does not hide the runtime package's `__init__.py`. See
 [Absolute Imports](#absolute-imports) for details on when non-stubs packages
 are allowed to be used for types, and how you can override that behavior.
 
@@ -159,16 +180,28 @@ are used.
                - Yes
                   Installed stubs are used.
                - No
-                  UntypedImport error.
+                  - Does the package ship a `py.typed` file?
+                     - Yes
+                        The installed package is used.
+                     - No
+                        UntypedImport error.
          - No
             MissingImport error.
    - No
       - Is the package installed?
          - Yes
-            Bundled stubs used.
+            - Does the package ship a `py.typed` file?
+               - Yes
+                  The installed package is used.
+               - No
+                  Bundled stubs used.
          - No
             MissingSourceForStubs error.
 ```
+
+A package that ships a `py.typed` file provides its own types, so following
+[PEP 561](https://peps.python.org/pep-0561/#type-checker-module-resolution-order),
+it takes priority over the bundled stubs, which may describe an older version of the package.
 
 ## Editable Installs
 
@@ -183,6 +216,10 @@ environment. However, since resolving module locations through an import hook
 operate without code execution. Consequently, when an editable install is configured to use import hooks, Pyrefly
 will be unable to automatically locate and analyze the corresponding source files, resulting in incomplete type checking and
 code analysis.
+
+A project installed in editable mode resolves its imports in the environment it is installed
+into, even if it has its own configuration and virtual environment. See
+[Site Packages Path](#site-packages-path).
 
 Setuptools build system uses import hooks by default for editable installations. To ensure compatibility between
 setuptools-based editable installs and Pyrefly, setuptools must be configured to use path-based `.pth` files instead.
@@ -220,3 +257,9 @@ It will only use import hooks if you set
 Pyrefly has a `dump-config` command that dumps the import-related config options it is using for
 each file it is checking. To use it, simply replace `check` with `dump-config` in your
 command-line invocation.
+
+<Since version="1.5.0">Pass `--full` to also print the remaining resolved configuration as TOML, including error
+severity overrides, path-scoped `sub-config` overrides, and any config keys Pyrefly did not
+recognize. Unset options and some settings at their default values are omitted. This is
+useful when a setting does not appear to take effect and you need to see the value Pyrefly
+actually resolved.</Since>

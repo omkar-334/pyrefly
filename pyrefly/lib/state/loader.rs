@@ -8,8 +8,11 @@
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Once;
 
+use anyhow::anyhow;
 use dupe::Dupe;
+use pyrefly_build::handle::SitePackagePath;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
@@ -21,8 +24,9 @@ use vec1::vec1;
 
 use crate::config::config::ConfigFile;
 use crate::config::config::ConfigSource;
-use crate::config::config::FallbackSearchPath;
 use crate::config::config::ImportLookupPathPart;
+use crate::config::finder::ConfigError;
+use crate::config::finder::ConfigFinder;
 use crate::error::context::ErrorContext;
 use crate::module::finder::DirEntryCache;
 use crate::module::finder::FindImportOptions;
@@ -48,6 +52,8 @@ pub enum FindError {
     /// a message to the user which will allow them to install the stubs for the package.
     /// The string will hold the name of the pip package that we will tell the user to install.
     UntypedImport(ModuleName, Arc<String>),
+    /// An installed library lacks type information, with no known stubs package to recommend.
+    UntypedImportNoStubs(ModuleName),
     /// This is the condition where we are using stubs but we do not have the source files
     MissingSourceForStubs(ModuleName),
 }
@@ -103,7 +109,7 @@ impl FindError {
                 None,
                 vec1![
                     format!(
-                        "Import `{module}` was resolved relative to the importing file because it was not found on the module search path"
+                        "Import `{module}` was resolved relative to the importing file because it was not found on the search path or the site package path"
                     ),
                     "Add the module to the search path/site package path, or use an explicit relative/fully qualified import"
                         .to_owned(),
@@ -138,6 +144,12 @@ impl FindError {
                 Some(Box::new(|| ErrorContext::ImportNotTyped(*source_package))),
                 vec1![format!("Hint: install the `{stubs_package}` package")],
             ),
+            Self::UntypedImportNoStubs(module) => (
+                None,
+                vec1![format!(
+                    "Module `{module}` has no type stubs or `py.typed` marker"
+                )],
+            ),
         }
     }
 
@@ -150,6 +162,7 @@ impl FindError {
             Self::MissingSource(..) => Some(ErrorKind::MissingSource),
             Self::MissingSourceForStubs(..) => Some(ErrorKind::MissingSourceForStubs),
             Self::UntypedImport(..) => Some(ErrorKind::UntypedImport),
+            Self::UntypedImportNoStubs(..) => Some(ErrorKind::UntypedImportNoStubs),
             Self::Ignored => None,
         }
     }
@@ -228,6 +241,8 @@ impl<T> FindingOrError<T> {
 #[derive(Debug)]
 pub struct LoaderFindCache {
     config: ArcId<ConfigFile>,
+    /// Report unresolved Django model modules once per import-resolution configuration.
+    django_model_modules_checked: Once,
     /// When true, all import resolution steps are origin-independent: no
     /// source_db, no sub_configs, and fallback_search_path is not
     /// DirectoryRelative. This lets us cache every module by ModuleName
@@ -255,6 +270,27 @@ pub struct LoaderFindCache {
 }
 
 impl LoaderFindCache {
+    /// A loader that resolves imports with `config`, but in the Python environment with
+    /// site-package path `site_package_path` rather than `config`'s own, if one is given.
+    pub fn new_in_environment(
+        config: &ArcId<ConfigFile>,
+        site_package_path: Option<SitePackagePath>,
+    ) -> Self {
+        let Some(site_package_path) = site_package_path else {
+            return Self::new(config.dupe());
+        };
+        // Clear the paths queried from the interpreter as well, so that `site_package_path()`
+        // is exactly `site_package_path`.
+        let mut config = ConfigFile::clone(config);
+        config.python_environment.site_package_path = Some(site_package_path.paths().to_vec());
+        config
+            .python_environment
+            .interpreter_site_package_path
+            .clear();
+        config.python_environment.interpreter_editable_path.clear();
+        Self::new(ArcId::new(config))
+    }
+
     pub fn new(config: ArcId<ConfigFile>) -> Self {
         // When no config feature uses origin, all import resolutions produce
         // the same result regardless of which file is importing. We can then
@@ -262,18 +298,42 @@ impl LoaderFindCache {
         // (112K files × thousands of modules) to just thousands.
         let is_origin_independent = config.source_db.is_none()
             && config.sub_configs.is_empty()
-            && !matches!(
-                config.fallback_search_path,
-                FallbackSearchPath::DirectoryRelative(_)
-            );
+            && !config.fallback_search_path.depends_on_importing_file();
         Self {
             config,
+            django_model_modules_checked: Once::new(),
             is_origin_independent,
             cache: Default::default(),
             executable_cache: Default::default(),
             replaced_source_cache: Default::default(),
             dir_cache: DirEntryCache::new(),
         }
+    }
+
+    pub fn check_django_model_modules(&self, config_finder: &ConfigFinder, origin: &ModulePath) {
+        self.django_model_modules_checked.call_once(|| {
+            let errors = self
+                .config
+                .django_model_modules
+                .iter()
+                .filter(|module| {
+                    self.find_import(**module, Some(origin), None)
+                        .finding()
+                        .is_none()
+                })
+                .map(|module| {
+                    let context = self
+                        .config
+                        .source
+                        .root_from_file()
+                        .map(|root| format!(" (config root `{}`)", root.display()))
+                        .unwrap_or_default();
+                    ConfigError::warn(anyhow!(
+                        "Cannot resolve module `{module}` listed in `django-model-modules`{context}"
+                    ))
+                });
+            config_finder.add_errors(errors.collect());
+        });
     }
 
     /// Find source for a configured replacement without changing other import lookups.
@@ -461,10 +521,7 @@ impl LoaderFindCache {
             .as_ref()
             .is_some_and(|source_db| !source_db.may_contain_module(module))
             && self.config.sub_configs.is_empty()
-            && !matches!(
-                self.config.fallback_search_path,
-                FallbackSearchPath::DirectoryRelative(_)
-            )
+            && !self.config.fallback_search_path.depends_on_importing_file()
     }
 
     #[allow(unused)] // will be used soon
@@ -572,6 +629,51 @@ mod tests {
         let other_first = new_loader();
         assert_eq!(find(&other_first, &other), bundled);
         assert_eq!(find(&other_first, &owner), bundled);
+    }
+
+    #[test]
+    fn test_use_shape_comments_and_stubs_bundled_cache() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        TestPath::setup_test_directory(
+            root,
+            vec![
+                TestPath::dir("six", vec![TestPath::file("__init__.py")]),
+                TestPath::dir("six-shape-stubs", vec![TestPath::file("__init__.pyi")]),
+            ],
+        );
+        let first = ModulePath::memory(root.join("first/main.py"));
+        let second = ModulePath::memory(root.join("second/main.py"));
+        for compatibility in [false, true] {
+            let mut config = ConfigFile::parse_config(&format!(
+                "use-shape-comments-and-stubs = {compatibility}\n\
+                 [[sub-config]]\n\
+                 matches = '**/second/**'\n",
+            ))
+            .unwrap();
+            config.python_environment.set_empty_to_default();
+            config.python_environment.site_package_path = Some(vec![root.to_path_buf()]);
+            config.disable_search_path_heuristics = true;
+            config.configure();
+            let config = ArcId::new(config);
+            for origins in [[&first, &second, &first], [&second, &first, &second]] {
+                let loader = LoaderFindCache::new(config.dupe());
+                for origin in origins {
+                    let path = loader
+                        .find_import(ModuleName::from_str("six"), Some(origin), None)
+                        .finding()
+                        .unwrap();
+                    if compatibility {
+                        assert_eq!(
+                            path,
+                            ModulePath::filesystem(root.join("six-shape-stubs/__init__.pyi"))
+                        );
+                    } else {
+                        assert!(path.is_bundled(), "opt-out must restore the bundled stub");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

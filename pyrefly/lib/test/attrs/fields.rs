@@ -543,6 +543,126 @@ class C:
 "#,
 );
 
+// attrs treats `converter=None` as no converter: https://github.com/pyrefly-org/pyrefly/issues/5283
+attrs_testcase!(
+    test_attrs_field_converter_none_init_param,
+    r#"
+from typing import reveal_type
+import attr
+from attrs import define, field
+
+NO_CONVERTER = None
+
+def to_int(s: str) -> int:
+    return int(s)
+
+@define
+class C:
+    a: int = field(converter=None)
+    b: int = attr.ib(converter=None)
+    c: int = field(converter=NO_CONVERTER)
+    d: int = field()
+    e: int = field(converter=to_int)
+
+reveal_type(C.__init__)  # E: revealed type: (self: C, a: int, b: int, c: int, d: int, e: str) -> None
+"#,
+);
+
+// attrs treats `converter=None` as no converter: https://github.com/pyrefly-org/pyrefly/issues/5283
+attrs_testcase!(
+    test_attrs_field_converter_none_default_type_check,
+    r#"
+import attr
+from attrs import define, field
+
+NO_CONVERTER = None
+
+def make_str() -> str: ...
+
+@define
+class C:
+    a: int = field(default="nope", converter=None)  # E: `Literal['nope']` is not assignable to `int`
+    b: int = attr.ib(default="nope", converter=None)  # E: `Literal['nope']` is not assignable to `int`
+    c: int = field(default="nope", converter=NO_CONVERTER)  # E: `Literal['nope']` is not assignable to `int`
+    d: int = field(default="nope")  # E: `Literal['nope']` is not assignable to `int`
+    f: int = field(factory=make_str, converter=None)  # E: `str` is not assignable to `int`
+"#,
+);
+
+// When the converter is `None` at runtime, attrs stores the value unconverted, so the `None`
+// member of a converter's type should contribute the field type: `x: str | int`.
+attrs_testcase!(
+    bug = "The `None` member of a converter's type makes the `__init__` param partly `Unknown`",
+    test_attrs_field_converter_or_none_init_param,
+    r#"
+from typing import Callable, reveal_type
+from attrs import define, field
+
+def pick() -> Callable[[str], int] | None: ...
+
+@define
+class C:
+    x: int = field(converter=pick())
+
+reveal_type(C.__init__)  # E: revealed type: (self: C, x: str | Unknown) -> None
+"#,
+);
+
+// attrs treats `converter=None` as no converter: https://github.com/pyrefly-org/pyrefly/issues/5283
+attrs_testcase!(
+    test_attrs_field_converter_none_decorators,
+    r#"
+from typing import reveal_type
+from attrs import define, field
+
+@define
+class C:
+    a: int = field(converter=None)
+    b: int = field(converter=None)  # E: Return type `str` of the `@b.default` method is not assignable to field `b` of type `int`
+
+    @a.converter
+    def _a(self, attribute, value: str) -> int:
+        return int(value)
+
+    @b.default
+    def _b(self) -> str:
+        return "nope"
+
+reveal_type(C.__init__)  # E: revealed type: (self: C, a: str, b: int = ...) -> None
+"#,
+);
+
+// attrs treats `converter=None` as no converter: https://github.com/pyrefly-org/pyrefly/issues/5283
+attrs_testcase!(
+    test_attrs_field_converter_none_attribute_assignment,
+    r#"
+from attrs import define, field
+
+@define
+class C:
+    a: int = field(converter=None)
+
+C(1).a = "nope"  # E: `Literal['nope']` is not assignable to attribute `a` with type `int`
+"#,
+);
+
+// The default check for attrs field specifiers runs even in a class that isn't an attrs class,
+// where no converter is stored, so it must look at the call's own `converter=` argument.
+attrs_testcase!(
+    test_attrs_field_default_with_converter_not_checked_outside_attrs_class,
+    r#"
+import attr
+from attrs import field
+
+def to_int(s: str) -> int:
+    return int(s)
+
+class C:
+    x: int = field(default="5", converter=to_int)
+    y: int = attr.ib(default="5", converter=to_int)
+"#,
+);
+
 // A `converter=` that is itself a type constructor (`converter=int`) is supported: the init
 // parameter accepts the constructor's input types while the attribute keeps the converted output
 // type, and an argument the constructor can't accept is rejected.
@@ -964,8 +1084,8 @@ class D(C, B):
 class D2(B, C):
     pass
 
-reveal_type(D.__init__)   # E: revealed type: (self: D, x: int, y: bool = ..., *, z: bool = ...) -> None
-reveal_type(D2.__init__)  # E: revealed type: (self: D2, x: int, y: bool = ..., *, z: bool = ...) -> None
+reveal_type(D.__init__)   # E: revealed type: (self: D, x: int, y: bool = True, *, z: bool = True) -> None
+reveal_type(D2.__init__)  # E: revealed type: (self: D2, x: int, y: bool = True, *, z: bool = True) -> None
 
 D(1)                     # OK
 D(1, y=False, z=False)   # OK
@@ -989,7 +1109,7 @@ class A:
 class B(A):
     x: int = field(default=5)
 
-reveal_type(B.__init__)  # E: revealed type: (self: B, y: bool = ..., x: int = ...) -> None
+reveal_type(B.__init__)  # E: revealed type: (self: B, y: bool = True, x: int = 5) -> None
 "#,
 );
 
@@ -1026,8 +1146,8 @@ class D(B, C):
 class D2(C, B):  # E: without a default may not follow
     pass
 
-reveal_type(D.__init__)   # E: revealed type: (self: D, y: int, x: int = ..., z: int = ...) -> None
-reveal_type(D2.__init__)  # E: revealed type: (self: D2, x: int = ..., z: int = ..., y: int) -> None
+reveal_type(D.__init__)   # E: revealed type: (self: D, y: int, x: int = 0, z: int = 0) -> None
+reveal_type(D2.__init__)  # E: revealed type: (self: D2, x: int = 0, z: int = 0, y: int) -> None
 D(1)  # OK
 "#,
 );
@@ -1122,7 +1242,7 @@ class C:
     a: int = field(default=attr.NOTHING)
     b: int = field(default=5)
 
-reveal_type(C.__init__)  # E: revealed type: (self: C, a: int, b: int = ...) -> None
+reveal_type(C.__init__)  # E: revealed type: (self: C, a: int, b: int = 5) -> None
 "#,
 );
 
@@ -1247,7 +1367,7 @@ class Base:
 class Sub(Base):
     y: str = field(default="a")
 
-reveal_type(Sub.__init__)  # E: revealed type: (self: Sub, x: int, y: str = ...) -> None
+reveal_type(Sub.__init__)  # E: revealed type: (self: Sub, x: int, y: str = 'a') -> None
 "#,
 );
 
@@ -2250,7 +2370,7 @@ import attr
 class A:
     x, y, z = attr.ib(), attr.ib(type=int), attr.ib(default=17)
 
-reveal_type(A.__init__)  # E: revealed type: (self: A, x: Any, y: int, z: int = ...) -> None
+reveal_type(A.__init__)  # E: revealed type: (self: A, x: Any, y: int, z: int = 17) -> None
 A(1, 2, 3)  # OK
 "#,
 );
@@ -2434,7 +2554,7 @@ x = "outer"
 class A:
     x, y = attr.ib(), attr.ib(default=x)
 
-reveal_type(A.__init__)  # E: revealed type: (self: A, x: Any, y: str = ...) -> None
+reveal_type(A.__init__)  # E: revealed type: (self: A, x: Any, y: str = 'outer') -> None
 "#,
 );
 

@@ -48,7 +48,7 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use serde::Serialize;
 
-use crate::error::error::Error as TypeError;
+use crate::error::error::ReportedError;
 use crate::module::bundled::BundledStub;
 use crate::module::third_party::get_bundled_third_party;
 use crate::module::typeshed::typeshed;
@@ -88,6 +88,7 @@ use crate::report::pysa::step_logger::StepLogger;
 use crate::report::pysa::type_of_expression::export_type_of_expressions;
 use crate::report::pysa::types::PysaType;
 use crate::state::state::Transaction;
+use crate::types::env::TypeEnv;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum PysaFormat {
@@ -129,7 +130,7 @@ pub struct PysaProjectFile {
     pub typing_mapping_class_refs: Vec<ClassRef>,
 }
 
-/// Format of the file `definitions/my.module:id.json` containing all definitions
+/// Format of the file `definitions/id-my.module.json` containing all definitions
 #[derive(Debug, Clone, Serialize)]
 pub struct PysaModuleDefinitions {
     pub format_version: u32,
@@ -154,7 +155,7 @@ pub struct FunctionTypeOfExpressions {
     pub locations: HashMap<PysaLocation, LocalTypeId>,
 }
 
-/// Format of the file `type_of_expressions/my.module:id.json` containing type of expressions
+/// Format of the file `type_of_expressions/id-my.module.json` containing type of expressions
 #[derive(Debug, Clone, Serialize)]
 pub struct PysaModuleTypeOfExpressions {
     pub format_version: u32,
@@ -164,7 +165,7 @@ pub struct PysaModuleTypeOfExpressions {
     pub functions: HashMap<FunctionId, FunctionTypeOfExpressions>,
 }
 
-/// Format of the file `call_graphs/my.module:id.json` containing module call graphs
+/// Format of the file `call_graphs/id-my.module.json` containing module call graphs
 #[derive(Debug, Clone, Serialize)]
 pub struct PysaModuleCallGraphs {
     pub format_version: u32,
@@ -196,10 +197,10 @@ impl std::fmt::Debug for PysaSolutions {
 impl PysaSolutions {
     /// Build per-module intermediate information required by Pysa for its report step.
     /// This only depends on non-cross-module information, currently represented as `ModuleAnswersContext`.
-    pub fn build(context: &ModuleAnswersContext) -> Arc<Self> {
+    pub fn build(context: &ModuleAnswersContext, env: &dyn TypeEnv) -> Arc<Self> {
         let module_index = PysaModuleIndex::build(context);
         let global_variables = collect_global_variables_for_module(context);
-        let function_base_definitions = export_all_functions(context);
+        let function_base_definitions = export_all_functions(context, env);
         let is_test_module = is_test_module::is_test_module(context);
 
         Arc::new(Self {
@@ -210,6 +211,25 @@ impl PysaSolutions {
             is_test_module,
         })
     }
+}
+
+fn module_info_filename(handle: &Handle, module_id: ModuleId, extension: &str) -> Option<PathBuf> {
+    if matches!(handle.path().details(), ModulePathDetails::Namespace(_)) {
+        return None;
+    }
+    let module_name: String = handle
+        .module()
+        .as_str()
+        .chars()
+        .filter(|&c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        // Leave room for the ID and extension within a 255-byte filename.
+        .take(220)
+        .collect();
+    // Leading with the ID avoids reserved device names such as `NUL` on Windows.
+    Some(PathBuf::from(format!(
+        "{}-{module_name}.{extension}",
+        module_id.to_int(),
+    )))
 }
 
 /// Marker stored in `Transaction` to indicate that Pysa reporting is in progress.
@@ -262,24 +282,11 @@ impl PysaReporter {
     ///
     /// This can perform cross-module lookups using the `transaction` (wrapped in `PysaResolver`).
     pub fn report_module(&self, handle: &Handle, transaction: &Transaction) {
-        let info_filename = match handle.path().details() {
-            ModulePathDetails::Namespace(_) => None,
-            _ => Some(PathBuf::from(format!(
-                "{}:{}.{}",
-                String::from_iter(
-                    handle
-                        .module()
-                        .to_string()
-                        .chars()
-                        .filter(|c| c.is_ascii())
-                        .take(220)
-                ),
-                self.module_ids.get_from_handle(handle).to_int(),
-                self.file_extension()
-            ))),
-        };
-
-        if let Some(info_filename) = &info_filename {
+        if let Some(info_filename) = module_info_filename(
+            handle,
+            self.module_ids.get_from_handle(handle),
+            self.file_extension(),
+        ) {
             let resolver = PysaResolver::new(transaction, &self.module_ids, handle.dupe());
             let context = ModuleContext {
                 answers_context: ModuleAnswersContext::create(
@@ -296,7 +303,7 @@ impl PysaReporter {
             let module_definitions =
                 export_module_definitions(&context, &captured_variables, &reversed_override_graph);
             let writer = BufWriter::new(
-                File::create(self.definitions_directory.join(info_filename))
+                File::create(self.definitions_directory.join(&info_filename))
                     .expect("Failed to create definitions file"),
             );
             match self.format {
@@ -308,7 +315,7 @@ impl PysaReporter {
 
             let module_type_of_expressions = export_module_type_of_expressions(&context);
             let writer = BufWriter::new(
-                File::create(self.type_of_expressions_directory.join(info_filename))
+                File::create(self.type_of_expressions_directory.join(&info_filename))
                     .expect("Failed to create type_of_expressions file"),
             );
             match self.format {
@@ -424,33 +431,11 @@ fn build_module_mapping(
     let mut project_modules = HashMap::new();
     for handle in handles {
         let module_id = module_ids.get_from_handle(handle);
-        let failed_to_load = transaction
-            .get_load(handle)
-            .is_some_and(|load| load.module_info.contents().is_empty() && !load.errors.is_empty());
+        let failed_to_load = transaction.get_load(handle).is_some_and(|load| {
+            load.module_info.contents().is_empty() && !load.load_errors.is_empty()
+        });
 
-        // Path where we will store the information on the module.
-        let info_filename = match handle.path().details() {
-            ModulePathDetails::Namespace(_) => {
-                // Indicates a directory that contains a `__init__.py` file.
-                None
-            }
-            _ => {
-                Some(PathBuf::from(format!(
-                    "{}:{}.{}",
-                    // Filename must be less than 255 bytes
-                    String::from_iter(
-                        handle
-                            .module()
-                            .to_string()
-                            .chars()
-                            .filter(|c| c.is_ascii())
-                            .take(220)
-                    ),
-                    module_id.to_int(),
-                    file_extension
-                )))
-            }
-        };
+        let info_filename = module_info_filename(handle, module_id, file_extension);
 
         let module_name = handle.module();
         let module_path = handle.path();
@@ -480,7 +465,7 @@ fn build_module_mapping(
                         module_name,
                         source_path: absolutize_source_path(module_path.details()),
                         relative_source_path,
-                        info_filename: info_filename.clone(),
+                        info_filename,
                         is_test: transaction
                             .get_solutions(handle)
                             .expect("missing solutions")
@@ -561,7 +546,7 @@ pub struct PysaTypeErrorsFile {
 
 fn write_errors_file(
     results_directory: &Path,
-    errors: &[TypeError],
+    errors: &[impl ReportedError],
     format: PysaFormat,
 ) -> anyhow::Result<()> {
     let step = StepLogger::start("Exporting type errors", "Exported type errors");
@@ -570,6 +555,7 @@ fn write_errors_file(
         format_version: 1,
         errors: errors
             .iter()
+            .map(|error| error.error())
             .map(|error| PysaTypeError {
                 module_name: error.module().name(),
                 module_path: error.module().path().details().clone(),
@@ -605,7 +591,7 @@ pub fn write_project_file(
     pysa_reporter: &PysaReporter,
     transaction: &Transaction,
     project_handles: &[Handle],
-    errors: &[TypeError],
+    errors: &[impl ReportedError],
 ) -> anyhow::Result<()> {
     let results_directory = &pysa_reporter.pysa_directory;
 
@@ -646,25 +632,23 @@ pub fn write_project_file(
     let object_class_refs = builtin_modules
         .iter()
         .map(|handle| {
-            let stdlib = transaction.get_stdlib(handle);
-            let class = stdlib.object().class_object();
-            ClassRef {
-                module_id: pysa_reporter.module_ids.get_from_handle(handle),
-                class_id: ClassId::from_class(class),
-                class: class.clone(),
-            }
+            let env = transaction.type_env(handle);
+            ClassRef::new(
+                pysa_reporter.module_ids.get_from_handle(handle),
+                env.stdlib().object().class_object(),
+                &env,
+            )
         })
         .collect::<Vec<_>>();
     let dict_class_refs = builtin_modules
         .iter()
         .map(|handle| {
-            let stdlib = transaction.get_stdlib(handle);
-            let class = stdlib.dict_object();
-            ClassRef {
-                module_id: pysa_reporter.module_ids.get_from_handle(handle),
-                class_id: ClassId::from_class(class),
-                class: class.clone(),
-            }
+            let env = transaction.type_env(handle);
+            ClassRef::new(
+                pysa_reporter.module_ids.get_from_handle(handle),
+                env.stdlib().dict_object(),
+                &env,
+            )
         })
         .collect::<Vec<_>>();
     let typing_module_ids = typing_modules
@@ -674,13 +658,12 @@ pub fn write_project_file(
     let typing_mapping_class_refs = typing_modules
         .iter()
         .map(|handle| {
-            let stdlib = transaction.get_stdlib(handle);
-            let class = stdlib.mapping_object();
-            ClassRef {
-                module_id: pysa_reporter.module_ids.get_from_handle(handle),
-                class_id: ClassId::from_class(class),
-                class: class.clone(),
-            }
+            let env = transaction.type_env(handle);
+            ClassRef::new(
+                pysa_reporter.module_ids.get_from_handle(handle),
+                env.stdlib().mapping_object(),
+                &env,
+            )
         })
         .collect::<Vec<_>>();
 

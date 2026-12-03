@@ -25,6 +25,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::base::Preset;
+use crate::config::BaselineMatchingMode;
 use crate::config::ConfigFile;
 use crate::migration::mypy;
 use crate::migration::mypy::ini::parse_mypy_config;
@@ -102,16 +103,16 @@ pub fn find_and_migrate_in_memory(
         return Ok(None);
     };
     if path.file_name() == Some("pyrightconfig.json".as_ref()) {
-        let raw_file = fs_anyhow::read_to_string(&path)
-            .with_context(|| format!("While reading pyright config at {}", path.display()))?;
-        let pyr = PyrightConfig::parse(&raw_file)
-            .with_context(|| format!("While parsing pyright config at {}", path.display()))?;
-        Ok(Some((
-            // unlike with pyproject.toml we have no easy way to tell whether a pyrightconfig.json
-            // is supposed to be for pyright or basedpyright, so we just assume regular pyright
-            pyr.convert(),
-            MigratedFromKind::Pyright(MigratedConfigSource::DedicatedFile),
-        )))
+        let pyr = load_pyright_json(&path, MigrationSource::Auto)?;
+        let basedpyright = pyr.is_basedpyright;
+        let cfg = pyr.convert();
+        let source = MigratedConfigSource::DedicatedFile;
+        let kind = if basedpyright {
+            MigratedFromKind::BasedPyright(source, cfg.root.preset.unwrap_or(Preset::Default))
+        } else {
+            MigratedFromKind::Pyright(source)
+        };
+        Ok(Some((cfg, kind)))
     } else if path.file_name() == Some("mypy.ini".as_ref()) {
         let cfg = parse_mypy_config(&path)?;
         Ok(Some((
@@ -139,15 +140,19 @@ pub fn find_and_migrate_in_memory(
             // by `parse_pyproject_toml`, so the `Pyright` label is only ever
             // built for a file that has `[tool.pyright]` on its own.
             (false, true, _) => Ok(Some((
-                pyright::parse_pyproject_toml(&raw_file).with_context(ctx)?,
+                pyright::parse_pyproject_toml(&raw_file)
+                    .with_context(ctx)?
+                    .convert(),
                 MigratedFromKind::Pyright(MigratedConfigSource::PyprojectToml),
             ))),
             (false, false, true) => {
-                let cfg = pyright::parse_pyproject_toml(&raw_file).with_context(ctx)?;
+                let cfg = pyright::parse_pyproject_toml(&raw_file)
+                    .with_context(ctx)?
+                    .convert();
                 // basedpyright's default type checking mode migrates to the
                 // `all` preset, while an explicit mode pins no preset at all —
                 // which is what `Preset::Default` means.
-                let preset = cfg.preset.unwrap_or(Preset::Default);
+                let preset = cfg.root.preset.unwrap_or(Preset::Default);
                 Ok(Some((
                     cfg,
                     MigratedFromKind::BasedPyright(MigratedConfigSource::PyprojectToml, preset),
@@ -178,7 +183,7 @@ fn find_upward_config(start: &Path, migrate_from: MigrationSource) -> Option<Pat
         MigrationSource::MyPy => {
             vec!["mypy.ini".into(), "pyproject.toml".into()]
         }
-        MigrationSource::Pyright => {
+        MigrationSource::Pyright | MigrationSource::BasedPyright => {
             vec!["pyrightconfig.json".into(), "pyproject.toml".into()]
         }
         MigrationSource::Auto => vec![
@@ -193,9 +198,7 @@ fn find_upward_config(start: &Path, migrate_from: MigrationSource) -> Option<Pat
 
 /// Which type checker config to migrate from.
 ///
-/// When set to a specific source (`MyPy` or `Pyright`), only that source is
-/// tried — there is no fallback. `Auto` (the default) tries mypy first, then
-/// pyright, preserving the historical behavior.
+/// An explicit source disables heuristic detection and fallback to other checkers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum MigrationSource {
     /// Automatically detect: try mypy first, then pyright.
@@ -205,17 +208,97 @@ pub enum MigrationSource {
     /// Migrate only from mypy configuration.
     #[value(name = "mypy")]
     MyPy,
-    /// Migrate only from pyright configuration.
+    /// Migrate only from upstream Pyright configuration.
     #[value(name = "pyright")]
     Pyright,
+    /// Migrate only from BasedPyright configuration.
+    #[value(name = "basedpyright")]
+    BasedPyright,
+}
+
+/// Relative path init writes when the user agrees to create a Pyrefly baseline.
+pub const PYREFLY_BASELINE_FILE: &str = "pyrefly_baseline.json";
+
+/// basedpyright's default baseline location, relative to the config directory.
+const BASEDPYRIGHT_BASELINE_FILE: &str = ".basedpyright/baseline.json";
+
+/// Where a migrated config was written, and whether a basedpyright baseline was found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MigrationResult {
+    /// Where the Pyrefly config was written, or would be written in a dry run.
+    pub config_path: PathBuf,
+    /// A basedpyright baseline file exists on disk. The Pyrefly `baseline` key is
+    /// not written here; init adds it only after the user agrees.
+    pub migrated_baseline: bool,
+}
+
+/// Load the config file shared by Pyright and BasedPyright.
+fn load_pyright_json(path: &Path, source: MigrationSource) -> anyhow::Result<PyrightConfig> {
+    let basedpyright = match source {
+        MigrationSource::Auto => None,
+        MigrationSource::Pyright => Some(false),
+        MigrationSource::BasedPyright => Some(true),
+        MigrationSource::MyPy => {
+            anyhow::bail!("Cannot migrate `{}` as mypy configuration", path.display())
+        }
+    };
+    let raw_file = fs_anyhow::read_to_string(path)
+        .with_context(|| format!("While reading Pyright config at {}", path.display()))?;
+    let mut config = PyrightConfig::parse_json(&raw_file, basedpyright)
+        .with_context(|| format!("While parsing Pyright config at {}", path.display()))?;
+    if source == MigrationSource::Auto && !config.is_basedpyright {
+        config.is_basedpyright = path
+            .parent()
+            .is_some_and(|dir| dir.join(BASEDPYRIGHT_BASELINE_FILE).is_file());
+    }
+    Ok(config)
+}
+
+/// `baselineFile` when set, otherwise basedpyright's default location.
+fn pyright_baseline_path(baseline_file: Option<PathBuf>) -> PathBuf {
+    baseline_file.unwrap_or_else(|| PathBuf::from(BASEDPYRIGHT_BASELINE_FILE))
+}
+
+/// Whether `baseline_file` exists under `config_dir`. `None` means the source
+/// config is not pyright or basedpyright, so there is nothing to look for.
+fn found_basedpyright_baseline(config_dir: &Path, baseline_file: Option<&Path>) -> bool {
+    let Some(relative) = baseline_file else {
+        return false;
+    };
+    let found = config_dir.join(relative);
+    if !found.is_file() {
+        return false;
+    }
+    info!("Found basedpyright baseline at {}", found.display());
+    true
+}
+
+/// Add `baseline = "pyrefly_baseline.json"` to a config file migration already wrote.
+/// Other settings in that file are left in place.
+pub fn write_pyrefly_baseline(config_path: &Path) -> anyhow::Result<()> {
+    let original = fs_anyhow::read_to_string(config_path)?;
+    let mut doc = original
+        .parse::<toml_edit::DocumentMut>()
+        .with_context(|| format!("Failed to parse `{}` as TOML", config_path.display()))?;
+    let table = if config_path.ends_with(ConfigFile::PYPROJECT_FILE_NAME) {
+        doc.get_mut("tool")
+            .and_then(|tool| tool.get_mut("pyrefly"))
+            .and_then(|pyrefly| pyrefly.as_table_mut())
+            .with_context(|| format!("`{}` has no [tool.pyrefly] section", config_path.display()))?
+    } else {
+        doc.as_table_mut()
+    };
+    table["baseline"] = toml_edit::value(PYREFLY_BASELINE_FILE);
+    fs_anyhow::write(config_path, doc.to_string())?;
+    Ok(())
 }
 
 /// Migrate the config file at a given location (pyproject, mypy, pyright etc), producing a new file.
 /// In some cases, e.g. pyproject, we will modify the original file in-place.
 ///
 /// When `dry_run` is true, no files are created or modified: the migrated config
-/// is computed and printed to the log, and the returned `PathBuf` is the path
-/// where the config *would* have been written.
+/// is computed and printed to the log, and `MigrationResult::config_path` is the
+/// path where the config *would* have been written.
 ///
 /// When `print_config` is true, the migrated config TOML is also written to
 /// stdout (independent of `dry_run`), so downstream tooling can capture it.
@@ -224,7 +307,7 @@ pub fn config_migration(
     migrate_from: MigrationSource,
     dry_run: bool,
     print_config: bool,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<MigrationResult> {
     // TODO: This code is written in a fairly weird style. Give it a nicer interface
     //       without bothering to refactor the internals just yet.
     Args {
@@ -258,49 +341,48 @@ impl Args {
     fn load_from_pyproject(
         original_config_path: &Path,
         migrate_from: MigrationSource,
-    ) -> anyhow::Result<ConfigFile> {
+    ) -> anyhow::Result<(ConfigFile, Option<PathBuf>)> {
         let raw_file = fs_anyhow::read_to_string(original_config_path)?;
         let parent = original_config_path.parent().unwrap().display();
 
         let try_mypy = || {
-            mypy::parse_pyproject_config(&raw_file).inspect(|_| {
-                info!("Migrating [tool.mypy] config from pyproject.toml in `{parent}`")
-            })
+            mypy::parse_pyproject_config(&raw_file)
+                .inspect(|_| {
+                    info!("Migrating [tool.mypy] config from pyproject.toml in `{parent}`")
+                })
+                .map(|config| (config, None))
         };
-        let try_pyright = || {
-            pyright::parse_pyproject_toml(&raw_file).inspect(|_| {
-                info!("Migrating [tool.pyright] config from pyproject.toml in `{parent}`")
-            })
-        };
-        let try_basedpyright = || {
-            pyright::parse_pyproject_toml(&raw_file).inspect(|_| {
-                info!("Migrating [tool.basedpyright] config from pyproject.toml in `{parent}`")
-            })
+        let try_pyright_family = |section| {
+            let pyr = match section {
+                Some(section) => pyright::parse_pyproject_section(&raw_file, section)?,
+                None => pyright::parse_pyproject_toml(&raw_file)?,
+            };
+            let tool = if pyr.is_basedpyright {
+                "basedpyright"
+            } else {
+                "pyright"
+            };
+            info!("Migrating [tool.{tool}] config from pyproject.toml in `{parent}`");
+            let baseline = (pyr.is_basedpyright || migrate_from == MigrationSource::Auto)
+                .then(|| pyright_baseline_path(pyr.baseline_file.clone()));
+            Ok((pyr.convert(), baseline))
         };
 
         match migrate_from {
             MigrationSource::MyPy => try_mypy(),
-            MigrationSource::Pyright => try_pyright(),
-            // Section presence (not parse success) picks the tool, so a
-            // malformed `[tool.mypy]` surfaces its own error instead of
-            // silently falling back to pyright. Kept in sync with
-            // `find_and_migrate_in_memory`.
+            MigrationSource::Pyright => try_pyright_family(Some("pyright")),
+            MigrationSource::BasedPyright => try_pyright_family(Some("basedpyright")),
             MigrationSource::Auto => {
-                let has_mypy = has_toml_section(&raw_file, "tool.mypy");
-                let has_pyright = has_toml_section(&raw_file, "tool.pyright");
-                let has_basedpyright = has_toml_section(&raw_file, "tool.basedpyright");
-                match (has_mypy, has_pyright, has_basedpyright) {
-                    (true, _, _) => try_mypy(),
-                    // A `[tool.pyright]` alongside a `[tool.basedpyright]` is
-                    // rejected by `parse_pyproject_toml`, which `try_pyright`
-                    // calls, so that combination surfaces as an error here too.
-                    (false, true, _) => try_pyright(),
-                    (false, false, true) => try_basedpyright(),
-                    // Neither section is present. Preserve the historical Auto
-                    // behavior of trying mypy then falling back to pyright, so
-                    // the surfaced error matches what `pyrefly init` produced
-                    // before this change.
-                    (false, false, false) => try_mypy().or_else(|_| try_pyright()),
+                // Section presence (not parse success) picks the tool, so a
+                // malformed [tool.mypy] surfaces its own error.
+                if has_toml_section(&raw_file, "tool.mypy") {
+                    try_mypy()
+                } else if has_toml_section(&raw_file, "tool.pyright")
+                    || has_toml_section(&raw_file, "tool.basedpyright")
+                {
+                    try_pyright_family(None)
+                } else {
+                    try_mypy().or_else(|_| try_pyright_family(None))
                 }
             }
         }
@@ -316,8 +398,9 @@ impl Args {
     }
 
     /// This function handles finding the config file if needed, loading it, and converting it to a Pyrefly config.
-    /// It returns the config and the path to the original config file.
-    fn load_config(&self) -> anyhow::Result<(ConfigFile, PathBuf)> {
+    /// It returns the config, the path to the original config file, and the basedpyright baseline
+    /// path to look for. `None` means the source config is not pyright or basedpyright.
+    fn load_config(&self) -> anyhow::Result<(ConfigFile, PathBuf, Option<PathBuf>)> {
         if !self.original_config_path.exists() {
             return Err(anyhow::anyhow!(
                 "Could not find or access config file `{}`",
@@ -328,25 +411,50 @@ impl Args {
         let original_config_path = if self.original_config_path.is_file() {
             self.original_config_path.clone()
         } else {
-            find_upward_config(&self.original_config_path, self.migrate_from)
-                .ok_or_else(|| anyhow::anyhow!("Failed to find config"))?
+            find_upward_config(&self.original_config_path, self.migrate_from).with_context(
+                || {
+                    format!(
+                        "Could not find a {:?} configuration from `{}`",
+                        self.migrate_from,
+                        self.original_config_path.display()
+                    )
+                },
+            )?
         };
 
-        let config = if original_config_path.file_name() == Some("pyrightconfig.json".as_ref()) {
+        let (config, baseline) = if original_config_path.file_name()
+            == Some("pyrightconfig.json".as_ref())
+        {
+            let pyr = load_pyright_json(&original_config_path, self.migrate_from)?;
+            let checker = if pyr.is_basedpyright {
+                "BasedPyright"
+            } else {
+                "Pyright"
+            };
             info!(
-                "Migrating pyright config file from: `{}`",
+                "Migrating {checker} config file from: `{}`",
                 original_config_path.display()
             );
-            let raw_file = fs_anyhow::read_to_string(&original_config_path)?;
-            let pyr = PyrightConfig::parse(&raw_file)?;
-            // assume pyrightconfig.json is for pyright, not basedpyright
-            pyr.convert()
+            let baseline = pyr
+                .is_basedpyright
+                .then(|| pyright_baseline_path(pyr.baseline_file.clone()));
+            (pyr.convert(), baseline)
         } else if original_config_path.file_name() == Some("mypy.ini".as_ref()) {
+            if !matches!(
+                self.migrate_from,
+                MigrationSource::Auto | MigrationSource::MyPy
+            ) {
+                anyhow::bail!(
+                    "Cannot migrate `{}` as {:?} configuration",
+                    original_config_path.display(),
+                    self.migrate_from
+                );
+            }
             info!(
                 "Migrating mypy config file from: `{}`",
                 original_config_path.display()
             );
-            parse_mypy_config(&original_config_path)?
+            (parse_mypy_config(&original_config_path)?, None)
         } else if original_config_path.file_name() == Some("pyproject.toml".as_ref()) {
             Self::load_from_pyproject(&original_config_path, self.migrate_from)
                 .context("Failed to load config from pyproject.toml")?
@@ -359,11 +467,19 @@ impl Args {
 
         Self::check_and_warn(&config);
 
-        Ok((config, original_config_path))
+        Ok((config, original_config_path, baseline))
     }
 
-    fn run(&self) -> anyhow::Result<PathBuf> {
-        let (config, original_config_path) = self.load_config()?;
+    fn run(&self) -> anyhow::Result<MigrationResult> {
+        let (mut config, original_config_path, baseline_file) = self.load_config()?;
+        let config_dir = original_config_path
+            .parent()
+            .expect("a config file path has a parent directory");
+        let migrated_baseline = found_basedpyright_baseline(config_dir, baseline_file.as_deref());
+        if migrated_baseline {
+            config.baseline_matching_mode = BaselineMatchingMode::ColumnOrdered;
+            config.baseline_auto_update = true;
+        }
 
         let pyrefly_config_path = {
             if original_config_path.ends_with(ConfigFile::PYPROJECT_FILE_NAME) {
@@ -398,7 +514,10 @@ impl Args {
             }
             PyProject::update(&pyrefly_config_path, config)?;
             info!("Config written to `{}`", pyrefly_config_path.display());
-            return Ok(pyrefly_config_path);
+            return Ok(MigrationResult {
+                config_path: pyrefly_config_path,
+                migrated_baseline,
+            });
         }
 
         let serialized = toml::to_string_pretty(&config)?;
@@ -422,7 +541,10 @@ impl Args {
             print!("{serialized}");
             std::io::stdout().flush().ok();
         }
-        Ok(pyrefly_config_path)
+        Ok(MigrationResult {
+            config_path: pyrefly_config_path,
+            migrated_baseline,
+        })
     }
 }
 
@@ -480,12 +602,127 @@ mod tests {
         fs_anyhow::write(&original_config_path, pyr)?;
 
         let pyrefly_config_path =
-            config_migration(&original_config_path, MigrationSource::Auto, false, false)?;
+            config_migration(&original_config_path, MigrationSource::Auto, false, false)?
+                .config_path;
         let output = fs_anyhow::read_to_string(&pyrefly_config_path)?; // We're not going to check the whole output because most of it will be default values, which may change.
         // We only actually care about the includes.
         let output_lines = output.lines().collect::<Vec<_>>();
         assert_eq!(output_lines[0], r#"project-includes = ["src/**/*.py"]"#);
         from_file(&pyrefly_config_path)
+    }
+
+    #[test]
+    fn test_pyright_json_migration_source() -> anyhow::Result<()> {
+        let cases = [
+            (
+                "shared settings",
+                r#"{"reportUnusedCallResult": "warning"}"#,
+                false,
+                None,
+                None,
+            ),
+            (
+                "JSONC comment",
+                "{\n // \"reportAny\": true,\n \"include\": [\"src\"],\n}",
+                false,
+                None,
+                None,
+            ),
+            (
+                "recommended mode",
+                r#"{"typeCheckingMode": "recommended"}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "all mode",
+                r#"{"typeCheckingMode": "all"}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "disabled rule",
+                r#"{"reportAny": false}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "unmapped rule",
+                r#"{"reportIgnoreCommentWithoutRule": "warning"}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "execution environment rule",
+                r#"{"executionEnvironments": [{"root": "src", "reportExplicitAny": "none"}]}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "explicit settings",
+                r#"{"reportAny": false, "typeCheckingMode": "off", "pythonPlatform": "Linux"}"#,
+                false,
+                Some(Preset::Off),
+                Some("linux"),
+            ),
+            (
+                "existing baseline",
+                "{}",
+                true,
+                Some(Preset::All),
+                Some("all"),
+            ),
+            (
+                "configured baseline",
+                r#"{"baselineFile": "custom.json"}"#,
+                false,
+                Some(Preset::All),
+                Some("all"),
+            ),
+        ];
+        for (label, source, baseline, preset, platform) in cases {
+            let tmp = tempfile::tempdir()?;
+            fs_anyhow::write(&tmp.path().join("pyrightconfig.json"), source)?;
+            if baseline {
+                write_baseline(tmp.path(), ".basedpyright/baseline.json")?;
+            }
+
+            let (config, kind) =
+                find_and_migrate_in_memory(tmp.path())?.expect("should find pyrightconfig.json");
+            let expected_kind = match preset {
+                Some(preset) => {
+                    MigratedFromKind::BasedPyright(MigratedConfigSource::DedicatedFile, preset)
+                }
+                None => MigratedFromKind::Pyright(MigratedConfigSource::DedicatedFile),
+            };
+            assert_eq!(kind, expected_kind, "{label}");
+            assert_eq!(config.root.preset, preset, "{label}");
+            assert!(!tmp.path().join("pyrefly.toml").exists(), "{label}");
+
+            let result = config_migration(tmp.path(), MigrationSource::Auto, false, false)?;
+            let written = fs_anyhow::read_to_string(&result.config_path)?;
+            let written: toml::Table = toml::from_str(&written)?;
+            assert_eq!(
+                written
+                    .get("preset")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+                preset.map(|p| p.to_string()),
+                "{label}"
+            );
+            assert_eq!(
+                written.get("python-platform").and_then(toml::Value::as_str),
+                platform,
+                "{label}"
+            );
+            assert_eq!(result.migrated_baseline, baseline, "{label}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -517,7 +754,8 @@ check_untyped_defs = True
         fs_anyhow::write(&original_config_path, mypy)?;
 
         let pyrefly_config_path =
-            config_migration(&original_config_path, MigrationSource::Auto, false, false)?;
+            config_migration(&original_config_path, MigrationSource::Auto, false, false)?
+                .config_path;
 
         // We care about the config getting serialized in a way that can be checked-in to a repo,
         // i.e. without absolutized paths. So we need to check the raw file.
@@ -549,7 +787,8 @@ files = ["a.py"]
 "#;
         fs_anyhow::write(&original_config_path, pyproject)?;
         let pyrefly_config_path =
-            config_migration(&original_config_path, MigrationSource::Auto, false, false)?;
+            config_migration(&original_config_path, MigrationSource::Auto, false, false)?
+                .config_path;
         assert_eq!(pyrefly_config_path, original_config_path);
         let pyproject = fs_anyhow::read_to_string(&original_config_path)?;
         assert_eq!(pyproject.lines().next().unwrap(), "[tool.mypy]");
@@ -655,7 +894,7 @@ include = ["pyright.py"]
 files = ["mypy.py"]
 "#;
         fs_anyhow::write(&original_config_path, pyproject)?;
-        let cfg = Args::load_from_pyproject(&original_config_path, MigrationSource::Auto)?;
+        let (cfg, _) = Args::load_from_pyproject(&original_config_path, MigrationSource::Auto)?;
         assert_eq!(
             cfg.project_includes,
             Globs::new(vec!["mypy.py".to_owned()]).unwrap()
@@ -675,7 +914,7 @@ include = ["pyright.py"]
 files = ["mypy.py"]
 "#;
         fs_anyhow::write(&original_config_path, pyproject)?;
-        let cfg = Args::load_from_pyproject(&original_config_path, MigrationSource::Pyright)?;
+        let (cfg, _) = Args::load_from_pyproject(&original_config_path, MigrationSource::Pyright)?;
         assert_eq!(
             cfg.project_includes,
             Globs::new(vec!["pyright.py".to_owned()]).unwrap()
@@ -684,11 +923,7 @@ files = ["mypy.py"]
     }
 
     #[test]
-    fn test_run_pyproject_both_pyright_sections_rejected() -> anyhow::Result<()> {
-        // Coexisting `[tool.pyright]` and `[tool.basedpyright]` is rejected at
-        // the parse boundary, so an explicit `--migrate-from pyright` is
-        // diagnosed just like `Auto` is, rather than silently migrating the
-        // `[tool.pyright]` variant.
+    fn test_run_pyproject_selects_explicit_pyright_section() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let original_config_path = tmp.path().join("pyproject.toml");
         let pyproject = r#"[tool.pyright]
@@ -698,14 +933,61 @@ include = ["pyright.py"]
 include = ["basedpyright.py"]
 "#;
         fs_anyhow::write(&original_config_path, pyproject)?;
-        for source in [MigrationSource::Auto, MigrationSource::Pyright] {
-            let err = Args::load_from_pyproject(&original_config_path, source)
-                .expect_err("coexisting pyright sections should be rejected");
-            assert!(
-                format!("{err:#}").contains("[tool.basedpyright]"),
-                "expected the coexistence error for {source:?}, got: {err:#}"
+        let err = Args::load_from_pyproject(&original_config_path, MigrationSource::Auto)
+            .expect_err("auto should reject coexisting pyright sections");
+        assert!(format!("{err:#}").contains("[tool.basedpyright]"));
+        for (source, include, preset) in [
+            (MigrationSource::Pyright, "pyright.py", None),
+            (
+                MigrationSource::BasedPyright,
+                "basedpyright.py",
+                Some(Preset::All),
+            ),
+        ] {
+            let (config, _) = Args::load_from_pyproject(&original_config_path, source)?;
+            assert_eq!(
+                config.project_includes,
+                Globs::new(vec![include.to_owned()])?
             );
+            assert_eq!(config.root.preset, preset);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_pyright_overrides_basedpyright_baseline() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("pyrightconfig.json");
+        fs_anyhow::write(&path, "{}")?;
+        for input in [tmp.path(), &path] {
+            let result = config_migration(input, MigrationSource::BasedPyright, false, false)?;
+            let written = fs_anyhow::read_to_string(&result.config_path)?;
+            assert!(written.contains("preset = \"all\""));
+            assert!(written.contains("python-platform = \"all\""));
+            assert!(!result.migrated_baseline);
+        }
+        write_baseline(tmp.path(), ".basedpyright/baseline.json")?;
+        for input in [tmp.path(), &path] {
+            let result = config_migration(input, MigrationSource::Pyright, false, false)?;
+            let written = fs_anyhow::read_to_string(&result.config_path)?;
+            assert!(!written.contains("preset ="));
+            assert!(!written.contains("python-platform ="));
+            assert!(!result.migrated_baseline);
+            let config: ConfigFile = toml::from_str(&written)?;
+            assert_eq!(config.baseline_matching_mode, BaselineMatchingMode::Column);
+            assert!(!config.baseline_auto_update);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_mypy_with_pyright_json_path() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("pyrightconfig.json");
+        fs_anyhow::write(&path, "{}")?;
+        let err = config_migration(&path, MigrationSource::MyPy, true, false)
+            .expect_err("an explicit file cannot override the requested mypy source");
+        assert!(err.to_string().contains("as mypy configuration"));
         Ok(())
     }
 
@@ -769,8 +1051,11 @@ files = ["mypy.py"]
         fs_anyhow::write(&original_config_path, b"[mypy]\nfake_option = True\n")?;
         config_migration(&original_config_path, MigrationSource::Auto, false, false)?;
         let output = fs_anyhow::read_to_string(&pyrefly_config_path)?;
-        // mypy migration uses the `legacy` preset; no redundant explicit settings
-        assert_eq!(output.trim(), "preset = \"legacy\"");
+        // Mypy migration keeps legacy behavior and reports protocol advice as an error.
+        assert_eq!(
+            output.trim(),
+            "preset = \"legacy\"\nlegacy-generator-send-type = true\n\n[errors]\nvariance-mismatch = \"error\""
+        );
         Ok(())
     }
 
@@ -787,7 +1072,7 @@ files = ["mypy.py"]
         let output = fs_anyhow::read_to_string(&pyrefly_config_path)?;
         assert_eq!(
             output.trim(),
-            "preset = \"legacy\"\nreplace-untyped-imports-with-any = [\"!*\"]"
+            "preset = \"legacy\"\nreplace-untyped-imports-with-any = [\"!*\"]\nlegacy-generator-send-type = true\n\n[errors]\nvariance-mismatch = \"error\""
         );
         Ok(())
     }
@@ -846,7 +1131,10 @@ files = ["mypy.py"]
         fs_anyhow::write(&original_config_path, b"{}")?;
         config_migration(&original_config_path, MigrationSource::Auto, false, false)?;
         let output = fs_anyhow::read_to_string(&pyrefly_config_path)?;
-        assert_eq!(output, "infer-with-first-use = false\n");
+        assert_eq!(
+            output,
+            "legacy-generator-send-type = true\ninfer-with-first-use = false\n\n[errors]\nvariance-mismatch = \"warn\"\n"
+        );
         Ok(())
     }
 
@@ -858,7 +1146,8 @@ files = ["mypy.py"]
         fs_anyhow::write(&original_config_path, b"[mypy]\nfiles = abc\n")?;
 
         let returned = config_migration(&original_config_path, MigrationSource::Auto, true, false)?;
-        assert_eq!(returned, pyrefly_config_path);
+        assert_eq!(returned.config_path, pyrefly_config_path);
+        assert!(!returned.migrated_baseline);
         assert!(!pyrefly_config_path.exists());
         Ok(())
     }
@@ -873,6 +1162,153 @@ files = ["mypy.py"]
         config_migration(&original_config_path, MigrationSource::Auto, true, false)?;
         let unchanged = fs_anyhow::read_to_string(&original_config_path)?;
         assert_eq!(unchanged, pyproject);
+        Ok(())
+    }
+
+    fn write_baseline(dir: &Path, relative: &str) -> anyhow::Result<()> {
+        let path = dir.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        fs_anyhow::write(&path, "{}\n")?;
+        Ok(())
+    }
+
+    /// Migration reports whether a basedpyright baseline file is on disk.
+    /// It never writes the Pyrefly `baseline` key; init does that after a yes.
+    #[test]
+    fn test_basedpyright_baseline_detection() -> anyhow::Result<()> {
+        struct Case {
+            config_name: &'static str,
+            config_body: &'static str,
+            baseline_on_disk: Option<&'static str>,
+            dry_run: bool,
+            expect_found: bool,
+        }
+        let cases = [
+            Case {
+                config_name: "pyrightconfig.json",
+                config_body: "{}\n",
+                baseline_on_disk: Some(".basedpyright/baseline.json"),
+                dry_run: false,
+                expect_found: true,
+            },
+            Case {
+                config_name: "pyrightconfig.json",
+                config_body: "{\"baselineFile\": \"custom/baseline.json\"}\n",
+                baseline_on_disk: Some("custom/baseline.json"),
+                dry_run: false,
+                expect_found: true,
+            },
+            Case {
+                config_name: "pyproject.toml",
+                config_body: "[tool.basedpyright]\nbaselineFile = \"custom/baseline.json\"\n",
+                baseline_on_disk: Some("custom/baseline.json"),
+                dry_run: false,
+                expect_found: true,
+            },
+            Case {
+                config_name: "pyproject.toml",
+                config_body: "[tool.basedpyright]\n",
+                baseline_on_disk: None,
+                dry_run: false,
+                expect_found: false,
+            },
+            Case {
+                config_name: "pyproject.toml",
+                config_body: "[tool.basedpyright]\nbaselineFile = \"missing.json\"\n",
+                baseline_on_disk: Some(".basedpyright/baseline.json"),
+                dry_run: false,
+                expect_found: false,
+            },
+            Case {
+                config_name: "mypy.ini",
+                config_body: "[mypy]\nfiles = a.py\n",
+                baseline_on_disk: Some(".basedpyright/baseline.json"),
+                dry_run: false,
+                expect_found: false,
+            },
+            Case {
+                config_name: "pyproject.toml",
+                config_body: "[tool.basedpyright]\n",
+                baseline_on_disk: Some(".basedpyright/baseline.json"),
+                dry_run: true,
+                expect_found: true,
+            },
+        ];
+        for case in cases {
+            let tmp = tempfile::tempdir()?;
+            let original_config_path = tmp.path().join(case.config_name);
+            fs_anyhow::write(&original_config_path, case.config_body)?;
+            if let Some(relative) = case.baseline_on_disk {
+                write_baseline(tmp.path(), relative)?;
+            }
+            let result = config_migration(
+                &original_config_path,
+                MigrationSource::Auto,
+                case.dry_run,
+                false,
+            )?;
+            assert_eq!(
+                result.migrated_baseline, case.expect_found,
+                "baseline detection for {}",
+                case.config_name
+            );
+            assert!(!tmp.path().join(PYREFLY_BASELINE_FILE).exists());
+            if case.dry_run {
+                assert_eq!(
+                    fs_anyhow::read_to_string(&original_config_path)?,
+                    case.config_body
+                );
+                continue;
+            }
+            let written_name = if case.config_name == "pyproject.toml" {
+                "pyproject.toml"
+            } else {
+                "pyrefly.toml"
+            };
+            let written = fs_anyhow::read_to_string(&tmp.path().join(written_name))?;
+            assert!(
+                !written.contains("baseline ="),
+                "migration wrote a baseline key into {written_name}:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written)?;
+            let config: ConfigFile = if written_name == "pyproject.toml" {
+                parsed["tool"]["pyrefly"].clone().try_into()?
+            } else {
+                parsed.try_into()?
+            };
+            assert_eq!(
+                config.baseline_matching_mode,
+                if case.expect_found {
+                    BaselineMatchingMode::ColumnOrdered
+                } else {
+                    BaselineMatchingMode::Column
+                }
+            );
+            assert_eq!(config.baseline_auto_update, case.expect_found);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_pyrefly_baseline_keeps_other_settings() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pyproject = tmp.path().join("pyproject.toml");
+        fs_anyhow::write(&pyproject, "[tool.basedpyright]\n")?;
+        config_migration(&pyproject, MigrationSource::Auto, false, false)?;
+        write_pyrefly_baseline(&pyproject)?;
+        let written = fs_anyhow::read_to_string(&pyproject)?;
+        assert!(written.contains("[tool.basedpyright]"));
+        assert!(written.contains("[tool.pyrefly]"));
+        assert!(written.contains("baseline = \"pyrefly_baseline.json\""));
+
+        let pyrefly_toml = tmp.path().join("pyrefly.toml");
+        fs_anyhow::write(&pyrefly_toml, "infer-with-first-use = false\n")?;
+        write_pyrefly_baseline(&pyrefly_toml)?;
+        let written = fs_anyhow::read_to_string(&pyrefly_toml)?;
+        assert!(written.contains("infer-with-first-use = false"));
+        assert!(written.contains("baseline = \"pyrefly_baseline.json\""));
         Ok(())
     }
 
@@ -896,7 +1332,7 @@ files = ["mypy.py"]
             MigratedFromKind::Mypy(MigratedConfigSource::DedicatedFile)
         );
         // Mypy migration sets the legacy preset.
-        assert_eq!(cfg.preset, Some(Preset::Legacy));
+        assert_eq!(cfg.root.preset, Some(Preset::Legacy));
         // Full migration also sets check_unannotated_defs (mypy's
         // `check_untyped_defs` maps to pyrefly's `check_unannotated_defs`).
         assert_eq!(cfg.root.check_unannotated_defs, Some(true));

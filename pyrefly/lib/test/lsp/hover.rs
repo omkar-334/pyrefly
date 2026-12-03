@@ -5,8 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::env;
 use std::path::PathBuf;
 use std::slice;
+use std::sync::Arc;
 
 use lsp_types::Contents;
 use lsp_types::Hover;
@@ -17,11 +19,16 @@ use pyrefly_build::handle::Handle;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::sys_info::PythonVersion;
+use pyrefly_util::display::DisplayWithCtx;
+use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
+use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::get_hover;
 use crate::lsp::wasm::hover::get_hover_with_verbosity;
+use crate::state::load::FileContents;
+use crate::state::lsp::FindPreference;
 use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::util::TestEnv;
@@ -39,8 +46,64 @@ fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String
     }
 }
 
-// BUG: Hover shows string literal types for __all__ and __slots__ entries.
-// It should show (variable) foo: int and (attribute) bar: str (issue #4344).
+#[test]
+fn hover_callback_arguments_in_generic_constructor() {
+    let code = r#"
+from typing import Callable
+
+class C:
+    def __init__(self, cb: Callable[[int], None]) -> None: ...
+
+class Worker:
+    def callback(self, value: int) -> None: ...
+
+def callback(self: int) -> None: ...
+
+def make[T: C](cls: type[T], worker: Worker) -> None:
+    cls(callback)
+#         ^
+    cls(worker.callback)
+#                 ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("def callback(self: int) -> None: ..."),
+        "{report}"
+    );
+    let compact_report = report.split_whitespace().collect::<String>();
+    assert!(
+        compact_report.contains("defcallback(self:Worker,value:int)->None:..."),
+        "{report}"
+    );
+}
+
+#[test]
+fn hover_constructor_union_contexts() {
+    let code = r#"
+from typing import Callable
+class A[T]:
+    def __init__(self, cb: Callable[[T], object], value: T) -> None: ...
+class X:
+    def meth(self) -> int: ...
+class Y:
+    def meth(self) -> str: ...
+def f(value: X | Y) -> None:
+    result: A[X] | A[Y] = A(lambda arg: arg.meth(), value)
+#                                           ^
+    result: A[X] | A[Y] = A(lambda arg: arg.meth(), value)
+#                           ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("((self: X) -> int) | ((self: Y) -> str)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("((arg: X) -> int) | ((arg: Y) -> str)"),
+        "{report}"
+    );
+}
+
 #[test]
 fn hover_symbol_literals() {
     let code = r#"
@@ -55,25 +118,154 @@ class C:
     def __init__(self) -> None:
         self.bar: str = ""
 "#;
-    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
     assert_eq!(
         r#"
 # main.py
 3 | __all__ = ["foo"]
                  ^
 ```python
-(variable) foo: Literal['foo']
+(variable) foo: int
 ```
 
 7 |     __slots__ = ("bar",)
                        ^
 ```python
-Literal['bar']
+(attribute) bar: str
 ```
 "#
         .trim(),
         report.trim(),
     );
+}
+
+#[test]
+fn hover_dunder_slots_assignment_forms() {
+    for assignment in [
+        "__slots__ = \"foo\"",
+        "__slots__ = (\"foo\",)",
+        "__slots__ = [\"foo\"]",
+        "__slots__ = {\"foo\": \"Field documentation.\"}",
+        "__slots__: tuple[str, ...] = (\"foo\",)",
+    ] {
+        let code = format!(
+            "class C:\n    {assignment}\n    def __init__(self) -> None:\n        self.foo: int = 1\n"
+        );
+        let (state, handle) = TestEnv::one("main", &code).to_state();
+        let handle = handle("main");
+        let position = TextSize::try_from(code.find("\"foo\"").unwrap() + 1).unwrap();
+        let report = get_test_report(&state, &handle, position);
+        assert!(report.contains("(attribute) foo: int"), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_dunder_slots_preserves_type_parameters() {
+    let code = r#"
+class C[T]:
+    __slots__ = ("foo",)
+#                 ^
+    def __init__(self, value: T) -> None:
+        self.foo: T = value
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(attribute) foo: T"), "got: {report}");
+}
+
+#[test]
+fn hover_dunder_slots_uses_nearest_class() {
+    let code = r#"
+class Outer:
+    __slots__ = ("foo",)
+    def __init__(self) -> None:
+        self.foo: int = 1
+
+    class Inner:
+        __slots__ = ("foo",)
+        def __init__(self) -> None:
+            self.foo: str = ""
+"#;
+    let (state, handle) = TestEnv::one("main", code).to_state();
+    let handle = handle("main");
+    for ((start, _), expected_type) in code.match_indices("\"foo\"").zip(["int", "str"]) {
+        let position = TextSize::try_from(start + 1).unwrap();
+        let report = get_test_report(&state, &handle, position);
+        assert!(
+            report.contains(&format!("(attribute) foo: {expected_type}")),
+            "got: {report}",
+        );
+    }
+}
+
+#[test]
+fn hover_dunder_slots_keeps_unresolved_and_unrelated_literal_types() {
+    for code in [
+        "class C:\n    __slots__ = (\"foo\",)\n",
+        "class C:\n    __slots__ = {\"foo\": \"foo\"}\n    def __init__(self):\n        self.foo: int = 1\n",
+        "class C:\n    def __init__(self):\n        __slots__ = (\"foo\",)\n        self.foo: int = 1\n",
+        "class C:\n    names = __slots__ = (\"foo\",)\n    def __init__(self):\n        self.foo: int = 1\n",
+        "class C:\n    names = (\"foo\",)\n    def __init__(self):\n        self.foo: int = 1\n",
+    ] {
+        let (state, handle) = TestEnv::one("main", code).to_state();
+        let handle = handle("main");
+        let position = TextSize::try_from(code.rfind("\"foo\"").unwrap() + 1).unwrap();
+        let report = get_test_report(&state, &handle, position);
+        assert!(report.contains("Literal['foo']"), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_dunder_all_reexport_entries() {
+    let code = r#"
+from lib import foo
+__all__ = ["foo"]
+#            ^
+__all__.append("foo")
+#                ^
+__all__.extend(["foo"])
+#                 ^
+__all__.remove("foo")
+#                ^
+"#;
+    get_batched_lsp_operations_report(
+        &[("main", code), ("lib", "foo: int = 1\n")],
+        |state, handle, position| {
+            let report = get_test_report(state, handle, position);
+            assert!(report.contains("(variable) foo: int"), "got: {report}");
+            report
+        },
+    );
+}
+
+#[test]
+fn hover_dunder_all_class_entry() {
+    let code = r#"
+class C: ...
+__all__ = ["C"]
+#          ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(class) C: type[C]"), "got: {report}");
+}
+
+#[test]
+fn hover_string_matching_dunder_all_entry() {
+    let code = r#"
+foo: int = 1
+value = "foo"
+#         ^
+__all__ = ["foo"]
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("Literal['foo']"), "got: {report}");
 }
 
 fn get_test_report_at_verbosity(
@@ -320,6 +512,205 @@ Foo().bar(1)
 }
 
 #[test]
+fn hover_on_receiver_selected_overload_shows_selected_signature() {
+    let code = r#"
+from typing import overload
+
+class C[T]:
+    @overload
+    def f(self: "C[int]", x: int) -> int: ...
+    @overload
+    def f(self: "C[str]", x: str) -> str: ...
+    def f(self, x: int | str) -> int | str:
+        return x
+
+def test(ci: C[int]):
+    ci.f(1)
+#      ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("self: C[int]")
+            && !report.contains("@overload")
+            && !report.contains("self: C[str]"),
+        "Expected hover to show only the selected overload, got: {report}"
+    )
+}
+
+#[test]
+fn hover_on_overloaded_methods_shows_matching_overload_docstring() {
+    let code = r#"
+from typing import overload
+
+class Foo:
+    @overload
+    def fn(self, a: int) -> int:
+        """int overload"""
+    @overload
+    def fn(self, a: str) -> str:
+        """str overload"""
+    @overload
+    def fn(self, a: bytes) -> bytes: ...
+    def fn(self, a: str | int | bytes) -> str | int | bytes:
+        return a
+
+f = Foo()
+_ = f.fn(1)
+#      ^
+_ = f.fn("")
+#      ^
+_ = f.fn(b"")
+#      ^
+"#;
+
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert!(
+        report.contains(
+            r#"
+17 | _ = f.fn(1)
+            ^
+```python
+(method) fn: def fn(
+    self: Foo,
+    a: int
+) -> int: ...
+```
+---
+int overload"#
+        ),
+        "Expected the int overload docstring in hover, got: {report}"
+    );
+    assert!(
+        report.contains(
+            r#"
+19 | _ = f.fn("")
+            ^
+```python
+(method) fn: def fn(
+    self: Foo,
+    a: str
+) -> str: ...
+```
+---
+str overload"#
+        ),
+        "Expected the str overload docstring in hover, got: {report}"
+    );
+    assert!(
+        report.contains(
+            r#"
+21 | _ = f.fn(b"")
+            ^
+```python
+(method) fn: def fn(
+    self: Foo,
+    a: bytes
+) -> bytes: ...
+```"#
+        ) && !report.contains(
+            r#"
+21 | _ = f.fn(b"")
+            ^
+```python
+(method) fn: def fn(
+    self: Foo,
+    a: bytes
+) -> bytes: ...
+```
+---"#
+        ),
+        "Expected the undocumented overload hover, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_overloaded_function_shows_matching_overload_docstring() {
+    let code = r#"
+from typing import overload
+
+@overload
+def fn(a: int) -> int:
+    """int overload"""
+@overload
+def fn(a: str) -> str:
+    """str overload"""
+@overload
+def fn(a: bytes) -> bytes: ...
+def fn(a: str | int | bytes) -> str | int | bytes:
+    return a
+
+_ = fn(1)
+#   ^
+_ = fn("")
+#   ^
+_ = fn(b"")
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert!(
+        report.contains(
+            r#"
+15 | _ = fn(1)
+         ^
+```python
+(function) fn: def fn(a: int) -> int: ...
+```
+---
+int overload"#
+        ),
+        "Expected the int overload docstring in hover, got: {report}"
+    );
+    assert!(
+        report.contains(
+            r#"
+17 | _ = fn("")
+         ^
+```python
+(function) fn: def fn(a: str) -> str: ...
+```
+---
+str overload"#
+        ),
+        "Expected the str overload docstring in hover, got: {report}"
+    );
+    assert!(
+        report.contains(
+            r#"
+19 | _ = fn(b"")
+         ^
+```python
+(function) fn: def fn(a: bytes) -> bytes: ...
+```"#
+        ) && !report.contains(
+            r#"
+19 | _ = fn(b"")
+         ^
+```python
+(function) fn: def fn(a: bytes) -> bytes: ...
+```
+---"#
+        ),
+        "Expected the undocumented overload hover, got: {report}"
+    );
+}
+
+#[test]
 fn hover_on_union_method_call_shows_method_signature() {
     let code = r#"
 class A:
@@ -373,6 +764,135 @@ def update(c: C, name: str) -> None:
         );
         report
     });
+}
+
+#[test]
+fn hover_on_property_assignment_target() {
+    let code = r#"
+class A:
+    def __init__(self) -> None:
+        self._x: int | None = None
+
+    @property
+    def x(self) -> int | None:
+        return self._x
+
+    @x.setter
+    def x(self, value: int | None) -> None:
+        self._x = value
+
+a = A()
+val = a.x
+#       ^
+a.x = 1
+# ^
+
+class B:
+    def __init__(self) -> None:
+        self._items: tuple[int, ...] = ()
+
+    @property
+    def items(self) -> tuple[int, ...]:
+        return self._items
+
+    @items.setter
+    def items(self, value: list[int]) -> None:
+        self._items = tuple(value)
+
+b = B()
+res = b.items
+#       ^
+b.items = [1, 2]
+# ^
+
+class Box[T]:
+    def __init__(self, val: T) -> None:
+        self._val = val
+
+    @property
+    def val(self) -> T:
+        return self._val
+
+    @val.setter
+    def val(self, v: T) -> None:
+        self._val = v
+
+box = Box[int](1)
+box.val = 2
+#   ^
+
+from typing import Any
+
+class CustomDesc[T]:
+    def __get__(self, obj: object, objtype: Any = None) -> tuple[T, ...]: ...
+    def __set__(self, obj: object, value: list[T]) -> None: ...
+
+class Holder:
+    attr: CustomDesc[int]
+
+h = Holder()
+h.attr = [1, 2]
+# ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+15 | val = a.x
+             ^
+```python
+(attribute) x: int | None
+```
+
+17 | a.x = 1
+       ^
+```python
+(attribute) x: int | None
+```
+
+33 | res = b.items
+             ^
+```python
+(attribute) items: tuple[int, ...]
+```
+
+35 | b.items = [1, 2]
+       ^
+```python
+(attribute) items: list[int]
+```
+---
+**Property accessors**
+- **Setter:** `list[int]` (assigned here)
+- **Getter:** `tuple[int, ...]`
+
+51 | box.val = 2
+         ^
+```python
+(attribute) val: int
+```
+
+64 | h.attr = [1, 2]
+       ^
+```python
+(attribute) attr: list[int]
+```
+---
+**Property accessors**
+- **Setter:** `list[int]` (assigned here)
+- **Getter:** `tuple[int, ...]`
+"#
+        .trim(),
+        report.trim(),
+    );
 }
 
 #[test]
@@ -1165,6 +1685,138 @@ foo(x=1, y="hello")
 }
 
 #[test]
+fn hover_imported_keywords_without_dependency_answers() {
+    let library = r#"
+from dataclasses import dataclass
+from typing import overload
+
+def function(value: str) -> None: ...
+
+@overload
+def overloaded(first: int, *, value: str) -> int: ...
+@overload
+def overloaded(first: str, *, value: str) -> str: ...
+def overloaded(first: int | str, *, value: str) -> int | str: return first
+
+def generic[T](first: T, *, value: str) -> T: return first
+
+class Widget:
+    def __init__(self, value: str) -> None: ...
+    def method(self, value: str) -> None: ...
+
+@dataclass
+class Record:
+    value: str
+"#;
+    let caller = r#"
+from lib import function, overloaded, generic, Widget, Record
+function(value='text')
+overloaded('first', value='text')
+generic(1, value='text')
+widget = Widget(value='text')
+widget.method(value='text')
+Record(value='text')
+"#;
+    for retention in [Require::Exports, Require::Everything] {
+        let mut env = TestEnv::new();
+        env.add_with_path("main", "main.py", caller);
+        env.add_with_path("lib", "lib.py", library);
+        let handle = |name: &str| {
+            Handle::new(
+                ModuleName::from_str(name),
+                ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+                env.sys_info(),
+            )
+        };
+        let main = handle("main");
+        let lib = handle("lib");
+        let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+        let mut transaction = state.new_transaction(retention, None);
+        transaction.set_memory(env.get_memory());
+        // Complete the dependency before checking the caller, so the low-retention case
+        // really has evicted answers rather than an unfinished lazy solve.
+        transaction.run(slice::from_ref(&lib), retention.max(Require::Errors), None);
+        transaction.run(slice::from_ref(&main), Require::Everything, None);
+        assert!(
+            transaction
+                .get_errors([&main, &lib])
+                .collect_errors()
+                .ordinary
+                .is_empty()
+        );
+        assert_eq!(
+            transaction.get_answers(&lib).is_some(),
+            retention == Require::Everything
+        );
+        let type_env = transaction.type_env(&main);
+        for (offset, _) in caller.match_indices("value=") {
+            let position = TextSize::try_from(offset).unwrap();
+            let call_type = transaction
+                .get_expected_type_at(&main, position)
+                .map(|ty| ty.display_with(&type_env).to_string());
+            // Signature help cannot currently recover this generic call's parameter type.
+            if caller[..offset]
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("generic(")
+            {
+                assert!(call_type.is_none());
+            } else {
+                assert_eq!(call_type, Some("str".to_owned()));
+            }
+            let expected = if retention == Require::Everything {
+                Some("str".to_owned())
+            } else {
+                call_type
+            };
+            assert_eq!(
+                transaction
+                    .get_type_at(&main, position)
+                    .map(|ty| ty.display_with(&type_env).to_string()),
+                expected,
+                "retention {retention:?}; position {position:?}",
+            );
+            assert_eq!(
+                transaction
+                    .get_type_at_preserving_declaration(&main, position)
+                    .map(|ty| ty.display_with(&type_env).to_string()),
+                expected,
+            );
+            assert_eq!(
+                transaction
+                    .get_computed_type_at_range(
+                        &main,
+                        TextRange::new(position, position + TextSize::from(5))
+                    )
+                    .map(|ty| ty.display_with(&type_env).to_string()),
+                expected,
+            );
+            let hover = get_hover(&transaction, &main, position, false);
+            if expected.is_some() {
+                let Contents::MarkupContent(markup) = hover.unwrap().contents else {
+                    panic!("expected markdown hover");
+                };
+                assert!(markup.value.contains("value: str"), "{}", markup.value);
+            } else {
+                assert!(hover.is_none());
+            }
+            let definitions = transaction
+                .find_definition(&main, position, FindPreference::default())
+                .unwrap();
+            assert!(definitions.iter().any(|definition| {
+                definition.module.name() == ModuleName::from_str("lib")
+                    && definition.module.code_at(definition.definition_range) == "value"
+            }));
+            assert_eq!(
+                transaction.get_answers(&lib).is_some(),
+                retention == Require::Everything
+            );
+        }
+    }
+}
+
+#[test]
 fn hover_on_dataclass_constructor_keyword_shows_field_type() {
     let code = r#"
 from dataclasses import dataclass
@@ -1296,6 +1948,30 @@ widget.box
 }
 
 #[test]
+fn hover_shows_field_docstring_at_definition() {
+    let code = r#"
+class Widget:
+    name: str
+#   ^
+    """Name of the widget."""
+"#;
+    let mut env = TestEnv::new();
+    env.add("main", code);
+    let (state, handle_for_name) = env.to_state();
+    let handle = handle_for_name("main");
+    let position = extract_cursors_for_test(code)[0];
+    let hover = get_hover(&state.transaction(), &handle, position, false).unwrap();
+    let Contents::MarkupContent(markup) = hover.contents else {
+        panic!("expected markdown hover");
+    };
+    assert!(
+        markup.value.contains("Name of the widget."),
+        "got: {}",
+        markup.value
+    );
+}
+
+#[test]
 fn hover_parameter_doc_with_complex_types() {
     let code = r#"
 from typing import Optional, List, Dict
@@ -1322,10 +1998,10 @@ from typing import overload
 
 class Matrix:
     @overload
-    def __matmul__(self, other: Matrix) -> Matrix: ...
+    def __matmul__(self, other: "Matrix") -> "Matrix": ...
     @overload
-    def __matmul__(self, other: int) -> Matrix: ...
-    def __matmul__(self, other) -> Matrix: ...
+    def __matmul__(self, other: int) -> "Matrix": ...
+    def __matmul__(self, other) -> "Matrix": ...
 
 lhs = Matrix()
 rhs = Matrix()
@@ -1354,7 +2030,7 @@ lhs @ rhs
 fn hover_over_augmented_assignment_operator_shows_in_place_dunder_name() {
     let code = r#"
 class Counter:
-    def __iadd__(self, other: int) -> Counter:
+    def __iadd__(self, other: int) -> "Counter":
         return self
 
 c = Counter()
@@ -1487,7 +2163,7 @@ del c [0]
 
 #[test]
 fn hover_over_getitem_without_space_shows_signature() {
-    // Regression test for https://github.com/facebook/pyrefly/issues/1838
+    // Regression test for https://github.com/pyrefly-org/pyrefly/issues/1838
     let code = r#"
 class Container:
     def __getitem__(self, idx: int) -> int: ...
@@ -1535,6 +2211,106 @@ c[idx_var]
         .trim(),
         report.trim(),
     );
+}
+
+#[test]
+fn hover_over_operators_in_subscript() {
+    let code = r#"
+class Container:
+    def __getitem__(self, idx: int) -> str: ...
+
+c = Container()
+i = 0
+c[i + 1]
+#   ^
+c[i and 1]
+#   ^
+c[~i]
+# ^
+c[i < 1]
+#   ^
+c[-1]
+# ^
+"#;
+    let mut test_env = TestEnv::new();
+    test_env.add("main", code);
+    let (state, handle) = test_env.to_state();
+    let handle = handle("main");
+    let expected_ranges = [
+        Some(Range::new(Position::new(6, 2), Position::new(6, 7))),
+        Some(Range::new(Position::new(8, 2), Position::new(8, 9))),
+        None,
+        None,
+        None,
+    ];
+    let expected_contents = ["__add__", "Literal[0]", "__invert__", "bool", "__neg__"];
+    let positions = extract_cursors_for_test(code);
+    assert_eq!(positions.len(), expected_ranges.len());
+    assert_eq!(positions.len(), expected_contents.len());
+    for ((position, expected_range), expected) in positions
+        .into_iter()
+        .zip(expected_ranges)
+        .zip(expected_contents)
+    {
+        let hover = get_hover(&state.transaction(), &handle, position, false)
+            .expect("Expected hover on nested operator");
+        let Contents::MarkupContent(contents) = hover.contents else {
+            panic!("Expected markdown hover contents");
+        };
+        assert!(
+            contents.value.contains(expected) && !contents.value.contains("idx: int"),
+            "Expected nested operator hover containing {expected}, got: {}",
+            contents.value,
+        );
+        assert_eq!(hover.range, expected_range);
+    }
+}
+
+#[test]
+fn hover_over_subscript_preserves_bracket_literal_and_binding_hovers() {
+    let code = r#"
+class Container:
+    def __getitem__(self, idx: int) -> str: ...
+
+container = Container()
+index = 0
+container[index + 1]
+# ^        ^      ^^
+container[0]
+#         ^
+container[index]
+#           ^
+container[-1]
+#          ^
+"#;
+    let mut test_env = TestEnv::new();
+    test_env.add("main", code);
+    let (state, handle) = test_env.to_state();
+    let handle = handle("main");
+    let expected_contents = [
+        "(variable) container: Container",
+        "(variable) index: Literal[0]",
+        "idx: int",
+        "idx: int",
+        "idx: int",
+        "(variable) index: Literal[0]",
+        "idx: int",
+    ];
+    let positions = extract_cursors_for_test(code);
+    assert_eq!(positions.len(), expected_contents.len());
+    for (position, expected) in positions.into_iter().zip(expected_contents) {
+        let hover = get_hover(&state.transaction(), &handle, position, false)
+            .expect("Expected subscript or binding hover");
+        let Contents::MarkupContent(contents) = hover.contents else {
+            panic!("Expected markdown hover contents");
+        };
+        assert!(
+            contents.value.contains(expected),
+            "Expected {expected}, got: {}",
+            contents.value,
+        );
+        assert_eq!(hover.range, None);
+    }
 }
 
 #[test]
@@ -1853,7 +2629,7 @@ from http import HTTPStatus
 2 | from http import HTTPStatus
                      ^
 ```python
-(class) HTTPStatus: Literal[HTTPStatus.CONTINUE, HTTPStatus.SWITCHING_PROTOCOLS, HTTPStatus.PROCESSING, HTTPStatus.EARLY_HINTS, HTTPStatus.OK, HTTPStatus.CREATED, HTTPStatus.ACCEPTED, HTTPStatus.NON_AUTHORITATIVE_INFORMATION, HTTPStatus.NO_CONTENT, HTTPStatus.RESET_CONTENT, HTTPStatus.PARTIAL_CONTENT, HTTPStatus.MULTI_STATUS, HTTPStatus.ALREADY_REPORTED, HTTPStatus.IM_USED, HTTPStatus.MULTIPLE_CHOICES, HTTPStatus.MOVED_PERMANENTLY, HTTPStatus.FOUND, HTTPStatus.SEE_OTHER, HTTPStatus.NOT_MODIFIED, HTTPStatus.USE_PROXY, HTTPStatus.TEMPORARY_REDIRECT, HTTPStatus.PERMANENT_REDIRECT, HTTPStatus.BAD_REQUEST, HTTPStatus.UNAUTHORIZED, HTTPStatus.PAYMENT_REQUIRED, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_ACCEPTABLE, HTTPStatus.PROXY_AUTHENTICATION_REQUIRED, HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.CONFLICT, HTTPStatus.GONE, HTTPStatus.LENGTH_REQUIRED, HTTPStatus.PRECONDITION_FAILED, HTTPStatus.CONTENT_TOO_LARGE, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, HTTPStatus.URI_TOO_LONG, HTTPStatus.REQUEST_URI_TOO_LONG, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, HTTPStatus.RANGE_NOT_SATISFIABLE, HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, HTTPStatus.EXPECTATION_FAILED, HTTPStatus.IM_A_TEAPOT, HTTPStatus.MISDIRECTED_REQUEST, HTTPStatus.UNPROCESSABLE_CONTENT, HTTPStatus.UNPROCESSABLE_ENTITY, HTTPStatus.LOCKED, HTTPStatus.FAILED_DEPENDENCY, HTTPStatus.TOO_EARLY, HTTPStatus.UPGRADE_REQUIRED, HTTPStatus.PRECONDITION_REQUIRED, HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, HTTPStatus.UNAVAILABLE_FOR_LEGAL_REASONS, HTTPStatus.INTERNAL_SERVER_ERROR, HTTPStatus.NOT_IMPLEMENTED, HTTPStatus.BAD_GATEWAY, HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT, HTTPStatus.HTTP_VERSION_NOT_SUPPORTED, HTTPStatus.VARIANT_ALSO_NEGOTIATES, HTTPStatus.INSUFFICIENT_STORAGE, HTTPStatus.LOOP_DETECTED, HTTPStatus.NOT_EXTENDED, HTTPStatus.NETWORK_AUTHENTICATION_REQUIRED]
+(enum) HTTPStatus: Literal[HTTPStatus.CONTINUE, HTTPStatus.SWITCHING_PROTOCOLS, HTTPStatus.PROCESSING, HTTPStatus.EARLY_HINTS, HTTPStatus.OK, HTTPStatus.CREATED, HTTPStatus.ACCEPTED, HTTPStatus.NON_AUTHORITATIVE_INFORMATION, HTTPStatus.NO_CONTENT, HTTPStatus.RESET_CONTENT, HTTPStatus.PARTIAL_CONTENT, HTTPStatus.MULTI_STATUS, HTTPStatus.ALREADY_REPORTED, HTTPStatus.IM_USED, HTTPStatus.MULTIPLE_CHOICES, HTTPStatus.MOVED_PERMANENTLY, HTTPStatus.FOUND, HTTPStatus.SEE_OTHER, HTTPStatus.NOT_MODIFIED, HTTPStatus.USE_PROXY, HTTPStatus.TEMPORARY_REDIRECT, HTTPStatus.PERMANENT_REDIRECT, HTTPStatus.BAD_REQUEST, HTTPStatus.UNAUTHORIZED, HTTPStatus.PAYMENT_REQUIRED, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_ACCEPTABLE, HTTPStatus.PROXY_AUTHENTICATION_REQUIRED, HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.CONFLICT, HTTPStatus.GONE, HTTPStatus.LENGTH_REQUIRED, HTTPStatus.PRECONDITION_FAILED, HTTPStatus.CONTENT_TOO_LARGE, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, HTTPStatus.URI_TOO_LONG, HTTPStatus.REQUEST_URI_TOO_LONG, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, HTTPStatus.RANGE_NOT_SATISFIABLE, HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, HTTPStatus.EXPECTATION_FAILED, HTTPStatus.IM_A_TEAPOT, HTTPStatus.MISDIRECTED_REQUEST, HTTPStatus.UNPROCESSABLE_CONTENT, HTTPStatus.UNPROCESSABLE_ENTITY, HTTPStatus.LOCKED, HTTPStatus.FAILED_DEPENDENCY, HTTPStatus.TOO_EARLY, HTTPStatus.UPGRADE_REQUIRED, HTTPStatus.PRECONDITION_REQUIRED, HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, HTTPStatus.UNAVAILABLE_FOR_LEGAL_REASONS, HTTPStatus.INTERNAL_SERVER_ERROR, HTTPStatus.NOT_IMPLEMENTED, HTTPStatus.BAD_GATEWAY, HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT, HTTPStatus.HTTP_VERSION_NOT_SUPPORTED, HTTPStatus.VARIANT_ALSO_NEGOTIATES, HTTPStatus.INSUFFICIENT_STORAGE, HTTPStatus.LOOP_DETECTED, HTTPStatus.NOT_EXTENDED, HTTPStatus.NETWORK_AUTHENTICATION_REQUIRED]
 ```
 "#
         .trim(),
@@ -1979,6 +2755,69 @@ fn get_test_report_with_closed_library(lib: &str, main: &str) -> String {
 }
 
 #[test]
+fn hover_on_overloaded_function_in_closed_stub() {
+    let stub = r#"
+from typing import overload
+
+@overload
+def convert(value: int) -> int:
+    """Integer overload documentation."""
+
+@overload
+def convert(value: str) -> str:
+    """String overload documentation."""
+
+@overload
+def convert(value: bytes) -> bytes: ...
+"#;
+    let source = r#"
+def convert(value: int | str | bytes) -> int | str | bytes:
+    """Implementation documentation."""
+    return value
+"#;
+    let main = r#"
+from lib import convert
+
+_ = convert("")
+#    ^
+_ = convert(b"")
+#    ^
+"#;
+    for with_source in [false, true] {
+        let mut env = TestEnv::new().with_run_require(Require::Exports);
+        if with_source {
+            env.add_with_path("lib", "lib.py", source);
+        }
+        env.add_with_path("lib", "lib.pyi", stub);
+        env.add("main", main);
+        let (state, handles) = env.to_state();
+        let main_handle = handles("main");
+        let mut transaction = state.transaction();
+        transaction.run(slice::from_ref(&main_handle), Require::Everything, None);
+        assert!(transaction.get_ast(&handles("lib")).is_none());
+
+        let cursors = extract_cursors_for_test(main);
+        let hover_doc = |position| {
+            let hover = get_hover(&transaction, &main_handle, position, false).unwrap();
+            let Contents::MarkupContent(markup) = hover.contents else {
+                panic!("expected Markdown hover");
+            };
+            markup
+                .value
+                .split_once("\n---\n")
+                .map(|(_, doc)| doc.trim().to_owned())
+        };
+        assert_eq!(
+            hover_doc(cursors[0]).as_deref(),
+            Some("String overload documentation."),
+        );
+        let expected = with_source.then_some("Implementation documentation.");
+        assert_eq!(hover_doc(cursors[1]).as_deref(), expected);
+        assert!(transaction.get_ast(&handles("lib")).is_none());
+    }
+}
+
+#[test]
 fn hover_on_property_returning_class_in_closed_library() {
     let lib = r#"
 class Target:
@@ -2013,6 +2852,20 @@ class Factory:
         "```python\n(class) target: type[lib.Outer.Target]\n```\n---\nNested target documentation.",
         report.trim(),
     );
+}
+
+#[test]
+fn hover_on_specialized_class_def_in_closed_library() {
+    let lib = r#"
+class Target[T]:
+    """Target class documentation."""
+    def __init__(self, value: T) -> None: ...
+"#;
+    let main = "from lib import Target\ndef f():\n    X = Target[int]\n    X\n#   ^\n";
+    let report = get_test_report_with_closed_library(lib, main);
+    assert!(report.contains("value: int"), "{report}");
+    assert!(report.contains("-> Target[int]"), "{report}");
+    assert!(report.contains("Target class documentation."), "{report}");
 }
 
 #[test]
@@ -2069,6 +2922,133 @@ f.current_timestamp
         report.contains("The CURRENT_TIMESTAMP() SQL function."),
         "Expected hover to show the class docstring, got: {report}"
     );
+}
+
+#[test]
+fn hover_on_variable_with_trailing_docstring() {
+    let code = r#"
+asdf = 1
+"""docs for asdf"""
+print(asdf)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("docs for asdf"), "{report}");
+}
+
+#[test]
+fn hover_on_type_alias_with_trailing_docstring() {
+    let code = r#"
+type Foo = int
+"""docs for Foo"""
+print(Foo)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("docs for Foo"), "{report}");
+}
+
+#[test]
+fn hover_on_imports_with_trailing_docstrings_in_closed_library() {
+    let lib = r#"
+value = 1
+"""Variable docs."""
+type Alias = int
+"""Alias docs."""
+"#;
+    for (name, docs) in [("value", "Variable docs."), ("Alias", "Alias docs.")] {
+        let main = format!("from lib import {name}\nprint({name})\n#     ^\n");
+        let report = get_test_report_with_closed_library(lib, &main);
+        assert!(report.contains(docs), "{report}");
+    }
+}
+
+#[test]
+fn hover_on_imported_reassignment_does_not_show_earlier_docstring() {
+    let lib = r#"
+value = 1
+"""Integer default."""
+value = "new"
+"#;
+    let main = "from lib import value\nprint(value)\n#     ^\n";
+    let report = get_test_report_with_closed_library(lib, main);
+    assert!(report.contains("(variable) value: str"), "{report}");
+    assert!(!report.contains("Integer default."), "{report}");
+}
+
+#[test]
+fn hover_on_reassigned_variable_uses_resolved_definition_docstring() {
+    let code = r#"
+value = 1
+"""First assignment docs."""
+value = 2
+"""Second assignment docs."""
+print(value)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("Second assignment docs."), "{report}");
+    assert!(!report.contains("First assignment docs."), "{report}");
+}
+
+#[test]
+fn hover_on_shadowing_local_does_not_show_module_variable_docstring() {
+    let code = r#"
+value = 1
+"""Module variable docs."""
+
+def f() -> None:
+    value = 2
+    print(value)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(variable) value: Literal[2]"), "{report}");
+    assert!(!report.contains("Module variable docs."), "{report}");
+}
+
+#[test]
+fn hover_on_variable_does_not_steal_distant_trailing_docstring() {
+    let code = r#"
+asdf = 1
+other = 2
+"""docs for other"""
+print(asdf)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("docs for other"), "{report}");
+}
+
+#[test]
+fn hover_on_walrus_target_does_not_show_assignment_docstring() {
+    let code = r#"
+result = (helper := 1)
+#          ^
+"""Result docs."""
+print(helper)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(report.matches("(variable) helper:").count(), 2, "{report}");
+    assert!(!report.contains("Result docs."), "{report}");
+}
+
+#[test]
+fn hover_on_class_valued_variable_prefers_trailing_docstring() {
+    let code = r#"
+class Target:
+    """Target class docs."""
+
+factory: type[Target] = Target
+"""Factory variable docs."""
+
+print(factory)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("Factory variable docs."), "{report}");
+    assert!(!report.contains("Target class docs."), "{report}");
 }
 
 #[test]
@@ -2307,6 +3287,49 @@ exported()
 }
 
 #[test]
+fn hover_local_symbol_uses_corresponding_stub_docstring() {
+    let mut test_env = TestEnv::new();
+    let lib_code = r#"
+def documented() -> int:
+    """Implementation documentation."""
+    return 1
+
+documented()
+#   ^
+"#;
+    test_env.add_with_path("lib", "lib.py", lib_code);
+    test_env.add_with_path(
+        "lib",
+        "lib.pyi",
+        r#"
+def documented() -> int:
+    """Public stub documentation."""
+    ...
+"#,
+    );
+    let sys_info = test_env.sys_info();
+    let (state, _) = test_env.to_state();
+    let lib_handle = Handle::new(
+        ModuleName::from_str("lib"),
+        ModulePath::memory(PathBuf::from("lib.py")),
+        sys_info,
+    );
+    let position = extract_cursors_for_test(lib_code)[0];
+    let definitions = state
+        .transaction()
+        .find_definition(&lib_handle, position, FindPreference::default())
+        .unwrap();
+    assert!(!definitions.first().module.path().is_interface());
+
+    let report = get_test_report(&state, &lib_handle, position);
+    assert!(
+        report.contains("Public stub documentation."),
+        "got: {report}"
+    );
+    assert!(!report.contains("Implementation documentation."));
+}
+
+#[test]
 fn hover_in_dunder_all_prefers_stub_docstring() {
     let mut test_env = TestEnv::new();
     let lib_code = r#"
@@ -2537,6 +3560,483 @@ Person()
 }
 
 #[test]
+fn hover_on_constructor_falls_back_to_class_docstring() {
+    // When __init__ has no docstring but the class does, hover should show the class docstring.
+    let code = r#"
+class Person:
+    """Person class docstring."""
+    def __init__(self, name: str, age: int) -> None: ...
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Person class docstring."),
+        "Expected constructor hover to show class docstring when __init__ has none, got: {report}"
+    );
+    // Also verify the signature is shown
+    assert!(
+        report.contains("-> Person"),
+        "Expected constructor hover to show signature, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_falls_back_to_class_docstring_for_new() {
+    // When __new__ has no docstring but the class does, hover should show the class docstring.
+    let code = r#"
+class Person:
+    """Person class docstring."""
+    def __new__(cls) -> Person: ...
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Person class docstring."),
+        "Expected __new__ hover to show class docstring when __new__ has none, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_no_class_docstring() {
+    // When neither __init__ nor class has a docstring, hover should not show a docstring section.
+    let code = r#"
+class Person:
+    def __init__(self, name: str, age: int) -> None: ...
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        !report.contains("---"),
+        "Expected constructor hover to not show docstring section when neither has one, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_cross_module_falls_back_to_class_docstring() {
+    // When __init__ has no docstring but the class does, hover should show the class docstring
+    // even when the class is imported from another module.
+    let lib = r#"
+class Person:
+    """Person class docstring from lib."""
+    def __init__(self, name: str, age: int) -> None: ...
+"#;
+    let code = r#"
+from lib import Person
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("lib", lib)],
+        get_test_report,
+    );
+    assert!(
+        report.contains("Person class docstring from lib."),
+        "Expected constructor hover to show class docstring from lib when __init__ has none, got: {report}"
+    );
+    // Also verify the signature is shown
+    assert!(
+        report.contains("-> Person"),
+        "Expected constructor hover to show signature, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_module_attribute_falls_back_to_class_docstring() {
+    let lib = r#"
+class Person:
+    """Person class docstring from lib."""
+    def __init__(self, name: str) -> None: ...
+"#;
+    let code = r#"
+import lib
+
+lib.Person()
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", code), ("lib", lib)],
+        get_test_report,
+    );
+    assert!(
+        report.contains("Person class docstring from lib."),
+        "Expected module-qualified constructor hover to show the class docstring, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_class_alias_falls_back_to_class_docstring() {
+    let code = r#"
+class Person:
+    """Person class docstring."""
+    def __init__(self, name: str) -> None: ...
+
+Alias = Person
+Alias()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Person class docstring."),
+        "Expected aliased constructor hover to show the class docstring, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_constructor_ignores_blank_method_docstring() {
+    let code = r#"
+class Person:
+    """Person class docstring."""
+    def __init__(self, name: str) -> None:
+        """   """
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Person class docstring."),
+        "Expected a whitespace-only __init__ docstring to fall back to the class docstring, got: {report}"
+    );
+}
+
+#[test]
+fn hover_constructor_followup_nested_expression() {
+    for expression in [
+        "people = [Person()]\n#         ^",
+        "consume(Person())\n#       ^",
+        "f\"{Person()}\"\n#  ^",
+    ] {
+        let code = format!(
+            r#"
+class Person:
+    """Nested class documentation."""
+    def __init__(self) -> None: pass
+
+def consume(value): pass
+
+{expression}
+"#
+        );
+        let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+        assert!(report.contains("__init__"), "got: {report}");
+        assert!(
+            report.contains("Nested class documentation."),
+            "got: {report}"
+        );
+        assert!(report.contains("-> Person"), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_constructor_followup_identifier_end() {
+    let code = r#"
+class Person:
+    """Boundary class documentation."""
+    def __init__(self) -> None: pass
+
+Person()
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("__init__"), "got: {report}");
+    assert!(
+        report.contains("Boundary class documentation."),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_constructor_followup_method_documentation_wins() {
+    let code = r#"
+class Person:
+    """Class documentation."""
+    def __init__(self) -> None:
+        """Constructor documentation."""
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Constructor documentation."),
+        "got: {report}"
+    );
+    assert!(!report.contains("Class documentation."), "got: {report}");
+}
+
+#[test]
+fn hover_constructor_followup_inherited_constructor() {
+    let code = r#"
+class Person:
+    """Class with an inherited constructor."""
+
+Person()
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Class with an inherited constructor."),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_constructor_followup_explicit_method_call() {
+    let code = r#"
+class Person:
+    """Class documentation."""
+    def __init__(self) -> None: pass
+
+    def reset(self) -> None:
+        self.__init__()
+#              ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("__init__"), "got: {report}");
+    assert!(!report.contains("Class documentation."), "got: {report}");
+}
+
+#[test]
+fn hover_constructor_followup_specialized_generic_callee() {
+    let code = r#"
+class Box[T]:
+    def __init__(self, value: T) -> None: pass
+
+Box[int](1)
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("value: int"), "got: {report}");
+    assert!(report.contains("self: Box[int]"), "got: {report}");
+}
+
+#[test]
+fn hover_constructor_followup_chained_call_argument() {
+    let code = r#"
+class C:
+    def __init__(self, x: int) -> None: pass
+    def copy(self) -> "C":
+        return type(self)(1)
+#                   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("self: Self@C"), "got: {report}");
+}
+
+#[test]
+fn hover_constructor_followup_chained_getattr_arguments() {
+    for (cursor, expected) in [
+        ("#                  ^", "obj: object"),
+        ("#                       ^", "name: str"),
+    ] {
+        let code = format!(
+            "def use(obj: object, name: str):\n    return getattr(obj, name)()\n{cursor}\n"
+        );
+        let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+        assert!(report.contains(expected), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_constructor_followup_subscript_callee_components() {
+    for (cursor, expected) in [
+        ("#          ^", "handlers: dict[str,"),
+        ("#                   ^", "key: str"),
+    ] {
+        let code = format!(
+            "from typing import Callable\ndef use(handlers: dict[str, Callable[[], int]], key: str) -> int:\n    return handlers[key]()\n{cursor}\n"
+        );
+        let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+        assert!(report.contains("(parameter)"), "got: {report}");
+        assert!(report.contains(expected), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_constructor_followup_stub_class_documentation() {
+    for stub_docstring in [
+        "",
+        "    \"\"\"   \"\"\"\n",
+        "    \"\"\"Stub class documentation.\"\"\"\n",
+    ] {
+        for call in ["Person()", "Alias()", "lib.Person()"] {
+            let mut env = TestEnv::new().with_run_require(Require::Exports);
+            env.add_with_path(
+                "lib",
+                "lib.py",
+                r#"
+class Person:
+    """Implementation class documentation."""
+    def __init__(self) -> None: pass
+"#,
+            );
+            env.add_with_path(
+                "lib",
+                "lib.pyi",
+                &format!("class Person:\n{stub_docstring}    def __init__(self) -> None: ...\n"),
+            );
+            let cursor = if call.starts_with("lib.") {
+                "#   ^"
+            } else {
+                "#^"
+            };
+            let main =
+                format!("import lib\nfrom lib import Person\nAlias = Person\n{call}\n{cursor}\n");
+            env.add("main", &main);
+            let (state, handles) = env.to_state();
+            let main_handle = handles("main");
+            let mut transaction = state.transaction();
+            transaction.run(slice::from_ref(&main_handle), Require::Everything, None);
+            assert!(transaction.get_ast(&handles("lib")).is_none());
+            let hover = get_hover(
+                &transaction,
+                &main_handle,
+                extract_cursors_for_test(&main)[0],
+                true,
+            )
+            .expect("constructor hover should be available");
+            let Contents::MarkupContent(markup) = hover.contents else {
+                panic!("expected Markdown hover contents");
+            };
+            let has_stub_docstring = stub_docstring.contains("Stub class documentation.");
+            assert_eq!(
+                markup.value.contains("Stub class documentation."),
+                has_stub_docstring,
+                "got: {}",
+                markup.value
+            );
+            assert_eq!(
+                markup.value.contains("Implementation class documentation."),
+                !has_stub_docstring,
+                "got: {}",
+                markup.value
+            );
+            assert!(transaction.get_ast(&handles("lib")).is_none());
+        }
+    }
+}
+
+#[test]
+fn hover_constructor_followup_alias_does_not_borrow_factory_documentation() {
+    let mut env = TestEnv::new();
+    env.add_with_path(
+        "lib",
+        "lib.py",
+        r#"
+def Person() -> object:
+    """Factory implementation documentation."""
+    return object()
+"#,
+    );
+    env.add_with_path(
+        "lib",
+        "lib.pyi",
+        "class Person:\n    def __init__(self) -> None: ...\n",
+    );
+    let main = "from lib import Person\nAlias = Person\nAlias()\n#^\n";
+    env.add("main", main);
+    let (state, handles) = env.to_state();
+    let report = get_test_report(&state, &handles("main"), extract_cursors_for_test(main)[0]);
+    assert!(report.contains("__init__"), "got: {report}");
+    assert!(
+        !report.contains("Factory implementation documentation."),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_docstring_followup_blank_source_documentation() {
+    for literal in [
+        "\"\"\"   \"\"\"",
+        "\"\"\"\n\t\n    \"\"\"",
+        "\"\"\"\r\n\t\r\n    \"\"\"",
+    ] {
+        let code =
+            format!("def documented() -> None:\n    {literal}\n    pass\n\ndocumented()\n#^\n");
+        let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+        assert!(report.contains("(function) documented"), "got: {report}");
+        assert!(!report.contains("---"), "got: {report}");
+    }
+}
+
+#[test]
+fn hover_docstring_followup_nested_class_does_not_borrow_toplevel_documentation() {
+    let mut env = TestEnv::new();
+    env.add_with_path(
+        "lib",
+        "lib.py",
+        r#"
+class Person:
+    """Unrelated top-level documentation."""
+
+class Outer:
+    class Person:
+        def __init__(self) -> None: pass
+"#,
+    );
+    env.add_with_path(
+        "lib",
+        "lib.pyi",
+        "class Outer:\n    class Person:\n        def __init__(self) -> None: ...\n",
+    );
+    let main = "from lib import Outer\nAlias = Outer.Person\nAlias()\n#^\n";
+    env.add("main", main);
+    let (state, handles) = env.to_state();
+    let report = get_test_report(&state, &handles("main"), extract_cursors_for_test(main)[0]);
+    assert!(report.contains("__init__"), "got: {report}");
+    assert!(
+        !report.contains("Unrelated top-level documentation."),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_docstring_followup_stub_constructor_method_precedence() {
+    let mut env = TestEnv::new();
+    env.add_with_path(
+        "lib",
+        "lib.py",
+        r#"
+class Person:
+    """Implementation class documentation."""
+    def __init__(self) -> None:
+        """Implementation method documentation."""
+"#,
+    );
+    env.add_with_path(
+        "lib",
+        "lib.pyi",
+        r#"
+class Person:
+    """Stub class documentation."""
+    def __init__(self) -> None:
+        """Stub method documentation."""
+        ...
+"#,
+    );
+    let main = "from lib import Person\nAlias = Person\nAlias()\n#^\n";
+    env.add("main", main);
+    let (state, handles) = env.to_state();
+    let report = get_test_report(&state, &handles("main"), extract_cursors_for_test(main)[0]);
+    assert!(
+        report.contains("Stub method documentation."),
+        "got: {report}"
+    );
+    assert!(
+        !report.contains("Implementation method documentation."),
+        "got: {report}"
+    );
+    assert!(!report.contains("class documentation."), "got: {report}");
+}
+
+#[test]
 fn hover_over_in_operator_shows_contains_dunder() {
     let code = r#"
 class Container:
@@ -2675,6 +4175,32 @@ y = 1 or 2
                 end: Position::new(3, 10),
             }),
         ]
+    );
+}
+
+#[test]
+fn hover_over_binary_operator_highlights_binary_expression() {
+    let code = r#"
+x = 1 | 2
+#     ^
+"#;
+    let mut test_env = TestEnv::new();
+    test_env.add("main", code);
+    let (state, handle) = test_env
+        .with_default_require_level(Require::Exports)
+        .to_state();
+    let handle = handle("main");
+    let position = extract_cursors_for_test(code)[0];
+    let range = match get_hover(&state.transaction(), &handle, position, false) {
+        Some(hover) => hover.range,
+        None => panic!("Expected hover result for binary operator"),
+    };
+    assert_eq!(
+        range,
+        Some(Range {
+            start: Position::new(1, 4),
+            end: Position::new(1, 9),
+        })
     );
 }
 
@@ -3251,7 +4777,32 @@ Box[str]("hello")
     );
 }
 
-// Regression test for https://github.com/facebook/pyrefly/issues/3240
+#[test]
+fn hover_on_prepared_constructor_argument() {
+    let code = r#"
+class Base: ...
+class Child(Base): ...
+
+class Box[T]:
+    def __init__(self, value: T) -> None: ...
+
+class Receiver[T]:
+    def __init__(self, value: T, other: object) -> None: ...
+
+def identity[T](value: T) -> T:
+    return value
+
+result: Receiver[str] | Receiver[int] = Receiver(1, Box(identity(Child())))
+#                                                          ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("def identity[T](value: T) -> T"),
+        "got: {report}"
+    );
+}
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/3240
 #[test]
 fn hover_on_generic_metaclass_constructor_does_not_show_inference_var() {
     let code = r#"
@@ -3373,6 +4924,128 @@ result = [x for x in x if x in [1]]
         report.contains("__contains__"),
         "Second 'in' should show __contains__ hover, got: {report}"
     );
+}
+
+#[test]
+fn hover_imported_constructor_after_default_edit() {
+    for retention in [Require::Exports, Require::Everything] {
+        for exported_alias in [false, true] {
+            let mut library = r#"
+from dataclasses import dataclass, field
+
+@dataclass
+class C:
+    x: int = field(default=1)
+"#
+            .to_owned();
+            let caller = if exported_alias {
+                library.push_str("init = C.__init__\n");
+                "from lib import init\ninit\n"
+            } else {
+                "from lib import C\ninit = C.__init__\ninit\n"
+            };
+            let mut env = TestEnv::new().with_default_require_level(retention);
+            env.add_with_path("lib", "lib.py", &library);
+            env.add_with_path("main", "main.py", caller);
+            let (state, handle) = env.to_state();
+            let main = handle("main");
+            let position = TextSize::try_from(caller.rfind("init").unwrap()).unwrap();
+            let before = get_test_report(&state, &main, position);
+            assert!(
+                before
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("x:int=1"),
+                "{before}"
+            );
+
+            let mut transaction = state.new_committable_transaction(retention, None);
+            transaction.as_mut().set_memory(vec![(
+                PathBuf::from("lib.py"),
+                Some(Arc::new(FileContents::from_source(
+                    library.replace("default=1", "default=2"),
+                ))),
+            )]);
+            transaction
+                .as_mut()
+                .run(slice::from_ref(&main), Require::Everything, None);
+            state.commit_transaction(transaction, None);
+            let after = get_test_report(&state, &main, position);
+            assert!(
+                after
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("x:int=2"),
+                "retention={retention:?}; exported_alias={exported_alias}; {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hover_shows_dataclass_field_defaults() {
+    let code = r#"
+from dataclasses import dataclass, field
+from typing import Literal
+
+def make_default() -> Literal[7]:
+    return 7
+
+@dataclass
+class Base:
+    name: str = field(default="example")
+
+@dataclass
+class Model(Base):
+    optional: str | None = field(default=None)
+    count: int = field(default=42, kw_only=True)
+    enabled: bool = field(default=False)
+    ratio: float = field(default=-1.5)
+    mode: int = field(default=0o777)
+    generated: int = field(default_factory=make_default)
+
+Model
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    let compact = report.split_whitespace().collect::<String>();
+    for expected in [
+        "name:str='example'",
+        "optional:str|None=None",
+        "count:int=42",
+        "enabled:bool=False",
+        "ratio:float=-1.5",
+        "mode:int=0o777",
+        "generated:int=...",
+    ] {
+        assert!(
+            compact.contains(expected),
+            "Expected {expected}, got: {report}"
+        );
+    }
+}
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/4802.
+#[test]
+fn hover_shows_mapped_column_defaults() {
+    let code = r#"
+from sqlalchemy.orm import DeclarativeBase, Mapped, MappedAsDataclass, mapped_column
+from sqlalchemy.sql.sqltypes import String
+
+class Model(MappedAsDataclass, DeclarativeBase):
+    icon: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+
+Model
+#^
+"#;
+    let sqlalchemy_path =
+        env::var("SQLALCHEMY_TEST_PATH").expect("SQLALCHEMY_TEST_PATH must be set");
+    let mut env = TestEnv::new_with_site_package_paths(&[&sqlalchemy_path]);
+    env.add("main", code);
+    let (state, handle) = env.to_state();
+    let position = extract_cursors_for_test(code)[0];
+    let report = get_test_report(&state, &handle("main"), position);
+    assert!(report.contains("icon: str | None = None"), "{report}");
 }
 
 #[test]
@@ -3649,4 +5322,467 @@ Widget(1)
         "got: {report}"
     );
     assert!(!report.contains("from the stub"), "got: {report}");
+}
+
+#[test]
+fn hover_inside_quoted_annotation() {
+    // Hovering a name inside a forward-reference string shows that name, not the string.
+    let code = r#"
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lib import Helper
+
+class Model:
+    """Model docs."""
+
+a: Model
+#  ^
+b: "Model"
+#   ^
+c: list[Helper]
+#       ^
+d: "dict[str, list[Helper]]"
+#                   ^
+"#;
+    let mut env = TestEnv::new();
+    env.add("main", code);
+    env.add("lib", "class Helper: ...\n");
+    let (state, handle_for_name) = env.to_state();
+    let handle = handle_for_name("main");
+    let [unquoted_model, quoted_model, unquoted_helper, quoted_helper] =
+        extract_cursors_for_test(code)[..]
+    else {
+        panic!("expected four cursors");
+    };
+    let hover = |position| get_test_report(&state, &handle, position);
+
+    assert!(
+        hover(quoted_model).contains("Model docs."),
+        "got: {}",
+        hover(quoted_model)
+    );
+    assert_eq!(hover(unquoted_model), hover(quoted_model));
+    assert!(
+        hover(quoted_helper).contains("Helper"),
+        "got: {}",
+        hover(quoted_helper)
+    );
+    assert_eq!(hover(unquoted_helper), hover(quoted_helper));
+}
+
+#[test]
+fn hover_repeated_live_conditional_method() {
+    let mut env = TestEnv::new_with_version(PythonVersion::new(3, 12, 0));
+    env.add_with_path("m", "m.pyi", "class C:\n    def f(self) -> int: ...\n");
+    env.add_with_path(
+        "m",
+        "m.py",
+        "import sys\nclass C:\n    if sys.version_info >= (3, 8):\n        def f(self) -> int:\n            \"\"\"First.\"\"\"\n            return 0\n    if sys.version_info >= (3, 10):\n        def f(self) -> int:\n            \"\"\"Last.\"\"\"\n            return 1\n",
+    );
+    let main = "from m import C\nC().f()\n#   ^\n";
+    env.add("main", main);
+    let (state, handle) = env.to_state();
+    let report = get_test_report(&state, &handle("main"), extract_cursors_for_test(main)[0]);
+    assert!(report.contains("Last."), "got: {report}");
+    assert!(!report.contains("First."), "got: {report}");
+    assert!(report.contains("int"), "got: {report}");
+}
+
+#[test]
+fn hover_shows_parameter_doc_for_method_keyword_argument() {
+    let code = r#"
+class C:
+    def method(self, x: int) -> None:
+        """
+        Args:
+            x: documentation for x
+        """
+
+C().method(x=1)
+#          ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("documentation for x"),
+        "Expected parameter documentation for x, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_function_shows_annotated_doc_parameter_documentation() {
+    let lib = r#"
+from typing import Annotated
+from typing_extensions import Doc
+
+def greet(
+#    ^
+    name: Annotated[str, Doc("The user's name.")],
+    greeting: Annotated[str, Doc("How to greet the user.")] = "Hello",
+    loud: bool = False,
+) -> None:
+    """Greet a user."""
+"#;
+    let main = r#"
+from lib import greet
+greet("Ada")
+# ^
+"#;
+    let report = get_batched_lsp_operations_report(
+        &[("lib", lib), ("main", main)],
+        |state, handle, position| match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        },
+    );
+    assert_eq!(
+        r#"
+# lib.py
+5 | def greet(
+         ^
+```python
+(function) greet: def greet(
+    name    : str,
+    greeting: str  = 'Hello',
+    loud    : bool = False
+) -> None: ...
+```
+---
+Greet a user.
+
+---
+**Parameter `name`**
+The user's name.
+
+**Parameter `greeting`**
+How to greet the user.
+
+
+# main.py
+3 | greet("Ada")
+      ^
+```python
+(function) greet: def greet(
+    name    : str,
+    greeting: str  = 'Hello',
+    loud    : bool = False
+) -> None: ...
+```
+---
+Greet a user.
+
+---
+**Parameter `name`**
+The user's name.
+
+**Parameter `greeting`**
+How to greet the user.
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn hover_shows_annotated_doc_parameter_documentation() {
+    let code = r#"
+from typing import Annotated
+
+class Doc:
+    def __init__(self, documentation: str, /) -> None: ...
+
+def greet(name: Annotated[str, Doc("Who to greet")]) -> None:
+    print(name)
+#         ^
+
+greet(name="x")
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        report.matches("**Parameter `name`**").count(),
+        2,
+        "Expected parameter documentation at both cursors, got: {report}"
+    );
+    assert_eq!(report.matches("Who to greet").count(), 2);
+}
+
+#[test]
+fn hover_on_override_without_docstring_shows_base_docstring() {
+    let code = r#"
+class SettingsProvider:
+    def get_setting(self, key: str) -> str | None:
+        """Return the setting value, or None if it is not configured."""
+        return None
+
+class DictSettingsProvider(SettingsProvider):
+    def get_setting(self, key: str) -> str | None:
+        return None
+
+DictSettingsProvider().get_setting("x")
+#                        ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("Return the setting value"),
+        "Expected base class docstring on override hover, got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_override_with_docstring_prefers_own_docstring() {
+    let code = r#"
+class Base:
+    def f(self) -> None:
+        """Base docstring."""
+
+class Child(Base):
+    def f(self) -> None:
+        """Child docstring."""
+
+Child().f()
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("Child docstring."), "got: {report}");
+    assert!(!report.contains("Base docstring."), "got: {report}");
+}
+
+#[test]
+fn hover_on_override_falls_back_to_base_py_docstring() {
+    let mut test_env = TestEnv::new();
+    test_env.add_with_path(
+        "lib",
+        "lib.py",
+        r#"class Base:
+    def f(self) -> None:
+        """Base documentation."""
+
+    def g(self) -> None:
+        """Implementation documentation."""
+"#,
+    );
+    test_env.add_with_path(
+        "lib",
+        "lib.pyi",
+        r#"class Base:
+    def f(self) -> None: ...
+    def g(self) -> None:
+        """Stub documentation."""
+"#,
+    );
+    let main_code = r#"from lib import Base
+
+class Child(Base):
+    def f(self) -> None:
+        pass
+
+    def g(self) -> None:
+        pass
+
+Child().f()
+#       ^
+Child().g()
+#       ^
+"#;
+    test_env.add("main", main_code);
+    let (state, handle) = test_env.to_state();
+    let main_handle = handle("main");
+    let reports = extract_cursors_for_test(main_code)
+        .into_iter()
+        .map(|position| get_test_report(&state, &main_handle, position))
+        .collect::<Vec<_>>();
+
+    assert!(
+        reports[0].contains("Base documentation."),
+        "got: {}",
+        reports[0]
+    );
+    assert!(
+        reports[1].contains("Stub documentation."),
+        "got: {}",
+        reports[1]
+    );
+    assert!(
+        !reports[1].contains("Implementation documentation."),
+        "got: {}",
+        reports[1]
+    );
+}
+
+#[test]
+fn hover_on_override_inherits_docstring_in_mro_order() {
+    let code = r#"
+class Root:
+    def f(self) -> None:
+        """Root docstring."""
+
+class A(Root):
+    pass
+
+class B(Root):
+    def f(self) -> None:
+        """B docstring."""
+
+class Child(A, B):
+    def f(self) -> None:
+        pass
+
+Child().f()
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+17 | Child().f()
+             ^
+```python
+(method) f: def f(self: Child) -> None: ...
+```
+---
+B docstring."#
+            .trim(),
+        report.trim()
+    );
+}
+
+#[test]
+fn hover_on_name_bound_to_override_does_not_inherit_docstring() {
+    let code = r#"
+class Base:
+    def f(self) -> None:
+        """Base docstring."""
+
+class Child(Base):
+    def f(self) -> None:
+        pass
+
+class Holder:
+    callback = Child.f
+#   ^
+    """Field docstring."""
+    f = Child.f
+#   ^
+    """Same-name field docstring."""
+
+bound = Child().f
+print(bound)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 |     callback = Child.f
+         ^
+```python
+(function) callback: def f(self: Child) -> None: ...
+```
+---
+Field docstring.
+
+14 |     f = Child.f
+         ^
+```python
+(function) f: def f(self: Child) -> None: ...
+```
+---
+Same-name field docstring.
+
+19 | print(bound)
+           ^
+```python
+(method) bound: def f(self: Child) -> None: ...
+```"#
+            .trim(),
+        report.trim()
+    );
+}
+
+#[test]
+fn hover_on_private_method_does_not_inherit_docstring() {
+    let code = r#"
+class Base:
+    def __helper(self) -> None:
+        """Base docstring."""
+
+class Child(Base):
+    def __helper(self) -> None:
+        pass
+
+    def run(self) -> None:
+        self.__helper()
+#              ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(
+        r#"
+# main.py
+11 |         self.__helper()
+                    ^
+```python
+(method) __helper: def __helper(self: Self@Child) -> None: ...
+```"#
+            .trim(),
+        report.trim()
+    );
+}
+
+#[test]
+fn hover_kind_of_enum_and_module_attributes() {
+    let lib = r#"
+from enum import Enum
+class Color(Enum):
+    RED = 1
+value = 1
+CONST = 2
+"#;
+    let code = r#"
+import lib
+from lib import Color
+Color.RED
+#     ^
+lib.Color
+#    ^
+lib.value
+#    ^
+lib.CONST
+#    ^
+"#;
+    let report = get_batched_lsp_operations_report(
+        &[("main", code), ("lib", lib)],
+        |state, handle, position| {
+            let hover = get_test_report(state, handle, position);
+            hover.lines().nth(1).unwrap_or_default().to_owned()
+        },
+    );
+    assert_eq!(
+        r#"
+# main.py
+4 | Color.RED
+          ^
+(enum member) RED: Literal[lib.Color.RED]
+
+6 | lib.Color
+         ^
+(enum) Color: type[lib.Color]
+
+8 | lib.value
+         ^
+(variable) value: int
+
+10 | lib.CONST
+          ^
+(constant) CONST: Literal[2]
+
+
+# lib.py
+"#
+        .trim(),
+        report.trim()
+    );
 }

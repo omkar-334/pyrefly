@@ -4,6 +4,9 @@
 
 Pyrefly is a fast language server and type checker for Python.
 
+The GitHub repository is `pyrefly-org/pyrefly`. Use this name in commands rather
+than the former `facebook/pyrefly` or `meta/pyrefly` names.
+
 Architecture:
 
 - Written in Rust using Buck (mostly for meta developers) and cargo (mostly for
@@ -121,8 +124,35 @@ run alone does not establish cross-platform correctness.
   concepts, because doing so reduces comprehensibility.
 - Write comments and documentation as statements of current truth. Never narrate
   corrections, prior framings, or what changed.
-- When adding or modifying configuration options or command line flags, the corresponding
-  docs should be updated.
+
+### User-facing documentation
+
+User-facing documentation should be concise and include only the information
+necessary to understand how to use Pyrefly. Focus on explaining key concepts.
+Do not exhaustively enumerate implementation details or edge case behavior.
+
+When adding or modifying configuration options, command line flags, or error
+kinds, make the *minimal* updates to the corresponding docs to keep them
+complete and up-to-date. Every error kind should have a small, self-contained
+code example.
+
+Every docs change for a new or deprecated feature needs a version tag, so that
+readers on older releases can tell what their version supports:
+
+- Wrap docs for a new feature in `<Since version="X.Y.Z">`, or set `since: X.Y.Z`
+  in the front matter of a page about a new feature.
+- When deprecating a feature, add `deprecated="X.Y.Z"` to the `<Since>` tag
+  around its docs, or wrap them in `<Since deprecated="X.Y.Z">`.
+- Use the next minor release: the version in `version.bzl` without its `-dev.N`
+  suffix, or the minor after it if `version.bzl` holds a release version. Use a
+  patch version only for a change that will ship in a patch release.
+
+CI fails when a new error kind, config option, IDE setting, or page has no tag.
+Other additions, such as a new flag described in a paragraph, are not checked, so
+tag them too. See "Versioned content" in `website/README.md` for details.
+
+**When fixing a bug, do not make the documentation longer.** Only fix
+inaccuracies in the existing documentation.
 
 ## Commit Messages
 
@@ -134,6 +164,11 @@ Do not write a laundry list of implementation changes. Focus on:
 - **Why**: what problem or design gap motivated the change
 - **What** (high level): the approach or solution, not individual file edits
 - **Why it works**: how the code changes realize the solution
+
+## Shape-stub packaging
+
+Before changing `tensor-shapes` package layouts, dependencies, or the shape-stub
+build/publish workflows, read `tensor-shapes/AGENTS.md`.
 
 ## Development environments
 

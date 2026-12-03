@@ -19,7 +19,9 @@ use pyrefly_types::callable::Required;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::function::FunctionKind;
+use pyrefly_types::keywords::DataclassFieldDefault;
 use pyrefly_types::keywords::DataclassFieldKeywords;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::lit_int::LitInt;
 use pyrefly_types::literal::Lit;
 use pyrefly_util::gas::Gas;
@@ -34,6 +36,7 @@ use starlark_map::small_set::SmallSet;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
+use crate::alt::callable::ArgMap;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::class::class_field::DataclassMember;
@@ -52,6 +55,7 @@ use crate::binding::binding::BindingTypeAlias;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::pydantic::EXTRA;
+use crate::binding::pydantic::FROM_ATTRIBUTES;
 use crate::binding::pydantic::FROZEN;
 use crate::binding::pydantic::FROZEN_DEFAULT;
 use crate::binding::pydantic::GET_PYDANTIC_CORE_SCHEMA;
@@ -64,8 +68,11 @@ use crate::binding::pydantic::STRICT_DEFAULT;
 use crate::binding::pydantic::STRICT_TYPES;
 use crate::binding::pydantic::VALIDATE_BY_ALIAS;
 use crate::binding::pydantic::VALIDATE_BY_NAME;
+use crate::binding::pydantic::VALIDATION_FLAGS;
 use crate::error::collector::ErrorCollector;
+use crate::solver::solver::ArgumentKey;
 use crate::types::class::Class;
+use crate::types::types::Forallable;
 use crate::types::types::Type;
 
 fn int_literal_from_type(ty: &Type) -> Option<&LitInt> {
@@ -105,7 +112,8 @@ impl PydanticRangeConstraints {
 #[derive(Clone)]
 struct PydanticParamConstraint {
     field_name: Name,
-    constraints: PydanticRangeConstraints,
+    range: Option<PydanticRangeConstraints>,
+    lax_type: Option<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +138,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         let mro = self.get_mro_for_class(class);
         for base_type in mro.ancestors_no_object() {
-            if base_type.has_qname(ModuleName::pydantic_root_model().as_str(), "RootModel") {
+            if base_type.is(KnownClass::PydanticRootModel) {
                 let targs = base_type.targs().as_slice();
                 if let Some(root_type) = targs.last().cloned() {
                     return Some((root_type, has_strict));
@@ -145,20 +153,50 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         cls: &Class,
         root_model_type: Type,
-        has_strict: bool,
+        type_strict: bool,
+        dataclass: Option<&DataclassMetadata>,
     ) -> ClassSynthesizedField {
         let is_any_or_quantified =
             root_model_type.is_any() || matches!(root_model_type, Type::Quantified(_));
-        let has_default = matches!(
-            self.get_dataclass_member(cls, &ROOT),
-            DataclassMember::Field(_, keywords) if keywords.default.is_some()
-        );
+        let keywords = match self.get_dataclass_member(cls, &ROOT) {
+            DataclassMember::Field(_, keywords) => Some(keywords),
+            _ => None,
+        };
+        let model_strict = dataclass.is_some_and(|dataclass| dataclass.kws.strict);
+        let accepts_any_input = dataclass.is_some_and(|dataclass| {
+            dataclass.pydantic_validator_replaces_all_input()
+                || dataclass.pydantic_field_accepts_any_input(&ROOT, keywords.as_ref())
+        });
+        let has_strict = type_strict
+            || match keywords.as_ref().and_then(|keywords| keywords.strict) {
+                Some(false) => false,
+                Some(true) => model_strict || Self::is_pydantic_root_leaf_type(&root_model_type),
+                None => model_strict,
+            };
+        let has_default = keywords.is_some_and(|keywords| keywords.default.is_some());
         let root_requiredness = if is_any_or_quantified || has_default {
             Required::Optional(None)
         } else {
             Required::Required
         };
-        let root_model_type = if is_any_or_quantified || has_strict {
+        // A nested Pydantic model can validate raw input even when the enclosing root is strict.
+        let has_nested_model = || {
+            root_model_type.any(|ty| {
+                let Type::ClassType(cls) = ty else {
+                    return false;
+                };
+                matches!(
+                    self.get_metadata_for_class(cls.class_object())
+                        .pydantic_model_kind(),
+                    Some(
+                        PydanticModelKind::BaseModel | RootModel | PydanticModelKind::BaseSettings
+                    )
+                )
+            })
+        };
+        let root_model_type = if !accepts_any_input
+            && (is_any_or_quantified || (has_strict && !has_nested_model()))
+        {
             root_model_type
         } else {
             self.heap.mk_any_explicit()
@@ -167,6 +205,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let params = vec![self.class_self_param(cls, false), root_param];
         let ty = self.synthesized_method(cls, dunder::INIT, params, self.heap.mk_none());
         ClassSynthesizedField::new(ty)
+    }
+
+    fn is_pydantic_root_leaf_type(ty: &Type) -> bool {
+        let inner = match ty {
+            Type::Union(union) => {
+                let mut non_none = union.members.iter().filter(|m| !matches!(m, Type::None));
+                match (non_none.next(), non_none.next()) {
+                    (Some(single), None) => single,
+                    _ => return false,
+                }
+            }
+            other => other,
+        };
+        matches!(inner, Type::ClassType(cls) if cls.targs().as_slice().is_empty())
     }
 
     /// Synthesizes BaseModel's typed signature or exposes an inherited nonstandard implementation.
@@ -181,10 +233,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if member.defining_class == *cls {
             return None;
         }
-        if !member
-            .defining_class
-            .has_toplevel_qname(ModuleName::pydantic().as_str(), "BaseModel")
-        {
+        if !member.defining_class.is(KnownClass::PydanticBaseModel) {
             // An earlier synthesized base must not mask a real override later in the MRO.
             let visible = self.get_class_member_ignoring_own_synthesized(cls, &MODEL_CONSTRUCT)?;
             return (visible.value.as_ref() != member.value.as_ref()).then(|| {
@@ -213,18 +262,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             fields_set,
         ];
-        for (name, field, flags) in self.iter_fields(cls, dataclass, false, kw_only_by_class) {
-            let required = if flags.default.is_some() {
-                Required::Optional(None)
-            } else {
-                Required::Required
-            };
-            params.push(Param::KwOnly(name, field.ty(), required));
-        }
+        params.extend(
+            self.iter_fields(cls, dataclass, false, kw_only_by_class)
+                .into_iter()
+                .map(|(name, field, _)| Param::KwOnly(name, field.ty(), Required::Optional(None))),
+        );
         if dataclass.kws.extra {
             params.push(Param::Kwargs(None, self.heap.mk_any_explicit()));
         }
-        let mut metadata = FuncMetadata::method(cls, MODEL_CONSTRUCT);
+        let mut metadata = FuncMetadata::method(self, cls, MODEL_CONSTRUCT);
         metadata.flags.is_classmethod = true;
         let ty = self.heap.mk_function(Function {
             signature: Callable::list(ParamList::new(params), self_type),
@@ -238,9 +284,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls: &Class,
         attr_name: &Name,
     ) -> Option<Type> {
-        if !cls.has_toplevel_qname(ModuleName::pydantic_root_model().as_str(), "RootModel")
-            || *attr_name != dunder::INIT
-        {
+        if !cls.is(KnownClass::PydanticRootModel) || *attr_name != dunder::INIT {
             return None;
         }
         let tparams = self.get_class_tparams(cls)?;
@@ -249,7 +293,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let tparam = tparams.iter().next()?;
         let root_model_type = self.heap.mk_quantified(tparam.clone());
         Some(
-            self.get_pydantic_root_model_init(cls, root_model_type, false)
+            self.get_pydantic_root_model_init(cls, root_model_type, false, None)
                 .inner
                 .ty(),
         )
@@ -257,7 +301,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub fn is_pydantic_strict_metadata(&self, ty: &Type) -> bool {
         match ty {
-            Type::ClassType(cls) => cls.has_qname(ModuleName::pydantic_types().as_str(), "Strict"),
+            Type::ClassType(cls) => cls.is(KnownClass::PydanticStrict),
             _ => false,
         }
     }
@@ -360,7 +404,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             Type::ClassType(cls) => {
-                if cls.has_qname(ModuleName::pydantic_root_model().as_str(), "RootModel") {
+                if cls.is(KnownClass::PydanticRootModel) {
                     let targs = cls.targs().as_slice();
                     let root_type = targs
                         .last()
@@ -412,19 +456,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .ty
                 .toplevel_func_metadata()
                 .is_some_and(is_pydantic_dataclass_metadata)
-                || matches!(&decorator.ty, Type::KwCall(call)
-                    if is_pydantic_dataclass_metadata(&call.func_metadata))
+                || decorator
+                    .ty
+                    .kw_call()
+                    .is_some_and(|call| is_pydantic_dataclass_metadata(&call.func_metadata))
         });
 
-        let has_pydantic_base_model_base_class =
-            bases_with_metadata.iter().any(|(base_class_object, _)| {
-                base_class_object.has_toplevel_qname(ModuleName::pydantic().as_str(), "BaseModel")
-            });
+        let has_pydantic_base_model_base_class = bases_with_metadata
+            .iter()
+            .any(|(base_class_object, _)| base_class_object.is(KnownClass::PydanticBaseModel));
 
         let has_pydantic_base_settings_base_class =
             bases_with_metadata.iter().any(|(base_class_object, _)| {
-                base_class_object
-                    .has_toplevel_qname(ModuleName::pydantic_settings().as_str(), "BaseSettings")
+                base_class_object.is(KnownClass::PydanticSettingsBaseSettings)
             });
 
         // A pydantic *dataclass* is not a pydantic *model*, so an inherited `DataClass`
@@ -470,11 +514,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return None;
         }
 
-        let has_pydantic_root_model_base_class =
-            bases_with_metadata.iter().any(|(base_class_object, _)| {
-                base_class_object
-                    .has_toplevel_qname(ModuleName::pydantic_root_model().as_str(), "RootModel")
-            });
+        let has_pydantic_root_model_base_class = bases_with_metadata
+            .iter()
+            .any(|(base_class_object, _)| base_class_object.is(KnownClass::PydanticRootModel));
 
         let has_base_settings_kind = bases_with_metadata.iter().any(|(_, metadata)| {
             matches!(
@@ -505,6 +547,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             validate_by_name,
             validate_by_alias,
             populate_by_name,
+            from_attributes,
             alias_generator,
             validation_uncertain,
         } = pydantic_config_dict;
@@ -550,6 +593,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let validation_flags = PydanticValidationFlags {
             validate_by_name: merged_validate_by_name,
             validate_by_alias: merged_validate_by_alias,
+            from_attributes: self.get_bool_config_value(
+                &FROM_ATTRIBUTES,
+                keywords,
+                *from_attributes,
+                bases_with_metadata,
+                |dm| dm.init_defaults.pydantic_validation_flags.from_attributes,
+                false,
+            ),
             uncertain: *validation_uncertain
                 || bases_with_metadata.iter().any(|(_, metadata)| {
                     metadata
@@ -557,10 +608,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .is_some_and(|dm| dm.init_defaults.pydantic_validation_flags.uncertain)
                 })
                 || keywords.iter().any(|(name, value)| {
-                    matches!(
-                        name.as_str(),
-                        "validate_by_name" | "validate_by_alias" | "populate_by_name"
-                    ) && value.get_type().as_bool().is_none()
+                    VALIDATION_FLAGS.contains(name) && value.get_type().as_bool().is_none()
                 }),
         };
         let validation_alias_generator = alias_generator.clone().or_else(|| {
@@ -711,8 +759,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::BadArgumentType,
                     format!(
                         "Pydantic `{label}` value has type `{}`, which is not assignable to field type `{}`",
-                        self.for_display(val.clone()),
-                        self.for_display(field_ty.clone())
+                        self.display(val.clone()),
+                        self.display(field_ty.clone())
                     ),
                 );
             }
@@ -740,9 +788,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .members
                 .iter()
                 .all(|member| self.is_pydantic_decimal_constraint_value(member)),
-            Type::Quantified(quantified) => self.is_pydantic_decimal_constraint_value(
-                &quantified.upper_bound(self.stdlib, self.heap),
-            ),
+            Type::Quantified(quantified) => {
+                self.is_pydantic_decimal_constraint_value(&quantified.upper_bound(self, self.heap))
+            }
             _ => {
                 !self.is_subset_eq(val, &self.stdlib.bool().clone().to_type())
                     && (self.is_subset_eq(val, &self.stdlib.float().clone().to_type())
@@ -758,7 +806,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         range: TextRange,
         errors: &ErrorCollector,
     ) {
-        let Some(default_ty) = &keywords.default else {
+        let Some(default_ty) = keywords
+            .default
+            .as_ref()
+            .and_then(DataclassFieldDefault::as_type)
+        else {
             return;
         };
         let Some(value_lit) = int_literal_from_type(default_ty) else {
@@ -783,9 +835,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::BadArgumentType,
                     format!(
                         "Default value `{}` violates Pydantic `{}` constraint `{}` for field `{}`",
-                        self.for_display(default_ty.clone()),
+                        self.display(default_ty.clone()),
                         label,
-                        self.for_display(constraint_ty.clone()),
+                        self.display(constraint_ty.clone()),
                         field_name
                     ),
                 );
@@ -869,6 +921,68 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// A class-owned schema can replace a field or union branch's input validation.
+    pub fn pydantic_type_has_custom_schema(&self, ty: &Type) -> bool {
+        match ty {
+            Type::ClassType(cls) => self
+                .get_non_synthesized_class_member_and_defining_class(
+                    cls.class_object(),
+                    &GET_PYDANTIC_CORE_SCHEMA,
+                )
+                .is_some_and(|member| !member.defining_class.is(KnownClass::PydanticBaseModel)),
+            Type::Union(union) => union
+                .members
+                .iter()
+                .any(|member| self.pydantic_type_has_custom_schema(member)),
+            _ => false,
+        }
+    }
+
+    /// Check whether a metadata value can replace Pydantic's input validation.
+    fn pydantic_metadata_has_custom_schema(&self, ty: &Type) -> bool {
+        let cls = match ty {
+            Type::ClassType(cls) => cls.class_object(),
+            Type::ClassDef(cls) => cls,
+            _ => return false,
+        };
+        self.get_class_member_with_defining_class(cls, &GET_PYDANTIC_CORE_SCHEMA)
+            .is_some_and(|member| {
+                let owner = &member.defining_class;
+                owner.module_name().first_component() != "pydantic"
+                    || matches!(
+                        owner.name(self).as_str(),
+                        "BeforeValidator" | "PlainValidator" | "WrapValidator"
+                    )
+            })
+    }
+
+    /// Inspect annotation metadata retained by aliases, with bounded recursion for cyclic aliases.
+    fn pydantic_alias_has_custom_schema(&self, ty: &Type, gas: &mut Gas) -> bool {
+        if gas.stop() {
+            return false;
+        }
+        match ty {
+            Type::Annotated(inner, metadata) => {
+                metadata
+                    .iter()
+                    .any(|metadata| self.pydantic_metadata_has_custom_schema(metadata))
+                    || self.pydantic_alias_has_custom_schema(inner, gas)
+            }
+            Type::Type(inner) => self.pydantic_alias_has_custom_schema(inner, gas),
+            Type::TypeAlias(alias) => {
+                self.pydantic_alias_has_custom_schema(self.get_type_alias(alias).as_type_ref(), gas)
+            }
+            Type::Forall(forall) => match &forall.body {
+                Forallable::TypeAlias(alias) => self.pydantic_alias_has_custom_schema(
+                    self.get_type_alias(alias).as_type_ref(),
+                    gas,
+                ),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Extract Pydantic Field metadata from an annotation binding.
     /// This handles the Pydantic-specific pattern where fields can be declared as:
     /// `field: Annotated[some_type, Field(some_keyword=<value>)]`
@@ -882,7 +996,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !metadata.is_pydantic_model() {
             return None;
         }
-        if let BindingAnnotation::AnnotateExpr(_, annotation_expr, _) = self.bindings().get(annot) {
+        if let BindingAnnotation::AnnotateExpr(_, annotation_expr, _, _) =
+            self.bindings().get(annot)
+        {
             let mut keywords = None;
             let ignore_errors = self.error_swallower();
             let metadata_items = self.get_annotated_metadata(
@@ -907,7 +1023,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     };
                     let func = self.expr_infer(&call.func, &ignore_errors);
                     !func
-                        .callee_kind()
+                        .callee_kind(self)
                         .is_some_and(|kind| dm.kind.field_specifiers().contains(&kind))
                 });
             // A metadata item whose `__get_pydantic_core_schema__` hook is defined outside
@@ -922,21 +1038,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             //
             // Metadata that is not a class (such as `Any`) is excluded.
             let has_custom_schema = metadata_items.iter().any(|metadata_item| {
-                let cls = match self.expr_infer(metadata_item, &ignore_errors) {
-                    Type::ClassType(cls) => cls.class_object().clone(),
-                    Type::ClassDef(cls) => cls,
-                    _ => return false,
-                };
-                self.get_class_member_with_defining_class(&cls, &GET_PYDANTIC_CORE_SCHEMA)
-                    .is_some_and(|member| {
-                        let owner = &member.defining_class;
-                        owner.module_name().first_component() != "pydantic"
-                            || matches!(
-                                owner.name().as_str(),
-                                "BeforeValidator" | "PlainValidator" | "WrapValidator"
-                            )
-                    })
-            });
+                self.pydantic_metadata_has_custom_schema(
+                    &self.expr_infer(metadata_item, &ignore_errors),
+                )
+            }) || self.pydantic_alias_has_custom_schema(
+                &self.expr_infer(type_expr, &ignore_errors),
+                &mut Gas::new(100),
+            );
 
             // Look through metadata items and find a Field(...) call, then extract its keywords
             for metadata_item in &metadata_items {
@@ -970,17 +1078,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .pydantic_has_custom_schema = true;
             }
 
+            if self.dagster_rewrites_annotation(annotation_expr)
+                && self.has_dagster_resource_metaclass(metadata)
+            {
+                keywords
+                    .get_or_insert_with(DataclassFieldKeywords::new)
+                    .dagster_rewritten_annotation = true;
+            }
             return keywords;
         }
         None
     }
 
-    pub fn check_pydantic_argument_range_constraints(
+    pub fn check_pydantic_argument_constraints(
         &self,
         cls: &Class,
         dataclass: &DataclassMetadata,
         args: &[CallArg],
         keywords: &[CallKeyword],
+        argmap: &ArgMap,
         errors: &ErrorCollector,
     ) {
         let constraints = self.collect_pydantic_constraint_params(cls, dataclass);
@@ -988,18 +1104,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return;
         };
 
-        let infer_errors = self.error_swallower();
         for (index, arg) in args.iter().enumerate() {
             match arg {
-                CallArg::Arg(value) => {
-                    let value_ty = value.infer(self, &infer_errors);
-                    if let Some(info) = constraints.get(&PydanticParamKey::Position(index)) {
-                        self.emit_pydantic_argument_constraint(
-                            &value_ty,
-                            info,
-                            arg.range(),
-                            errors,
-                        );
+                CallArg::Arg(_) => {
+                    if let Some(info) = constraints.get(&PydanticParamKey::Position(index))
+                        && let Some(value_ty) =
+                            argmap.source_argument_type(ArgumentKey::Positional(index))
+                    {
+                        self.emit_pydantic_argument_constraint(value_ty, info, arg.range(), errors);
                     }
                 }
                 CallArg::Star(..) => {
@@ -1009,14 +1121,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
 
-        for kw in keywords {
+        for (index, kw) in keywords.iter().enumerate() {
             let Some(identifier) = kw.arg.as_ref() else {
                 continue;
             };
             let key = PydanticParamKey::Name(identifier.id.clone());
-            if let Some(info) = constraints.get(&key) {
-                let value_ty = kw.value.infer(self, &infer_errors);
-                self.emit_pydantic_argument_constraint(&value_ty, info, kw.range, errors);
+            if let Some(info) = constraints.get(&key)
+                && let Some(value_ty) = argmap.source_argument_type(ArgumentKey::Keyword(index))
+            {
+                self.emit_pydantic_argument_constraint(value_ty, info, kw.range, errors);
             }
         }
     }
@@ -1033,9 +1146,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return;
         };
         if meta.kind.function_name().as_str() != "model_validate"
-            || !meta.kind.class().is_some_and(|cls| {
-                cls.has_toplevel_qname(ModuleName::pydantic().as_str(), "BaseModel")
-            })
+            || !meta
+                .kind
+                .class()
+                .is_some_and(|cls| cls.is(KnownClass::PydanticBaseModel))
         {
             return;
         }
@@ -1123,9 +1237,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     || !self
                         .get_non_synthesized_class_member_and_defining_class(cls, &dunder::INIT)
                         .is_some_and(|member| {
-                            member
-                                .defining_class
-                                .has_toplevel_qname(ModuleName::pydantic().as_str(), "BaseModel")
+                            member.defining_class.is(KnownClass::PydanticBaseModel)
                         })
                 {
                     return;
@@ -1156,9 +1268,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     if flags.pydantic_unchecked_metadata
                         || dataclass.pydantic_before_validator_fields.contains(&name)
-                        || dataclass
-                            .pydantic_before_validator_fields
-                            .contains(&Name::new_static("*"))
+                        || dataclass.pydantic_validator_replaces_all_input()
                     {
                         continue;
                     }
@@ -1196,7 +1306,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 &value_ty,
                                 &PydanticParamConstraint {
                                     field_name: name,
-                                    constraints,
+                                    range: Some(constraints),
+                                    lax_type: None,
                                 },
                                 value.range(),
                                 errors,
@@ -1225,18 +1336,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut constraints = SmallMap::new();
         let mut position = 0;
         let kw_only_by_class = self.compute_kw_only_fields_by_class(cls);
-        for (field_name, _field, keywords) in
+        for (field_name, field, keywords) in
             self.iter_fields(cls, dataclass, true, &kw_only_by_class)
         {
             if !keywords.init {
                 continue;
             }
-            let Some(constraint) = PydanticRangeConstraints::from_keywords(&keywords) else {
+            let range = PydanticRangeConstraints::from_keywords(&keywords);
+            let lax_type = dataclass
+                .is_pydantic_lax_field(&field_name, &keywords)
+                .then(|| field.ty());
+            if range.is_none() && lax_type.is_none() {
                 continue;
-            };
+            }
             let info = PydanticParamConstraint {
                 field_name: field_name.clone(),
-                constraints: constraint,
+                range,
+                lax_type,
             };
             if keywords.init_by_name {
                 constraints.insert(PydanticParamKey::Name(field_name), info.clone());
@@ -1269,14 +1385,35 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             return;
         }
+        // The signature checks input types. This check enforces value restrictions on literals.
+        if let Some(field_ty) = &info.lax_type
+            && matches!(value_ty, Type::Literal(_))
+            && self.is_subset_eq(value_ty, &self.expand_type_for_lax_mode(field_ty))
+            && !self.pydantic_lax_accepts_literal(field_ty, value_ty)
+        {
+            self.error(
+                errors,
+                range,
+                ErrorKind::BadArgumentType,
+                format!(
+                    "Argument value `{}` is not valid for Pydantic field `{}` with type `{}`",
+                    self.display(value_ty.clone()),
+                    info.field_name,
+                    self.display(field_ty.clone()),
+                ),
+            );
+        }
+        let Some(constraints) = &info.range else {
+            return;
+        };
         let Some(value_lit) = int_literal_from_type(value_ty) else {
             return;
         };
         let checks = [
-            ("gt", info.constraints.gt.as_ref()),
-            ("ge", info.constraints.ge.as_ref()),
-            ("lt", info.constraints.lt.as_ref()),
-            ("le", info.constraints.le.as_ref()),
+            ("gt", constraints.gt.as_ref()),
+            ("ge", constraints.ge.as_ref()),
+            ("lt", constraints.lt.as_ref()),
+            ("le", constraints.le.as_ref()),
         ];
         for (label, constraint_ty) in checks {
             let Some(constraint_ty) = constraint_ty else {
@@ -1300,9 +1437,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::BadArgumentType,
                     format!(
                         "Argument value `{}` violates Pydantic `{}` constraint `{}` for field `{}`",
-                        self.for_display(value_ty.clone()),
+                        self.display(value_ty.clone()),
                         label,
-                        self.for_display(constraint_ty.clone()),
+                        self.display(constraint_ty.clone()),
                         info.field_name
                     ),
                 );

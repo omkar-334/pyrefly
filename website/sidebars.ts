@@ -189,6 +189,16 @@ let docsSidebar = [
                 id: 'stubgen',
                 label: 'Generating Stub Files',
             },
+            {
+                type: 'doc' as const,
+                id: 'scip',
+                label: 'Indexing',
+            },
+            {
+                type: 'doc' as const,
+                id: 'query',
+                label: 'LSP Queries',
+            },
         ],
     },
     {

@@ -6,15 +6,18 @@
  */
 
 use std::borrow::Cow;
+use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Display;
 use std::fs;
+use std::iter::once;
 use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Once;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -55,18 +58,28 @@ use pyrefly_util::telemetry::TelemetrySourceDbRebuildInstanceStats;
 use pyrefly_util::telemetry::TelemetrySourceDbRebuildStats;
 use pyrefly_util::watch_pattern::WatchPattern;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 use serde::de::DeserializeOwned;
+use serde::de::Error as DeError;
+use serde::de::SeqAccess;
+use serde::de::Visitor;
+use serde::de::value::StrDeserializer;
 use serde_with::skip_serializing_none;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
+use toml::Table;
+use toml::Value;
 use tracing::debug;
 use tracing::error;
+use tracing::warn;
 #[cfg(not(target_arch = "wasm32"))]
 use uv_pep440::Version;
 #[cfg(not(target_arch = "wasm32"))]
 use uv_pep440::VersionSpecifiers;
 
+use crate::base::ClassDecoratorBehavior;
 use crate::base::ConfigBase;
 use crate::base::ExtraConfigs;
 use crate::base::InferReturnTypes;
@@ -76,9 +89,11 @@ use crate::environment::environment::PythonEnvironment;
 use crate::environment::interpreters::Interpreters;
 use crate::error::ErrorConfig;
 use crate::error::ErrorDisplayConfig;
+use crate::error_kind::ErrorKind;
 use crate::error_kind::Severity;
 use crate::finder::ConfigError;
 use crate::migration::run::MigratedFromKind;
+use crate::module_names::ModuleNames;
 use crate::module_wildcard::Match;
 use crate::module_wildcard::ModuleWildcard;
 use crate::pyproject::PyProject;
@@ -88,18 +103,124 @@ pub static GENERATED_FILE_CONFIG_OVERRIDE: LazyLock<
     RwLock<SmallMap<InternedPath, ArcId<ConfigFile>>>,
 > = LazyLock::new(|| RwLock::new(SmallMap::new()));
 
+/// One or more path patterns that select a sub-config.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct SubConfigMatches {
+    first: Glob,
+    rest: Vec<Glob>,
+}
+
+impl SubConfigMatches {
+    fn iter(&self) -> impl Iterator<Item = &Glob> {
+        once(&self.first).chain(&self.rest)
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        self.iter().any(|glob| glob.matches(path))
+    }
+}
+
+impl From<Glob> for SubConfigMatches {
+    fn from(first: Glob) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+}
+
+impl Display for SubConfigMatches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.rest.is_empty() {
+            self.first.fmt(f)
+        } else {
+            write!(f, "[{}]", self.iter().format(", "))
+        }
+    }
+}
+
+impl Serialize for SubConfigMatches {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.rest.is_empty() {
+            self.first.serialize(serializer)
+        } else {
+            serializer.collect_seq(self.iter())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubConfigMatches {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MatchesVisitor;
+
+        impl<'de> Visitor<'de> for MatchesVisitor {
+            type Value = SubConfigMatches;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a path glob or a non-empty list of path globs")
+            }
+
+            fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+                Glob::deserialize(StrDeserializer::new(value)).map(SubConfigMatches::from)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element()?.ok_or_else(|| {
+                    A::Error::custom("sub-config `matches` must contain at least one path or glob")
+                })?;
+                let mut rest = Vec::new();
+                while let Some(glob) = seq.next_element()? {
+                    rest.push(glob);
+                }
+                Ok(SubConfigMatches { first, rest })
+            }
+        }
+
+        deserializer.deserialize_any(MatchesVisitor)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize, Clone)]
 pub struct SubConfig {
-    pub matches: Glob,
+    pub matches: SubConfigMatches,
     #[serde(flatten)]
     pub settings: ConfigBase,
 }
 
 impl SubConfig {
     fn rewrite_with_path_to_config(&mut self, config_root: &Path) {
-        self.matches = self.matches.clone().from_root(config_root);
+        for glob in once(&mut self.matches.first).chain(&mut self.matches.rest) {
+            *glob = glob.clone().from_root(config_root);
+        }
     }
 }
+
+/// The configs that apply to a file, besides the root config. Files with the same key
+/// have the same per-file settings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ResolvedConfigKey {
+    /// The file's build system config: its target's config, or the source database's
+    /// default config. Sub-configs don't apply to a file that has one.
+    TargetConfig(ConfigName),
+    /// Indices of the sub-configs that match the file, in order.
+    SubConfigs(Vec<usize>),
+}
+
+const RESOLVED_SETTING: &str = "resolved configs set every setting that has a built-in default";
+
+/// The settings for a file. See [`ConfigFile::resolved`].
+#[derive(Debug, PartialEq)]
+struct ResolvedConfig {
+    /// Every setting that has a built-in default is set, except `errors`.
+    settings: ConfigBase,
+    /// Shared so that collecting errors does not copy the map for each file.
+    errors: Arc<ErrorDisplayConfig>,
+}
+
+/// Per-file settings, resolved on first use by [`ConfigFile::resolve`]. Clones share the
+/// cache, like `target_configs`, until one of them is configured again.
+#[derive(Debug, Default, Clone)]
+pub struct ResolvedConfigs(Arc<RwLock<SmallMap<ResolvedConfigKey, Arc<ResolvedConfig>>>>);
 
 /// Config overrides for the `pyrefly coverage` commands.
 #[skip_serializing_none]
@@ -229,16 +350,20 @@ pub enum OutputFormat {
 }
 
 impl ConfigSource {
-    /// The config root marked by a config or marker file
-    pub fn root_from_file(&self) -> Option<&Path> {
+    /// The config or marker file that this config comes from, if any.
+    pub fn file(&self) -> Option<&Path> {
         match self {
             Self::File(path)
             | Self::PythonToolMarker(path)
             | Self::Marker(path)
-            | Self::FailedParse(path) => path.parent(),
-            // Synthetic roots are deliberately excluded
+            | Self::FailedParse(path) => Some(path),
             Self::Synthetic(_) => None,
         }
+    }
+
+    /// The config root marked by a config or marker file
+    pub fn root_from_file(&self) -> Option<&Path> {
+        self.file()?.parent()
     }
 }
 
@@ -426,7 +551,7 @@ impl FallbackSearchPath {
     /// When we have a Dynamic variant, it only has meaning in the context of
     /// the provided path, so we can only (possibly) return a non-empty vec if the provided path
     /// is `Some`.
-    pub fn for_directory(&self, directory: Option<&Path>) -> Arc<Vec<PathBuf>> {
+    fn for_directory(&self, directory: Option<&Path>) -> Arc<Vec<PathBuf>> {
         match (self, directory) {
             (Self::Explicit(paths), _) => paths.dupe(),
             (Self::DirectoryRelative(s), Some(path)) => s.get_ancestors(path),
@@ -447,6 +572,19 @@ impl FallbackSearchPath {
             ),
             (Self::Empty, _) => "None".to_owned(),
         }
+    }
+
+    /// Whether this path is searched only after site packages, as a last resort whose results
+    /// carry a warning. Otherwise, it is searched before site packages, like the project root
+    /// that it stands in for.
+    pub fn is_last_resort(&self) -> bool {
+        matches!(self, Self::DirectoryRelative(_))
+    }
+
+    /// Whether the paths depend on the importing file, so import lookups that use them cannot
+    /// be shared between importing files.
+    pub fn depends_on_importing_file(&self) -> bool {
+        matches!(self, Self::DirectoryRelative(_))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -617,8 +755,19 @@ pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
     pub disable_project_excludes_heuristics: bool,
 
+    /// Should we skip warning that `PYTHONPATH` is set when we query an interpreter?
+    #[serde(default, skip_serializing_if = "crate::util::skip_default_false")]
+    pub disable_pythonpath_warning: bool,
+
     #[serde(skip)]
     pub search_path_from_args: Vec<PathBuf>,
+
+    /// Set only by the `--reveal-type-qualified-names` command-line flag.
+    #[serde(skip)]
+    pub reveal_type_qualified_names: bool,
+
+    /// Project-wide choice of shape comments and shape-stub packages. Native annotations are unaffected.
+    pub use_shape_comments_and_stubs: Option<bool>,
 
     /// The list of directories where imports are
     /// imported from, including type checked files.
@@ -665,8 +814,10 @@ pub struct ConfigFile {
     /// Errors matching the baseline are suppressed by default.
     pub baseline: Option<PathBuf>,
 
-    /// Severity assigned to errors that match the baseline.
-    /// Defaults to `ignore`.
+    /// Severity cap for errors that match the baseline.
+    /// `pyrefly check` treats an unset value as `ignore`. The IDE shows hints
+    /// until this is set, then shows a match at the lower of its own severity
+    /// and this level.
     pub baseline_error_level: Option<Severity>,
 
     /// Fields used to match diagnostics against baseline entries.
@@ -697,10 +848,6 @@ pub struct ConfigFile {
     #[serde(flatten)]
     pub python_environment: PythonEnvironment,
 
-    /// Named preset that provides default error severities and behavior settings.
-    /// User-specified settings override the preset.
-    pub preset: Option<Preset>,
-
     /// The `ConfigBase` values for the whole project.
     #[serde(flatten)]
     pub root: ConfigBase,
@@ -728,6 +875,12 @@ pub struct ConfigFile {
     )]
     pub use_ignore_files: bool,
 
+    /// A command that finds the Python environment of a PEP 723 script. Pyrefly appends the
+    /// script's path to the command, which prints the environment in the JSON format of
+    /// `uv workspace metadata --script`. If unset, a script uses the configured environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_command: Option<Vec<String>>,
+
     /// Should this config use a build system? If so, which one?
     pub build_system: Option<BuildSystem>,
 
@@ -738,6 +891,19 @@ pub struct ConfigFile {
     #[derivative(PartialEq = "ignore")]
     pub source_db: Option<ArcId<Box<dyn SourceDatabase>>>,
 
+    /// A source database asked after the search path, the stdlib and site packages, for the
+    /// modules that none of them has, and for the module names of files that `source_db`
+    /// doesn't name. Unlike `source_db`, it can't shadow a stdlib or installed module.
+    #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
+    pub fallback_source_db: Option<ArcId<Box<dyn SourceDatabase>>>,
+
+    /// Module names of listed files, from `--module-names`, for reports. Imports and the names of
+    /// checked files use them through `fallback_source_db`.
+    #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
+    pub module_names: Option<ArcId<ModuleNames>>,
+
     /// Config overrides from `source_db`, deserialized on first use. Every
     /// per-file setting lookup consults the owning target's config, so the raw
     /// JSON must not be re-parsed each time. `None` records a config that failed
@@ -747,9 +913,20 @@ pub struct ConfigFile {
     #[derivative(PartialEq = "ignore")]
     pub target_configs: ArcId<RwLock<SmallMap<ConfigName, Option<Arc<ConfigBase>>>>>,
 
-    /// Minimum severity level for errors to be displayed.
-    /// Errors below this severity will not be shown. Defaults to "error".
+    /// Cleared by [`ConfigFile::configure`] and whenever `target_configs` is.
+    #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
+    pub resolved_configs: ResolvedConfigs,
+
+    /// Minimum severity level for errors to be displayed and to cause a nonzero exit code.
+    /// When unset, warnings and errors are displayed, and only errors cause a nonzero exit code.
     pub min_severity: Option<Severity>,
+
+    /// Only report errors of specified kinds, such as `["bad-assignment"]`.
+    /// This is equivalent to `--only` on the command line. If this is set in
+    /// both the CLI and the config value, the CLI value overrides the config value.
+    /// If left unset, it displays all kinds of errors.
+    pub only: Option<Vec<ErrorKind>>,
 
     /// Should we let Pyrefly try to index the project's files? Disabling this
     /// may speed up LSP operations on large projects.
@@ -763,6 +940,11 @@ pub struct ConfigFile {
     /// name `foo.cinc`, not `foo`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_file_extensions: Vec<String>,
+
+    /// Modules that contain Django model definitions. Reverse relationships declared in these
+    /// modules are available across module boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub django_model_modules: Vec<ModuleName>,
 
     /// Runtime-only metadata. Populated by `resolve_unconfigured_config`
     /// when this `ConfigFile` was synthesized rather than loaded from a
@@ -799,21 +981,27 @@ impl Default for ConfigFile {
                 skip_interpreter_query: false,
             },
             search_path_from_args: Vec::new(),
+            reveal_type_qualified_names: false,
+            use_shape_comments_and_stubs: None,
             search_path_from_file: Vec::new(),
             disable_search_path_heuristics: false,
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
+            disable_pythonpath_warning: false,
             import_root: None,
             fallback_search_path: Default::default(),
             python_environment: Default::default(),
-            preset: None,
             root: Default::default(),
             sub_configs: Default::default(),
             coverage: Default::default(),
             build_system: Default::default(),
             source_db: Default::default(),
+            fallback_source_db: Default::default(),
+            module_names: None,
             target_configs: ArcId::new(RwLock::new(SmallMap::new())),
+            resolved_configs: Default::default(),
             use_ignore_files: true,
+            script_command: None,
             typeshed_path: None,
             baseline: None,
             baseline_error_level: None,
@@ -821,9 +1009,11 @@ impl Default for ConfigFile {
             baseline_format: BaselineFormat::default(),
             baseline_auto_update: false,
             min_severity: None,
+            only: None,
             output_format: None,
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
+            django_model_modules: Vec::new(),
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         }
@@ -841,6 +1031,18 @@ pub struct SourceDbQueryOutcome {
     /// source database succeeded.
     pub error: Option<String>,
 }
+
+/// The oldest Python version for which the bundled typeshed stubs are accurate.
+///
+/// Typeshed publishes this as `[tool.typeshed] oldest-supported-python` in its
+/// `pyproject.toml`. We mirror it here because Pyrefly only bundles typeshed's `stdlib/`
+/// and `stubs/` trees, not its `pyproject.toml`. Update this whenever the vendored
+/// typeshed is updated and drops support for an older version.
+const TYPESHED_OLDEST_SUPPORTED_PYTHON: PythonVersion = PythonVersion {
+    major: 3,
+    minor: 10,
+    micro: 0,
+};
 
 impl ConfigFile {
     /// Gets a ConfigFile for a project directory. `fallback` indicates whether this is a guessed
@@ -879,12 +1081,38 @@ impl ConfigFile {
         excludes.append(Self::required_project_excludes().globs());
         excludes.append(
             &self
-                .site_package_path_excluding_editable()
-                .filter(|p| !self.search_path().any(|r| r.starts_with(p)))
+                .third_party_site_package_path()
                 .filter_map(|p| Glob::new(p.to_string_lossy().to_string()).ok())
                 .collect::<Vec<_>>(),
         );
         excludes
+    }
+
+    /// The site-package paths that hold installed packages rather than project code: every
+    /// site-package path except PEP 610 editable roots and paths that contain a search path.
+    fn third_party_site_package_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+        self.site_package_path_excluding_editable()
+            .filter(|p| !self.search_path().any(|r| r.starts_with(p)))
+    }
+
+    /// Whether `path` is in an installed package rather than in the project. A module checked in
+    /// another Python environment passes that environment's site-package path as `environment`,
+    /// which replaces the config's own, while the config's search path and editable roots still
+    /// hold project code.
+    pub fn is_third_party_path(&self, path: &Path, environment: Option<&[PathBuf]>) -> bool {
+        match environment {
+            None => self
+                .third_party_site_package_path()
+                .any(|site_package| path.starts_with(site_package)),
+            Some(site_package_path) => site_package_path.iter().any(|site_package| {
+                path.starts_with(site_package)
+                    && !self
+                        .python_environment
+                        .interpreter_editable_path
+                        .contains(site_package)
+                    && !self.search_path().any(|r| r.starts_with(site_package))
+            }),
+        }
     }
 
     /// The include globs the given scope selects.
@@ -1091,6 +1319,25 @@ impl ConfigFile {
         }
     }
 
+    /// The fallback search path, if search path heuristics are enabled. Module naming, import
+    /// lookup, and the import lookup path in errors read the fallback search path through this
+    /// method, so they agree on when it applies.
+    pub fn heuristic_fallback_search_path(&self) -> Option<&FallbackSearchPath> {
+        (!self.disable_search_path_heuristics).then_some(&self.fallback_search_path)
+    }
+
+    /// The fallback search path for a file in `directory`, or no paths if search path
+    /// heuristics are disabled.
+    pub fn fallback_search_path_for_directory(
+        &self,
+        directory: Option<&Path>,
+    ) -> Arc<Vec<PathBuf>> {
+        self.heuristic_fallback_search_path().map_or_else(
+            || Arc::new(Vec::new()),
+            |fallback| fallback.for_directory(directory),
+        )
+    }
+
     pub fn site_package_path(&self) -> impl Iterator<Item = &PathBuf> + Clone {
         // we can use unwrap here, because the value in the root config must
         // be set in `ConfigFile::configure()`.
@@ -1146,40 +1393,79 @@ impl ConfigFile {
         ));
         if !self.disable_search_path_heuristics {
             result.push(ImportLookupPathPart::ImportRoot(self.import_root.as_ref()));
-            result.push(ImportLookupPathPart::FallbackSearchPath(
-                &self.fallback_search_path,
-                origin.and_then(|p| p.parent()),
-            ));
         }
+        let fallback_search_path = self.heuristic_fallback_search_path().map(|fallback| {
+            ImportLookupPathPart::FallbackSearchPath(fallback, origin.and_then(|p| p.parent()))
+        });
+        let (fallback_before_site_packages, fallback_after_site_packages) =
+            if self.fallback_search_path.is_last_resort() {
+                (None, fallback_search_path)
+            } else {
+                (fallback_search_path, None)
+            };
+        result.extend(fallback_before_site_packages);
         result.push(ImportLookupPathPart::SitePackagePath(
             self.python_environment.site_package_path.as_ref().unwrap(),
         ));
         result.push(ImportLookupPathPart::InterpreterSitePackagePath(
             &self.python_environment.interpreter_site_package_path,
         ));
+        result.extend(fallback_after_site_packages);
         result
+    }
+
+    /// Serialize settings not covered by the interpreter and import-path output.
+    /// Unset options and defaults omitted by config serialization are not included.
+    pub fn remaining_settings(&self) -> Result<String> {
+        // Error severities use a HashMap, including inside sub-configs. Sort all
+        // tables for stable output while preserving the order of array elements.
+        fn sort_tables(value: Value) -> Value {
+            match value {
+                Value::Table(table) => Value::Table(
+                    table
+                        .into_iter()
+                        .sorted_by(|(a, _), (b, _)| a.cmp(b))
+                        .map(|(key, value)| (key, sort_tables(value)))
+                        .collect(),
+                ),
+                Value::Array(values) => Value::Array(values.into_iter().map(sort_tables).collect()),
+                value => value,
+            }
+        }
+
+        // Show the root's settings as resolved with the preset and built-in defaults.
+        let resolved = self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]);
+        let config = ConfigFile {
+            root: ConfigBase {
+                errors: Some((*resolved.errors).clone()),
+                extras: self.root.extras.clone(),
+                ..resolved.settings.clone()
+            },
+            ..self.clone()
+        };
+        let mut settings =
+            Table::try_from(&config).context("Failed to serialize config to TOML")?;
+        for key in [
+            "python-interpreter-path",
+            "fallback-python-interpreter-name",
+            "python-interpreter-find-command",
+            "conda-environment",
+            "skip-interpreter-query",
+            "search-path",
+            "site-packages-path",
+        ] {
+            settings.remove(key);
+        }
+        toml::to_string_pretty(&sort_tables(Value::Table(settings)))
+            .context("Failed to serialize remaining config settings to TOML")
     }
 
     pub fn get_sys_info(&self) -> SysInfo {
         SysInfo::new(self.python_version(), self.python_platform().clone())
     }
 
-    pub fn errors(&self, path: &ModulePath) -> Cow<'_, ErrorDisplayConfig> {
-        let inherited = self
-            .get_from_sub_configs(ConfigBase::get_errors, path.as_path())
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.errors.as_ref().unwrap());
-        if let Some(target) =
-            self.get_from_target_config(|config| ConfigBase::get_errors(config).cloned(), path)
-        {
-            let mut merged = inherited.clone();
-            merged.merge_user_overrides(&target);
-            Cow::Owned(merged)
-        } else {
-            Cow::Borrowed(inherited)
-        }
+    pub fn errors(&self, path: &ModulePath) -> Arc<ErrorDisplayConfig> {
+        self.resolved(path).errors.dupe()
     }
 
     pub fn replace_imports_with_any(&self, path: Option<&ModulePath>, module: ModuleName) -> bool {
@@ -1203,102 +1489,119 @@ impl ConfigFile {
         )
     }
 
+    /// Whether to use shape comments and shape-stub packages throughout this project.
+    pub fn use_shape_comments_and_stubs(&self) -> bool {
+        self.use_shape_comments_and_stubs
+            .expect("the value must be set in `ConfigFile::configure()`")
+    }
+
     pub fn check_unannotated_defs(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_check_unannotated_defs, path)
-            .unwrap_or_else(|| self.root.check_unannotated_defs.unwrap())
+        self.resolved(path)
+            .settings
+            .check_unannotated_defs
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn infer_return_types(&self, path: &ModulePath) -> InferReturnTypes {
-        self.get_from_config_overrides(ConfigBase::get_infer_return_types, path)
-            .unwrap_or_else(|| self.root.infer_return_types.unwrap())
+        self.resolved(path)
+            .settings
+            .infer_return_types
+            .expect(RESOLVED_SETTING)
     }
 
-    pub fn disable_type_errors_in_ide(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_disable_type_errors_in_ide, path)
-            .unwrap_or_else(|| self.root.disable_type_errors_in_ide.unwrap_or_default())
-    }
-
-    fn ignore_errors_in_generated_code(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_ignore_errors_in_generated_code, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.ignore_errors_in_generated_code.unwrap())
+    pub fn class_decorator_behavior(&self, path: &ModulePath) -> ClassDecoratorBehavior {
+        self.resolved(path)
+            .settings
+            .class_decorator_behavior
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn infer_with_first_use(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_infer_with_first_use, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.infer_with_first_use.unwrap())
+        self.resolved(path)
+            .settings
+            .infer_with_first_use
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn strict_callable_subtyping(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_strict_callable_subtyping, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.strict_callable_subtyping.unwrap())
+        self.resolved(path)
+            .settings
+            .strict_callable_subtyping
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn strict_partial_subtyping(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_strict_partial_subtyping, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.strict_partial_subtyping.unwrap())
+        self.resolved(path)
+            .settings
+            .strict_partial_subtyping
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn spec_compliant_overloads(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_spec_compliant_overloads, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.spec_compliant_overloads.unwrap())
+        self.resolved(path)
+            .settings
+            .spec_compliant_overloads
+            .expect(RESOLVED_SETTING)
+    }
+
+    pub fn legacy_generator_send_type(&self, path: &ModulePath) -> bool {
+        self.resolved(path)
+            .settings
+            .legacy_generator_send_type
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn legacy_overload_expansion(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_legacy_overload_expansion, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.legacy_overload_expansion.unwrap())
+        self.resolved(path)
+            .settings
+            .legacy_overload_expansion
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn treat_all_caps_as_final(&self, path: &ModulePath) -> bool {
-        self.get_from_config_overrides(ConfigBase::get_treat_all_caps_as_final, path)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 self.root.treat_all_caps_as_final.unwrap())
+        self.resolved(path)
+            .settings
+            .treat_all_caps_as_final
+            .expect(RESOLVED_SETTING)
     }
 
-    pub fn enabled_ignores(&self, path: &ModulePath) -> Cow<'_, SmallSet<Tool>> {
-        if let Some(ignores) = self.get_from_target_config(
-            |config| ConfigBase::get_enabled_ignores(config).cloned(),
-            path,
-        ) {
-            return Cow::Owned(ignores);
-        }
-        self.get_from_sub_configs(ConfigBase::get_enabled_ignores, path.as_path())
-            .map(Cow::Borrowed)
-            .unwrap_or_else(||
-                 // we can use unwrap here, because the value in the root config must
-                 // be set in `ConfigFile::configure()`.
-                 Cow::Borrowed(self.root.enabled_ignores.as_ref().unwrap()))
+    pub fn infer_param_types_from_docstring(&self, path: &ModulePath) -> bool {
+        self.resolved(path)
+            .settings
+            .infer_param_types_from_docstring
+            .expect(RESOLVED_SETTING)
+    }
+
+    pub fn disable_type_errors_in_ide(&self, path: &ModulePath) -> bool {
+        self.resolved(path)
+            .settings
+            .disable_type_errors_in_ide
+            .expect(RESOLVED_SETTING)
+    }
+
+    fn ignore_errors_in_generated_code(&self, path: &ModulePath) -> bool {
+        self.resolved(path)
+            .settings
+            .ignore_errors_in_generated_code
+            .expect(RESOLVED_SETTING)
+    }
+
+    pub fn enabled_ignores(&self, path: &ModulePath) -> SmallSet<Tool> {
+        self.resolved(path)
+            .settings
+            .enabled_ignores
+            .clone()
+            .expect(RESOLVED_SETTING)
     }
 
     pub fn type_ignore_unknown_tag_behavior(
         &self,
         path: &ModulePath,
     ) -> TypeIgnoreUnknownTagBehavior {
-        self.get_from_config_overrides(ConfigBase::get_type_ignore_unknown_tag_behavior, path)
-            .unwrap_or_else(|| {
-                self.root
-                    .type_ignore_unknown_tag_behavior
-                    .expect("the value in the root config must be set in `ConfigFile::configure()`")
-            })
+        self.resolved(path)
+            .settings
+            .type_ignore_unknown_tag_behavior
+            .expect(RESOLVED_SETTING)
     }
 
     /// Get the recursion limit configuration.
@@ -1307,11 +1610,11 @@ impl ConfigFile {
         ConfigBase::get_recursion_limit_config(&self.root)
     }
 
-    pub fn get_error_config(&self, path: &ModulePath) -> ErrorConfig<'_> {
+    pub fn get_error_config(&self, path: &ModulePath) -> ErrorConfig {
         ErrorConfig::new(
             self.errors(path),
             self.ignore_errors_in_generated_code(path),
-            self.enabled_ignores(path).into_owned(),
+            self.enabled_ignores(path),
             self.type_ignore_unknown_tag_behavior(path),
         )
     }
@@ -1322,58 +1625,92 @@ impl ConfigFile {
         module: ModuleName,
         getter: for<'a> fn(&'a ConfigBase) -> Option<&'a [ModuleWildcard]>,
     ) -> bool {
-        let matches = |config: &ConfigBase| {
-            getter(config).map(|wildcards| {
-                wildcards.iter().find_map(|wildcard| {
-                    if wildcard.matches(module) == Match::Negative {
-                        Some(false)
-                    } else if wildcard.matches(module) == Match::Positive {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                }) == Some(true)
-            })
+        let resolved = match path {
+            Some(path) => self.resolved(path),
+            None => self.resolve(ResolvedConfigKey::SubConfigs(Vec::new()), &[]),
         };
-        path.and_then(|path| self.get_from_config_overrides(matches, path))
-            .or_else(|| matches(&self.root))
-            .expect("configure should set root module wildcard settings")
+        getter(&resolved.settings)
+            .expect(RESOLVED_SETTING)
+            .iter()
+            .find_map(|wildcard| match wildcard.matches(module) {
+                Match::Positive => Some(true),
+                Match::Negative => Some(false),
+                Match::NoMatch => None,
+            })
+            == Some(true)
     }
 
-    /// Look up a per-file setting from the build target config first, then matching
-    /// sub-configs. Returns `None` when none of those configs set the value.
-    fn get_from_config_overrides<T>(
-        &self,
-        getter: impl Fn(&ConfigBase) -> Option<T> + Copy,
-        path: &ModulePath,
-    ) -> Option<T> {
-        self.get_from_target_config(getter, path)
-            .or_else(|| self.get_from_sub_configs(getter, path.as_path()))
-    }
-
-    fn get_from_sub_configs<'a, T>(
-        &'a self,
-        getter: impl Fn(&'a ConfigBase) -> Option<T>,
-        path: &Path,
-    ) -> Option<T> {
-        self.sub_configs.iter().find_map(|config| {
-            if config.matches.matches(path) {
-                getter(&config.settings)
-            } else {
-                None
+    /// The settings for `path`. See [`ConfigFile::resolve`].
+    fn resolved(&self, path: &ModulePath) -> Arc<ResolvedConfig> {
+        let target_config = self.file_target_config(path);
+        let (key, layers): (_, Vec<&ConfigBase>) = match &target_config {
+            Some((name, config)) => (ResolvedConfigKey::TargetConfig(name.dupe()), vec![config]),
+            None => {
+                let indices: Vec<usize> = self
+                    .sub_configs
+                    .iter()
+                    .positions(|sub| sub.matches.matches(path.as_path()))
+                    .collect();
+                let layers = indices
+                    .iter()
+                    .map(|&i| &self.sub_configs[i].settings)
+                    .collect();
+                (ResolvedConfigKey::SubConfigs(indices), layers)
             }
-        })
+        };
+        self.resolve(key, &layers)
     }
 
-    /// Look up a per-file config setting from the build system, taking the
-    /// config of the target that owns the given file over the source database's
-    /// default config. Returns `None` if there is no source database, or if
-    /// neither config sets the value.
-    fn get_from_target_config<T>(
-        &self,
-        getter: impl Fn(&ConfigBase) -> Option<T>,
-        path: &ModulePath,
-    ) -> Option<T> {
+    /// Layers `layers`, the configs that `key` names, then the root config, then the
+    /// preset, then the built-in defaults, so that a setting comes from the first of
+    /// them that sets it.
+    fn resolve(&self, key: ResolvedConfigKey, layers: &[&ConfigBase]) -> Arc<ResolvedConfig> {
+        if let Some(resolved) = self.resolved_configs.0.read().get(&key) {
+            return resolved.dupe();
+        }
+
+        let mut settings = ConfigBase::default();
+        for config in layers.iter().copied().chain([&self.root]) {
+            settings.fill_unset_from(config);
+        }
+        // The preset is taken from the most specific config that sets one, and it
+        // applies beneath every config's explicit settings.
+        let preset = settings.preset.map(Preset::apply);
+        if let Some(preset) = &preset {
+            settings.fill_unset_from(preset);
+        }
+        settings.fill_unset_from(&ConfigBase::builtin_defaults());
+
+        // Error maps merge, from least to most specific: the preset, the root, and the
+        // first config in `layers` that sets `errors`. A config's parent kinds and
+        // deprecated aliases override the child and canonical kinds in less specific
+        // maps.
+        let mut errors = preset.and_then(|preset| preset.errors).unwrap_or_default();
+        for overrides in [
+            self.root.errors.as_ref(),
+            layers.iter().find_map(|config| config.errors.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            errors.merge_user_overrides(overrides);
+        }
+
+        self.resolved_configs
+            .0
+            .write()
+            .entry(key)
+            .or_insert(Arc::new(ResolvedConfig {
+                settings,
+                errors: Arc::new(errors),
+            }))
+            .dupe()
+    }
+
+    /// The build system's config for `path`, with its name: the config of the target
+    /// that owns `path` if it has one, otherwise the source database's default config.
+    /// A config that fails to parse doesn't count.
+    fn file_target_config(&self, path: &ModulePath) -> Option<(ConfigName, Arc<ConfigBase>)> {
         // Stubs bundled with Pyrefly belong to no build target, and `default_config`
         // otherwise answers for every file. Letting it reach them would mean a build
         // system could change how the standard library itself is checked.
@@ -1381,78 +1718,88 @@ impl ConfigFile {
             return None;
         }
         let source_db = self.source_db.as_ref()?.as_live_source_database()?;
+        [
+            source_db.get_target_config_name(Some(path.as_path())),
+            source_db.get_default_config_name(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|name| Some((name.dupe(), self.target_config(&name)?)))
+    }
 
-        let resolve = |name: ConfigName| -> Option<Arc<ConfigBase>> {
-            if let Some(config) = self.target_configs.read().get(&name) {
-                return config.dupe();
-            }
-            let parsed = source_db
-                .get_config(&name)
-                .and_then(|raw| {
-                    serde_json::from_value(raw)
-                        .map(|mut config: ConfigBase| {
-                            config.resolve_legacy_settings();
-                            config
-                        })
-                        .inspect_err(|e| {
-                            error!("Invalid config `{name}` in build system response: {e}");
-                        })
-                        .ok()
-                })
-                .map(Arc::new);
-            self.target_configs
-                .write()
-                .entry(name)
-                .or_insert(parsed)
-                .dupe()
-        };
-
-        let lookup = |name: Option<ConfigName>| -> Option<T> { getter(resolve(name?)?.as_ref()) };
-
-        // The target's own config must win over `default_config`, which by
-        // definition only supplies what the target config leaves unset.
-        lookup(source_db.get_target_config_name(Some(path.as_path())))
-            .or_else(|| lookup(source_db.get_default_config_name()))
+    /// The build system's config called `name`, parsed on first use. Returns `None`
+    /// if the build system has no such config or it fails to parse.
+    fn target_config(&self, name: &ConfigName) -> Option<Arc<ConfigBase>> {
+        if let Some(config) = self.target_configs.read().get(name) {
+            return config.dupe();
+        }
+        let source_db = self.source_db.as_ref()?.as_live_source_database()?;
+        let parsed = source_db
+            .get_config(name)
+            .and_then(|raw| {
+                serde_json::from_value(raw)
+                    .map(|mut config: ConfigBase| {
+                        config.resolve_legacy_settings();
+                        if let Err(e) = config.resolve_permissive_ignores() {
+                            error!("In config `{name}` in build system response: {e}");
+                        }
+                        config
+                    })
+                    .inspect_err(|e| {
+                        error!("Invalid config `{name}` in build system response: {e}");
+                    })
+                    .ok()
+            })
+            .map(Arc::new);
+        self.target_configs
+            .write()
+            .entry(name.dupe())
+            .or_insert(parsed)
+            .dupe()
     }
 
     /// Create a `Handle` for the given path, deriving its module name from the search paths,
     /// falling back to `self.fallback_search_path` and finally `__unknown__`.
     pub fn handle_from_module_path(&self, module_path: ModulePath) -> Handle {
-        match &self
-            .source_db
-            .as_ref()
-            .and_then(|db| db.handle_from_module_path(&module_path))
-        {
+        let named_by = |db: &Option<ArcId<Box<dyn SourceDatabase>>>| {
+            db.as_ref()
+                .and_then(|db| db.handle_from_module_path(&module_path))
+        };
+        match &named_by(&self.source_db).or_else(|| named_by(&self.fallback_source_db)) {
             Some(handle) => handle.dupe(),
             None => {
-                // Order: explicit search paths (user intent) > custom typeshed
-                // stdlib > site-package paths (known third-party roots) >
-                // heuristic import_root. This ensures files in site-packages or
-                // a custom typeshed nested under the project root resolve from
-                // that prefix, not from the heuristic project root, while still
-                // letting explicit search paths override when the user has
-                // configured them.
+                // Library roots may be nested under the heuristic import root, and the
+                // interpreter's stdlib may be nested under a site-package root. Prefer
+                // those known roots, while letting explicit search paths take precedence.
+                let path = module_path.as_path();
                 let typeshed_stdlib = self.typeshed_stdlib_path();
+                let interpreter_stdlib = self
+                    .python_environment
+                    .interpreter_stdlib_path
+                    .iter()
+                    .filter(|stdlib| {
+                        path.starts_with(stdlib)
+                            // Site packages nested under stdlib are not stdlib modules.
+                            && !self.site_package_path().any(|site_packages| {
+                                site_packages != *stdlib
+                                    && site_packages.starts_with(stdlib)
+                                    && path.starts_with(site_packages)
+                            })
+                    });
                 let search_paths = self
                     .explicit_search_path()
                     .chain(typeshed_stdlib.iter())
+                    .chain(interpreter_stdlib)
                     .chain(self.site_package_path())
                     .chain(self.heuristic_search_path());
-                let path = module_path.as_path();
-                let module_kind = if self.disable_search_path_heuristics {
-                    ModuleName::from_path(path, search_paths, &self.extra_file_extensions)
-                        .map(ModuleNameWithKind::guaranteed)
-                        .unwrap_or(ModuleNameWithKind::guaranteed(ModuleName::unknown()))
-                } else {
-                    let fallback_paths = self.fallback_search_path.for_directory(Some(path));
-                    ModuleName::from_path_with_fallback(
-                        path,
-                        search_paths,
-                        fallback_paths.iter(),
-                        &self.extra_file_extensions,
-                    )
-                    .unwrap_or(ModuleNameWithKind::guaranteed(ModuleName::unknown()))
-                };
+                let fallback_paths = self.fallback_search_path_for_directory(path.parent());
+                let module_kind = ModuleName::from_path_with_fallback(
+                    path,
+                    search_paths,
+                    fallback_paths.iter(),
+                    &self.extra_file_extensions,
+                )
+                .unwrap_or(ModuleNameWithKind::guaranteed(ModuleName::unknown()));
                 Handle::from_with_module_name_kind(module_kind, module_path, self.get_sys_info())
             }
         }
@@ -1601,6 +1948,7 @@ impl ConfigFile {
                 stats.common.changed = true;
                 for (config, _) in &configs_and_files {
                     config.target_configs.write().clear();
+                    config.resolved_configs.0.write().clear();
                 }
                 debug!(
                     "Performed grouped source db query for configs at {:?}",
@@ -1627,12 +1975,32 @@ impl ConfigFile {
         self.configure_at(None)
     }
 
+    /// Warns that `PYTHONPATH` is set, unless `disable-pythonpath-warning` is set. A queried
+    /// interpreter's `sys.path` includes the `PYTHONPATH` entries, so checks in other
+    /// environments may not find the same imports. `PYTHONPATH` is fixed for the lifetime of
+    /// the process, so the warning is emitted at most once.
+    fn warn_if_pythonpath_set(&self) {
+        static WARNED: Once = Once::new();
+        if !self.disable_pythonpath_warning
+            && let Ok(pythonpath) = env::var("PYTHONPATH")
+        {
+            WARNED.call_once(|| {
+                warn!(
+                    "PYTHONPATH environment variable is set to `{pythonpath}`. Checks in other environments may not include these paths. Set the `disable-pythonpath-warning` config option or pass `--disable-pythonpath-warning` to silence this warning."
+                )
+            });
+        }
+    }
+
     /// Configures this file using `project_root` for project-local discovery when its
     /// [`ConfigSource`] does not identify an on-disk root.
     ///
     /// Config finders should pass the root associated with the file being checked because
     /// synthesized configurations do not have an on-disk [`ConfigSource`] to supply one.
     pub fn configure_at(&mut self, project_root: Option<&Path>) -> Vec<ConfigError> {
+        // Settings resolved before now may be stale. A fresh cache also stops sharing with
+        // the config this one was cloned from.
+        self.resolved_configs = ResolvedConfigs::default();
         let mut configure_errors = Vec::new();
         let project_root = self
             .source
@@ -1680,16 +2048,43 @@ impl ConfigFile {
                 Ok(interpreter) => {
                     let (env, error) = PythonEnvironment::get_interpreter_env(&interpreter);
                     self.python_environment.override_empty(env);
-                    self.interpreters.python_interpreter_path = Some(interpreter);
                     if let Some(error) = error {
                         configure_errors.push(error);
                     }
+                    // A project environment with Pyrefly installed expects that version, unless
+                    // `required-version` says which versions the project accepts. The default
+                    // interpreter on `PATH` is not a project environment.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.required_version.is_none()
+                        && let Some(installed_version) =
+                            &self.python_environment.interpreter_pyrefly_version
+                        && !matches!(
+                            &interpreter,
+                            ConfigOrigin::Auto(path) if Some(path.as_path()) == Interpreters::get_default_interpreter()
+                        )
+                        && installed_version.parse::<Version>().ok()
+                            != Some(
+                                env!("CARGO_PKG_VERSION")
+                                    .parse::<Version>()
+                                    .expect("Pyrefly's package version must be PEP 440 compatible"),
+                            )
+                    {
+                        configure_errors.push(anyhow!(
+                            "Pyrefly {} is running, but the Python environment of `{}` has Pyrefly {installed_version} installed, so results can differ from that version. Run the Pyrefly from that environment, or set `required-version` to allow other versions.",
+                            env!("CARGO_PKG_VERSION"),
+                            interpreter.display()
+                        ));
+                    }
+                    self.interpreters.python_interpreter_path = Some(interpreter);
                 }
                 Err(error) => {
                     self.python_environment.set_empty_to_default();
                     configure_errors.push(error.context("While finding Python interpreter"));
                 }
             }
+        }
+        if self.interpreters.python_interpreter_path.is_some() {
+            self.warn_if_pythonpath_set();
         }
 
         // A `typings/` directory under the project root is always a default
@@ -1718,146 +2113,23 @@ impl ConfigFile {
             self.project_excludes = self.get_full_project_excludes(project_excludes);
         }
 
-        // Resolve compatibility settings before applying presets so explicit
-        // legacy settings take precedence over preset defaults.
+        // Resolve compatibility settings within each config, so that each one's explicit
+        // settings take precedence over less specific configs and presets.
         self.root.resolve_legacy_settings();
+        if let Err(error) = self.root.resolve_permissive_ignores() {
+            configure_errors.push(error);
+        }
         for sub in &mut self.sub_configs {
             sub.settings.resolve_legacy_settings();
-        }
-
-        // Apply preset as defaults: preset values fill in any fields the user
-        // didn't explicitly set. For errors, preset errors are the base and user
-        // errors merge on top.
-        if let Some(preset) = self.preset {
-            let preset_base = preset.apply();
-            // For errors: merge user errors on top of preset errors, dropping
-            // preset entries shadowed by a user-set parent kind or alias so
-            // broad user overrides cascade correctly.
-            match (&mut self.root.errors, preset_base.errors) {
-                (user @ None, preset_errors) => *user = preset_errors,
-                (Some(user_errors), Some(preset_errors)) => {
-                    let mut merged = preset_errors;
-                    merged.merge_user_overrides(user_errors);
-                    *user_errors = merged;
-                }
-                (Some(_), None) => {}
-            }
-            // The preset fills in None values. Any preset field not listed here
-            // is silently dropped, so new fields added to
-            // `Preset::apply()` must be added here as well — `test_preset_fields_propagate`
-            // guards against accidental omissions.
-            macro_rules! apply_preset_default {
-                ($field:ident) => {
-                    if self.root.$field.is_none() {
-                        self.root.$field = preset_base.$field;
-                    }
-                };
-            }
-            apply_preset_default!(check_unannotated_defs);
-            apply_preset_default!(infer_return_types);
-            apply_preset_default!(infer_with_first_use);
-            apply_preset_default!(strict_callable_subtyping);
-            apply_preset_default!(strict_partial_subtyping);
-            apply_preset_default!(spec_compliant_overloads);
-            apply_preset_default!(legacy_overload_expansion);
-            apply_preset_default!(ignore_errors_in_generated_code);
-            apply_preset_default!(permissive_ignores);
-            apply_preset_default!(type_ignore_unknown_tag_behavior);
-            apply_preset_default!(replace_untyped_imports_with_any);
-            apply_preset_default!(treat_all_caps_as_final);
-        }
-
-        if self.root.errors.is_none() {
-            self.root.errors = Some(Default::default());
-        }
-
-        // Merge root errors into each sub-config's errors so sub-configs
-        // inherit root-level overrides (including any from a preset) for codes
-        // they don't set. Uses `merge_user_overrides` so that a sub-config
-        // setting a parent kind or a deprecated alias cascades through
-        // preset-derived child/canonical entries in root, matching the
-        // semantics at root.
-        if let Some(root_errors) = &self.root.errors {
-            for sub in &mut self.sub_configs {
-                if let Some(sub_errors) = &mut sub.settings.errors {
-                    let mut merged = root_errors.clone();
-                    merged.merge_user_overrides(sub_errors);
-                    *sub_errors = merged;
-                }
+            if let Err(error) = sub.settings.resolve_permissive_ignores() {
+                configure_errors
+                    .push(error.context(format!("In sub config matching {}", sub.matches)));
             }
         }
 
-        if self.root.replace_imports_with_any.is_none() {
-            self.root.replace_imports_with_any = Some(Default::default());
+        if self.use_shape_comments_and_stubs.is_none() {
+            self.use_shape_comments_and_stubs = Some(true);
         }
-
-        if self.root.ignore_missing_imports.is_none() {
-            self.root.ignore_missing_imports = Some(Default::default());
-        }
-
-        if self.root.replace_untyped_imports_with_any.is_none() {
-            self.root.replace_untyped_imports_with_any = Some(Default::default());
-        }
-
-        if self.root.check_unannotated_defs.is_none() {
-            self.root.check_unannotated_defs = Some(true);
-        }
-
-        if self.root.infer_return_types.is_none() {
-            self.root.infer_return_types = Some(InferReturnTypes::Checked);
-        }
-
-        if self.root.ignore_errors_in_generated_code.is_none() {
-            self.root.ignore_errors_in_generated_code = Some(Default::default());
-        }
-
-        if self.root.infer_with_first_use.is_none() {
-            self.root.infer_with_first_use = Some(true);
-        }
-
-        if self.root.strict_callable_subtyping.is_none() {
-            self.root.strict_callable_subtyping = Some(false);
-        }
-
-        if self.root.strict_partial_subtyping.is_none() {
-            self.root.strict_partial_subtyping = Some(false);
-        }
-
-        if self.root.spec_compliant_overloads.is_none() {
-            self.root.spec_compliant_overloads = Some(false);
-        }
-
-        if self.root.legacy_overload_expansion.is_none() {
-            self.root.legacy_overload_expansion = Some(false);
-        }
-
-        if self.root.treat_all_caps_as_final.is_none() {
-            self.root.treat_all_caps_as_final = Some(false);
-        }
-
-        if self.root.type_ignore_unknown_tag_behavior.is_none() {
-            self.root.type_ignore_unknown_tag_behavior =
-                Some(TypeIgnoreUnknownTagBehavior::Suppress);
-        }
-
-        let tools_from_permissive_ignores = match self.root.permissive_ignores {
-            Some(true) => Some(Tool::all()),
-            Some(false) => Some(Tool::default_enabled()),
-            None => None,
-        };
-
-        let enabled_ignores = match (
-            tools_from_permissive_ignores,
-            self.root.enabled_ignores.clone(),
-        ) {
-            (None, None) => Tool::default_enabled(),
-            (None, Some(tools)) | (Some(tools), None) => tools,
-            (Some(_), Some(tools)) => {
-                configure_errors.push(anyhow!("Cannot use both `permissive-ignores` and `enabled-ignores`: `permissive-ignores` will be ignored."));
-                tools
-            }
-        };
-        self.root.enabled_ignores = Some(enabled_ignores);
 
         let mut configure_source_db = |build_system: &mut BuildSystem| {
             let root = match &self.source {
@@ -1926,6 +2198,22 @@ impl ConfigFile {
         } else {
             configure_errors.into_map(ConfigError::warn)
         }
+    }
+
+    /// Warn when a checked target is not accurately modeled by the bundled stdlib stubs.
+    /// A dependency's independently discovered config may not supply its checking version.
+    pub fn bundled_typeshed_version_warning(&self) -> Option<ConfigError> {
+        let python_version = self.python_version();
+        if self.typeshed_path.is_some() || python_version >= TYPESHED_OLDEST_SUPPORTED_PYTHON {
+            return None;
+        }
+        let warning = ConfigError::warn(anyhow!(
+            "Python version {python_version} is older than the oldest version described by the bundled typeshed stubs ({TYPESHED_OLDEST_SUPPORTED_PYTHON}). The bundled stubs no longer include the version-specific branches and guards for older versions, so the standard library may be modeled inaccurately for this target. If the project must keep targeting {python_version}, provide compatible custom stubs with `typeshed-path`; otherwise raise `python-version` to {TYPESHED_OLDEST_SUPPORTED_PYTHON} or newer."
+        ));
+        Some(match &self.source {
+            ConfigSource::File(path) => warning.context(format!("{}", path.display())),
+            _ => warning,
+        })
     }
 
     /// Rewrites any config values that must be updated *before* applying CLI flag values, namely
@@ -2075,6 +2363,14 @@ impl ConfigFile {
                 )));
             }
 
+            if let Some(only) = &config.only
+                && only.is_empty()
+            {
+                errors.push(ConfigError::error(anyhow!(
+                    "a config with a value is required for `only`"
+                )));
+            }
+
             if !config.root.extras.0.is_empty() {
                 let extra_keys = config.root.extras.0.keys().join(", ");
                 errors.push(ConfigError::warn(anyhow!(
@@ -2105,14 +2401,14 @@ impl ConfigFile {
     }
 
     pub fn parse_config(config_str: &str) -> anyhow::Result<ConfigFile> {
-        parse_toml_document::<ConfigFile>(config_str)
+        parse_toml_document::<ConfigFile>(config_str, &[])
     }
 
     /// Parse a pyproject.toml file. Returns a tuple of:
     /// - `Option<ConfigFile>`: the pyrefly config, if `[tool.pyrefly]` was present
     /// - `bool`: whether Python tool sections like `[tool.ruff]` were detected
     fn parse_pyproject_toml(config_str: &str) -> anyhow::Result<(Option<ConfigFile>, bool)> {
-        let pyproject = parse_toml_document::<PyProject>(config_str)?;
+        let pyproject = parse_toml_document::<PyProject>(config_str, &["tool", "pyrefly"])?;
         let has_python_tools = pyproject.has_python_tools();
         Ok((pyproject.pyrefly(), has_python_tools))
     }
@@ -2292,8 +2588,46 @@ fn merge_config_layer(base: &mut toml::Table, child: toml::Table) {
     }
 }
 
-fn parse_toml_document<T: DeserializeOwned>(config_str: &str) -> anyhow::Result<T> {
-    toml_edit::de::from_str::<T>(config_str).map_err(anyhow::Error::new)
+fn parse_toml_document<T: DeserializeOwned>(
+    config_str: &str,
+    config_path: &[&str],
+) -> anyhow::Result<T> {
+    toml_edit::de::from_str::<T>(config_str).map_err(|err| {
+        let hint = duplicate_alias_hint(config_str, config_path, err.message());
+        let err = anyhow::Error::new(err);
+        match hint {
+            Some(hint) => err.context(hint),
+            None => err,
+        }
+    })
+}
+
+/// Serde only names the canonical field in a duplicate-field error. Recover the
+/// spellings from the config table, since other TOML tables may use the same keys.
+fn duplicate_alias_hint(config_str: &str, config_path: &[&str], message: &str) -> Option<String> {
+    let field = message
+        .strip_prefix("duplicate field `")?
+        .strip_suffix('`')?;
+    let document = toml_edit::Document::parse(config_str).ok()?;
+    let mut table: &dyn toml_edit::TableLike = document.as_table();
+    for key in config_path {
+        table = table.get(key)?.as_table_like()?;
+    }
+    let keys: Vec<_> = once(field)
+        .chain(
+            CONFIG_KEY_ALIASES
+                .iter()
+                .filter_map(|&(alias, canonical)| (canonical == field).then_some(alias)),
+        )
+        .filter(|key| table.contains_key(key))
+        .collect();
+    if keys.len() < 2 {
+        return None;
+    }
+    let spellings = keys.iter().map(|key| format!("`{key}`")).join(", ");
+    Some(format!(
+        "conflicting config keys: {spellings}; use only one spelling of `{field}`"
+    ))
 }
 
 /// The source span of the value responsible for a failed TOML parse of `T`, if
@@ -2447,7 +2781,10 @@ pub fn validate_path(path: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::collections::HashMap;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
+    use enum_iterator::all;
     use pretty_assertions::assert_eq;
     use pyrefly_build::source_db::LiveSourceDatabase;
     use pyrefly_python::module_path::ModuleStyle;
@@ -2455,8 +2792,6 @@ mod tests {
     use pyrefly_util::test_path::TestPath;
     use starlark_map::smallset;
     use tempfile::TempDir;
-    use toml::Table;
-    use toml::Value;
 
     use super::*;
     use crate::base::ExtraConfigs;
@@ -2477,6 +2812,9 @@ mod tests {
         target_config_name: Option<ConfigName>,
         default_config_name: Option<ConfigName>,
         configs: HashMap<ConfigName, serde_json::Value>,
+        /// When set, querying the source database replaces `configs` with these.
+        reloaded_configs: Option<HashMap<ConfigName, serde_json::Value>>,
+        reloaded: AtomicBool,
     }
 
     impl SourceDatabase for TestSourceDatabase {
@@ -2504,7 +2842,12 @@ mod tests {
             _files: SmallSet<InternedPath>,
             _force: bool,
         ) -> (anyhow::Result<bool>, TelemetrySourceDbRebuildInstanceStats) {
-            (Ok(false), TelemetrySourceDbRebuildInstanceStats::default())
+            let changed = self.reloaded_configs.is_some();
+            self.reloaded.store(changed, Ordering::Relaxed);
+            (
+                Ok(changed),
+                TelemetrySourceDbRebuildInstanceStats::default(),
+            )
         }
 
         fn get_paths_to_watch(&self) -> SmallSet<WatchPattern> {
@@ -2528,11 +2871,187 @@ mod tests {
         }
 
         fn get_config(&self, name: &ConfigName) -> Option<serde_json::Value> {
-            self.configs.get(name).cloned()
+            match &self.reloaded_configs {
+                Some(reloaded) if self.reloaded.load(Ordering::Relaxed) => reloaded.get(name),
+                _ => self.configs.get(name),
+            }
+            .cloned()
         }
 
         fn get_default_config_name(&self) -> Option<ConfigName> {
             self.default_config_name.dupe()
+        }
+    }
+
+    #[test]
+    fn test_remaining_settings() {
+        let config: ConfigFile = toml::from_str(
+            r#"
+            python-interpreter-path = "python"
+            fallback-python-interpreter-name = "python3"
+            python-interpreter-find-command = ["find-python"]
+            conda-environment = "test"
+            skip-interpreter-query = true
+            search-path = ["src"]
+            site-package-path = ["packages"]
+            use-ignore-files = false
+            replace-imports-with-any = ["vendor.*", "!vendor.safe"]
+            not-a-real-key = "quoted \"value\"\nnext line"
+
+            [errors]
+            missing-import = "warn"
+            bad-assignment = "error"
+
+            [coverage]
+            includes = ["src/**"]
+
+            [[sub-config]]
+            matches = "src/**"
+            check-unannotated-defs = false
+
+            [sub-config.errors]
+            missing-import = "ignore"
+            bad-assignment = "warn"
+
+            [[sub-config]]
+            matches = "tests/**"
+            check-unannotated-defs = true
+            "#,
+        )
+        .unwrap();
+        let all_settings = Table::try_from(&config).unwrap();
+        let settings: Table = toml::from_str(&config.remaining_settings().unwrap()).unwrap();
+        for key in [
+            "python-interpreter-path",
+            "fallback-python-interpreter-name",
+            "python-interpreter-find-command",
+            "conda-environment",
+            "skip-interpreter-query",
+            "search-path",
+            "site-packages-path",
+        ] {
+            assert!(all_settings.contains_key(key), "{key} is not serialized");
+            assert!(!settings.contains_key(key), "{key} is already printed");
+        }
+        assert_eq!(settings["use-ignore-files"].as_bool(), Some(false));
+        assert_eq!(
+            settings["not-a-real-key"].as_str(),
+            Some("quoted \"value\"\nnext line")
+        );
+        assert_eq!(
+            settings["replace-imports-with-any"],
+            Value::try_from(["vendor.*", "!vendor.safe"]).unwrap()
+        );
+        assert_eq!(
+            settings["coverage"]["includes"],
+            Value::try_from(["src/**/*"]).unwrap()
+        );
+        let overrides = settings["sub-config"].as_array().unwrap();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0]["matches"].as_str(), Some("src/**/*"));
+        assert_eq!(overrides[1]["matches"].as_str(), Some("tests/**/*"));
+        assert_eq!(
+            overrides[0]["check-unannotated-defs"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(overrides[1]["check-unannotated-defs"].as_bool(), Some(true));
+        for (errors, severities) in [
+            (&settings["errors"], ["error", "warn"]),
+            (&overrides[0]["errors"], ["warn", "ignore"]),
+        ] {
+            assert_eq!(
+                errors.as_table().unwrap().keys().collect::<Vec<_>>(),
+                ["bad-assignment", "missing-import"]
+            );
+            assert_eq!(errors["bad-assignment"].as_str(), Some(severities[0]));
+            assert_eq!(errors["missing-import"].as_str(), Some(severities[1]));
+        }
+    }
+
+    #[test]
+    fn test_remaining_settings_resolved_defaults() {
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        config.root.check_unannotated_defs = Some(false);
+        assert!(config.configure().is_empty());
+
+        let settings: Table = toml::from_str(&config.remaining_settings().unwrap()).unwrap();
+        assert_eq!(settings["check-unannotated-defs"].as_bool(), Some(false));
+        assert_eq!(settings["infer-return-types"].as_str(), Some("checked"));
+        assert!(settings.contains_key("python-version"));
+        assert!(!settings.contains_key("required-version"));
+        assert!(!settings.contains_key("disable-search-path-heuristics"));
+        assert!(!settings.contains_key("use-ignore-files"));
+    }
+
+    #[test]
+    fn test_configure_warns_when_python_version_is_older_than_typeshed() {
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        config.python_environment.python_version = Some(PythonVersion::new(3, 9, 0));
+
+        config.configure();
+        let messages: Vec<String> = config
+            .bundled_typeshed_version_warning()
+            .into_iter()
+            .filter(|error| error.severity() == Severity::Warn)
+            .map(|error| error.get_message())
+            .collect();
+
+        assert!(
+            messages.iter().any(|message| message
+                .contains("older than the oldest version described by the bundled typeshed stubs")),
+            "expected a warning about an outdated Python version, got: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_configure_does_not_warn_when_custom_typeshed_is_configured() {
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        config.python_environment.python_version = Some(PythonVersion::new(3, 9, 0));
+        // A custom typeshed replaces the bundled stdlib and may describe older versions.
+        config.typeshed_path = Some(PathBuf::from("/custom/typeshed"));
+
+        config.configure();
+        let messages: Vec<String> = config
+            .bundled_typeshed_version_warning()
+            .into_iter()
+            .map(|error| error.get_message())
+            .collect();
+
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("bundled typeshed stubs")),
+            "unexpected bundled-typeshed warning when a custom typeshed is configured: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_configure_does_not_warn_when_python_version_is_typeshed_supported() {
+        for version in [
+            PythonVersion::new(3, 10, 0),
+            PythonVersion::new(3, 11, 0),
+            PythonVersion::new(3, 13, 0),
+        ] {
+            let mut config = ConfigFile::default();
+            config.interpreters.skip_interpreter_query = true;
+            config.python_environment.python_version = Some(version);
+
+            config.configure();
+            let messages: Vec<String> = config
+                .bundled_typeshed_version_warning()
+                .into_iter()
+                .map(|error| error.get_message())
+                .collect();
+
+            assert!(
+                !messages.iter().any(|message| message.contains(
+                    "older than the oldest version described by the bundled typeshed stubs"
+                )),
+                "unexpected outdated-Python warning for {version}: {messages:?}"
+            );
         }
     }
 
@@ -2589,14 +3108,17 @@ mod tests {
                 .unwrap(),
                 project_excludes: Globs::new(vec!["tests/untyped/**".to_owned()]).unwrap(),
                 search_path_from_args: Vec::new(),
+                reveal_type_qualified_names: false,
+                use_shape_comments_and_stubs: None,
                 search_path_from_file: vec![PathBuf::from("../..")],
                 disable_search_path_heuristics: false,
                 enable_fallback_search_path: false,
                 disable_project_excludes_heuristics: false,
+                disable_pythonpath_warning: false,
                 import_root: None,
-                preset: None,
                 build_system: Default::default(),
                 use_ignore_files: true,
+                script_command: None,
                 output_format: Some(OutputFormat::MinText),
                 fallback_search_path: Default::default(),
                 python_environment: PythonEnvironment {
@@ -2614,6 +3136,7 @@ mod tests {
                         .python_environment
                         .interpreter_editable_path
                         .clone(),
+                    interpreter_pyrefly_version: None,
                 },
                 interpreters: Interpreters {
                     python_interpreter_path: Some(ConfigOrigin::config(PathBuf::from(
@@ -2625,6 +3148,7 @@ mod tests {
                     skip_interpreter_query: false,
                 },
                 root: ConfigBase {
+                    preset: None,
                     extras: Default::default(),
                     errors: Some(ErrorDisplayConfig::new(HashMap::from_iter([
                         (ErrorKind::BadReturn, Severity::Ignore),
@@ -2642,6 +3166,7 @@ mod tests {
                     untyped_def_behavior: Some(UntypedDefBehavior::CheckAndInferReturnType),
                     check_unannotated_defs: None,
                     infer_return_types: None,
+                    class_decorator_behavior: None,
                     permissive_ignores: None,
                     enabled_ignores: None,
                     type_ignore_unknown_tag_behavior: None,
@@ -2649,13 +3174,19 @@ mod tests {
                     recursion_overflow_handler: None,
                     spec_compliant_overloads: None,
                     legacy_overload_expansion: None,
+                    legacy_generator_send_type: None,
                     treat_all_caps_as_final: None,
+                    infer_param_types_from_docstring: None,
                 },
                 source_db: Default::default(),
+                fallback_source_db: Default::default(),
+                module_names: None,
                 target_configs: Default::default(),
+                resolved_configs: Default::default(),
                 sub_configs: vec![SubConfig {
-                    matches: Glob::new("sub/project/**".to_owned()).unwrap(),
+                    matches: Glob::new("sub/project/**".to_owned()).unwrap().into(),
                     settings: ConfigBase {
+                        preset: None,
                         extras: Default::default(),
                         errors: Some(ErrorDisplayConfig::new(HashMap::from_iter([
                             (ErrorKind::InvalidYield, Severity::Ignore),
@@ -2673,6 +3204,7 @@ mod tests {
                         untyped_def_behavior: Some(UntypedDefBehavior::CheckAndInferReturnAny),
                         check_unannotated_defs: None,
                         infer_return_types: None,
+                        class_decorator_behavior: None,
                         permissive_ignores: None,
                         enabled_ignores: None,
                         type_ignore_unknown_tag_behavior: None,
@@ -2680,7 +3212,9 @@ mod tests {
                         recursion_overflow_handler: None,
                         spec_compliant_overloads: None,
                         legacy_overload_expansion: None,
+                        legacy_generator_send_type: None,
                         treat_all_caps_as_final: None,
+                        infer_param_types_from_docstring: None,
                     }
                 }],
                 coverage: CoverageConfig {
@@ -2697,8 +3231,10 @@ mod tests {
                 baseline_format: BaselineFormat::Full,
                 baseline_auto_update: false,
                 min_severity: None,
+                only: None,
                 skip_lsp_config_indexing: false,
                 extra_file_extensions: Vec::new(),
+                django_model_modules: Vec::new(),
                 synthesized_preset_reason: None,
                 extended_config_paths: Vec::new(),
             }
@@ -2886,6 +3422,7 @@ mod tests {
                         .python_environment
                         .interpreter_stdlib_path
                         .clone(),
+                    interpreter_pyrefly_version: None,
                 },
                 output_format: Some(OutputFormat::Json),
                 coverage: CoverageConfig {
@@ -2941,6 +3478,7 @@ mod tests {
                         .python_environment
                         .interpreter_stdlib_path
                         .clone(),
+                    interpreter_pyrefly_version: None,
                 },
                 ..Default::default()
             }
@@ -2999,13 +3537,16 @@ mod tests {
                 .unwrap(),
             project_excludes: Globs::new(vec!["tests/untyped/**".to_owned()]).unwrap(),
             search_path_from_args: Vec::new(),
+            reveal_type_qualified_names: false,
+            use_shape_comments_and_stubs: None,
             search_path_from_file: vec![PathBuf::from("../..")],
             disable_search_path_heuristics: false,
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
+            disable_pythonpath_warning: false,
             import_root: None,
-            preset: None,
             use_ignore_files: true,
+            script_command: None,
             output_format: Some(OutputFormat::Json),
             fallback_search_path: Default::default(),
             python_environment: python_environment.clone(),
@@ -3020,10 +3561,13 @@ mod tests {
             },
             root: Default::default(),
             source_db: Default::default(),
+            fallback_source_db: Default::default(),
+            module_names: None,
             target_configs: Default::default(),
+            resolved_configs: Default::default(),
             build_system: Default::default(),
             sub_configs: vec![SubConfig {
-                matches: Glob::new("sub/project/**".to_owned()).unwrap(),
+                matches: Glob::new("sub/project/**".to_owned()).unwrap().into(),
                 settings: Default::default(),
             }],
             coverage: CoverageConfig {
@@ -3038,8 +3582,10 @@ mod tests {
             baseline_format: BaselineFormat::Full,
             baseline_auto_update: false,
             min_severity: None,
+            only: None,
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
+            django_model_modules: Vec::new(),
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         };
@@ -3088,22 +3634,28 @@ mod tests {
                 skip_interpreter_query: false,
             },
             search_path_from_args: Vec::new(),
+            reveal_type_qualified_names: false,
+            use_shape_comments_and_stubs: None,
             search_path_from_file: search_path,
             disable_search_path_heuristics: false,
             enable_fallback_search_path: false,
             disable_project_excludes_heuristics: false,
+            disable_pythonpath_warning: false,
             use_ignore_files: true,
+            script_command: None,
             output_format: Some(OutputFormat::Json),
             import_root: None,
-            preset: None,
             fallback_search_path: Default::default(),
             python_environment,
             root: Default::default(),
             build_system: Default::default(),
             source_db: Default::default(),
+            fallback_source_db: Default::default(),
+            module_names: None,
             target_configs: Default::default(),
+            resolved_configs: Default::default(),
             sub_configs: vec![SubConfig {
-                matches: sub_config_matches,
+                matches: sub_config_matches.into(),
                 settings: Default::default(),
             }],
             coverage: CoverageConfig {
@@ -3118,8 +3670,10 @@ mod tests {
             baseline_format: BaselineFormat::Full,
             baseline_auto_update: false,
             min_severity: None,
+            only: None,
             skip_lsp_config_indexing: false,
             extra_file_extensions: Vec::new(),
+            django_model_modules: Vec::new(),
             synthesized_preset_reason: None,
             extended_config_paths: Vec::new(),
         };
@@ -3153,6 +3707,33 @@ mod tests {
                 .severity(ErrorKind::UnusedParameter),
             Severity::Ignore
         );
+    }
+
+    #[test]
+    fn test_toml_parse_error_for_duplicate_config_alias() {
+        for (settings, expected_keys) in [
+            (
+                "site-packages-path = []\nsite-package-path = [\"stubs\"]\n",
+                "`site-packages-path`, `site-package-path`",
+            ),
+            (
+                "site_package_path = []\nsite-package-path = [\"stubs\"]\n",
+                "`site-package-path`, `site_package_path`",
+            ),
+        ] {
+            let standalone_error = ConfigFile::parse_config(settings).unwrap_err();
+            let pyproject_error =
+                ConfigFile::parse_pyproject_toml(&format!("[tool.pyrefly]\n{settings}"))
+                    .unwrap_err();
+            for error in [standalone_error, pyproject_error] {
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "conflicting config keys: {expected_keys}; use only one spelling of `site-packages-path`"
+                    ),
+                );
+            }
+        }
     }
 
     #[test]
@@ -3215,6 +3796,111 @@ mod tests {
                  "#;
         let err = ConfigFile::parse_config(config_str).unwrap_err();
         assert!(err.to_string().contains("missing field `matches`"));
+    }
+
+    #[test]
+    fn test_sub_config_matches_and_precedence() {
+        let root = TempDir::new().unwrap();
+        let config_path = root.path().join(ConfigFile::PYREFLY_FILE_NAME);
+        fs::write(
+            &config_path,
+            r#"
+ignore-errors-in-generated-code = false
+
+[[sub-config]]
+matches = "src/except.py"
+ignore-errors-in-generated-code = false
+
+[[sub-config]]
+matches = ["other/standalone.py", "src/**"]
+ignore-errors-in-generated-code = true
+"#,
+        )
+        .unwrap();
+        let (config, errors) = ConfigFile::from_file(&config_path);
+        assert!(errors.is_empty());
+        for (path, expected) in [
+            ("src/nested/generated.py", true),
+            ("src/except.py", false),
+            ("other/standalone.py", true),
+            ("other/generated.py", false),
+        ] {
+            let module_path = ModulePath::filesystem(root.path().join(path));
+            assert_eq!(
+                config.ignore_errors_in_generated_code(&module_path),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deserializing_sub_config_list() {
+        let config_str = "[[tool.pyrefly.sub-config]]\nmatches = [\"a.py\", \"src/**\"]\n";
+        let (config, _) = ConfigFile::parse_pyproject_toml(config_str).unwrap();
+        let config = config.unwrap();
+        let serialized = toml::to_string(&config).unwrap();
+        let round_trip = ConfigFile::parse_config(&serialized).unwrap();
+        assert_eq!(round_trip.sub_configs, config.sub_configs);
+    }
+
+    #[test]
+    fn test_deserializing_sub_config_empty_matches() {
+        let err = ConfigFile::parse_config("[[sub-config]]\nmatches = []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("must contain at least one path or glob"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_deserializing_sub_config_invalid_glob() {
+        for matches in [r#""src/[a""#, r#"["a.py", "src/[a"]"#] {
+            let config_str = format!("[[sub-config]]\nmatches = {matches}\n");
+            let err = ConfigFile::parse_config(&config_str)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("While constructing glob pattern from src/[a"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_config_parsing() {
+        let config_str = r#"
+        only = ["bad-assignment", "bad-return"]
+        "#;
+
+        let config = ConfigFile::parse_config(config_str).unwrap();
+        assert_eq!(
+            config.only,
+            Some(vec![ErrorKind::BadAssignment, ErrorKind::BadReturn])
+        );
+
+        let defaults = ConfigFile::parse_config("").unwrap();
+        assert_eq!(defaults.only, None);
+    }
+
+    #[test]
+    fn test_only_empty_list_is_rejected() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(ConfigFile::PYREFLY_FILE_NAME);
+        for (content, expect_error) in
+            [("only = []", true), (r#"only = ["bad-assignment"]"#, false)]
+        {
+            fs::write(&path, content).unwrap();
+            let (_, errors) = ConfigFile::from_file(&path);
+            if expect_error {
+                assert_eq!(errors.len(), 1);
+                assert_eq!(errors[0].severity(), Severity::Error);
+            } else {
+                assert!(errors.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -3350,9 +4036,10 @@ output-format = "omit-errors"
     }
 
     #[test]
-    fn test_get_from_sub_configs() {
+    fn test_settings_from_sub_configs() {
         let config = ConfigFile {
             root: ConfigBase {
+                preset: None,
                 errors: Some(Default::default()),
                 replace_imports_with_any: Some(vec![ModuleWildcard::new("root").unwrap()]),
                 ignore_missing_imports: None,
@@ -3360,6 +4047,7 @@ output-format = "omit-errors"
                 untyped_def_behavior: Some(UntypedDefBehavior::CheckAndInferReturnType),
                 check_unannotated_defs: None,
                 infer_return_types: None,
+                class_decorator_behavior: None,
                 disable_type_errors_in_ide: Some(true),
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
@@ -3374,11 +4062,13 @@ output-format = "omit-errors"
                 recursion_overflow_handler: None,
                 spec_compliant_overloads: None,
                 legacy_overload_expansion: None,
+                legacy_generator_send_type: None,
                 treat_all_caps_as_final: None,
+                infer_param_types_from_docstring: None,
             },
             sub_configs: vec![
                 SubConfig {
-                    matches: Glob::new("**/highest/**".to_owned()).unwrap(),
+                    matches: Glob::new("**/highest/**".to_owned()).unwrap().into(),
                     settings: ConfigBase {
                         replace_imports_with_any: Some(vec![
                             ModuleWildcard::new("highest").unwrap(),
@@ -3388,7 +4078,7 @@ output-format = "omit-errors"
                     },
                 },
                 SubConfig {
-                    matches: Glob::new("**/priority*".to_owned()).unwrap(),
+                    matches: Glob::new("**/priority*".to_owned()).unwrap().into(),
                     settings: ConfigBase {
                         replace_imports_with_any: Some(vec![
                             ModuleWildcard::new("second").unwrap(),
@@ -3426,7 +4116,7 @@ output-format = "omit-errors"
     }
 
     #[test]
-    fn test_target_config_precedes_sub_config() {
+    fn test_target_config_replaces_sub_configs() {
         let config_name: ConfigName = serde_json::from_str("\"target\"").unwrap();
         let mut config = ConfigFile {
             root: ConfigBase {
@@ -3446,7 +4136,7 @@ output-format = "omit-errors"
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("**".to_owned()).unwrap(),
+                matches: Glob::new("**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(HashMap::from([
                         (ErrorKind::BadAssignment, Severity::Warn),
@@ -3477,17 +4167,20 @@ output-format = "omit-errors"
         };
         config.configure();
 
+        // The sub-config matches the file, but it doesn't apply because the file has a
+        // target config. Settings the target config leaves unset come from the root.
         let path = test_path("src/test.py");
         assert!(!config.check_unannotated_defs(&path));
         assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
-        assert!(!config.infer_with_first_use(&path));
+        assert!(config.infer_with_first_use(&path));
         assert!(!config.strict_callable_subtyping(&path));
 
         assert!(
             config.replace_imports_with_any(Some(&path), ModuleName::from_str("target.module"))
         );
         assert!(!config.replace_imports_with_any(Some(&path), ModuleName::from_str("sub.module")));
-        assert!(config.ignore_missing_imports(Some(&path), ModuleName::from_str("sub.module")));
+        assert!(!config.ignore_missing_imports(Some(&path), ModuleName::from_str("sub.module")));
+        assert!(config.ignore_missing_imports(Some(&path), ModuleName::from_str("root.module")));
         assert!(
             config
                 .replace_untyped_imports_with_any(Some(&path), ModuleName::from_str("root.module"))
@@ -3495,7 +4188,7 @@ output-format = "omit-errors"
 
         let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Error);
-        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Ignore);
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Error);
         assert_eq!(errors.severity(ErrorKind::UnknownName), Severity::Ignore);
         assert_eq!(
             errors.severity(ErrorKind::PytorchEfficiencyLintItemCall),
@@ -3535,7 +4228,7 @@ output-format = "omit-errors"
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("**".to_owned()).unwrap(),
+                matches: Glob::new("**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     infer_with_first_use: Some(true),
                     ..Default::default()
@@ -3545,6 +4238,7 @@ output-format = "omit-errors"
                 target_config_name,
                 default_config_name: Some(default_name),
                 configs,
+                ..Default::default()
             }))),
             ..Default::default()
         };
@@ -3552,24 +4246,80 @@ output-format = "omit-errors"
         config
     }
 
+    /// A file with a target config uses it instead of the default config, without
+    /// taking any settings from the default config.
     #[test]
-    fn test_target_config_precedes_default_config() {
-        let config =
-            default_config_test_config(Some(serde_json::json!({"check-unannotated-defs": true})));
+    fn test_target_config_replaces_default_config() {
+        let config = default_config_test_config(Some(serde_json::json!({
+            "check-unannotated-defs": true,
+            "errors": {"bad-assignment": "warn"}
+        })));
 
         let path = test_path("src/test.py");
-        // Only the target config sets this to `true`, so the default config,
-        // which sets it to `false`, did not get to answer.
         assert!(config.check_unannotated_defs(&path));
-        // The default config supplies settings the target config leaves unset,
-        // beating both the sub-config and the root config, which set `true`.
-        assert!(!config.infer_with_first_use(&path));
-        assert_eq!(
-            config.errors(&path).severity(ErrorKind::BadReturn),
-            Severity::Warn
-        );
-        // Nothing but the root config sets this.
+        let errors = config.errors(&path);
+        assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Warn);
+        // The default config sets these to `false` and `warn`. Neither it nor the
+        // sub-config applies, so they come from the root and the built-in default.
+        assert!(config.infer_with_first_use(&path));
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Error);
         assert!(config.strict_callable_subtyping(&path));
+    }
+
+    #[test]
+    fn test_configure_refreshes_resolved_settings() {
+        let mut config = ConfigFile::default();
+        config.configure();
+        let path = test_path("foo.py");
+        assert!(config.check_unannotated_defs(&path));
+
+        config.root.check_unannotated_defs = Some(false);
+        config.configure();
+        assert!(!config.check_unannotated_defs(&path));
+    }
+
+    /// A reload can change a build system config's contents without changing its name.
+    #[test]
+    fn test_source_db_reload_refreshes_resolved_settings() {
+        let name: ConfigName = serde_json::from_str("\"target\"").unwrap();
+        let mut config = ConfigFile {
+            source_db: Some(ArcId::new(Box::new(TestSourceDatabase {
+                target_config_name: Some(name.dupe()),
+                configs: HashMap::from([(
+                    name.dupe(),
+                    serde_json::json!({"check-unannotated-defs": false}),
+                )]),
+                reloaded_configs: Some(HashMap::from([(
+                    name,
+                    serde_json::json!({"check-unannotated-defs": true}),
+                )])),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        config.configure();
+        let path = test_path("foo.py");
+        assert!(!config.check_unannotated_defs(&path));
+
+        let config = ArcId::new(config);
+        ConfigFile::query_source_db(
+            &SmallMap::from_iter([(config.dupe(), SmallSet::new())]),
+            false,
+            None,
+        );
+        assert!(config.check_unannotated_defs(&path));
+    }
+
+    /// A target config that parses replaces the default config even if it sets nothing,
+    /// while one that fails to parse doesn't count.
+    #[test]
+    fn test_target_config_must_parse_to_replace_default_config() {
+        let path = test_path("src/test.py");
+        let empty = default_config_test_config(Some(serde_json::json!({})));
+        assert!(empty.infer_with_first_use(&path));
+        let invalid =
+            default_config_test_config(Some(serde_json::json!({"infer-with-first-use": "yes"})));
+        assert!(!invalid.infer_with_first_use(&path));
     }
 
     #[test]
@@ -3584,32 +4334,6 @@ output-format = "omit-errors"
             config.errors(&path).severity(ErrorKind::BadReturn),
             Severity::Warn
         );
-    }
-
-    /// `errors` falls through as one whole setting, so a target config that sets it
-    /// at all supplies the entire build-system error map and `default_config`'s
-    /// `errors` is not consulted for that target.
-    #[test]
-    fn test_target_config_errors_suppress_default_config_errors() {
-        let config = default_config_test_config(Some(serde_json::json!({
-            "errors": {"bad-assignment": "warn"}
-        })));
-
-        let path = test_path("src/test.py");
-        assert_eq!(
-            config.errors(&path).severity(ErrorKind::BadAssignment),
-            Severity::Warn,
-            "the target config's error map applies",
-        );
-        assert_eq!(
-            config.errors(&path).severity(ErrorKind::BadReturn),
-            Severity::Error,
-            "`default_config` sets `bad-return` to `warn`, but its error map is \
-             skipped entirely once the target config sets `errors`, leaving the \
-             preset default",
-        );
-        // Settings other than `errors` still fall through to the default config.
-        assert!(!config.infer_with_first_use(&path));
     }
 
     /// Stubs bundled with Pyrefly belong to no build target, so a build system must
@@ -3633,6 +4357,75 @@ output-format = "omit-errors"
             config.errors(&project).severity(ErrorKind::BadReturn),
             Severity::Warn
         );
+    }
+
+    #[test]
+    fn test_class_decorator_behavior_config() {
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        assert!(config.configure().is_empty());
+        assert_eq!(
+            config.class_decorator_behavior(&test_path("src/main.py")),
+            ClassDecoratorBehavior::TypedOnly,
+        );
+
+        for (value, expected) in [
+            ("ignore", ClassDecoratorBehavior::Ignore),
+            ("typed-only", ClassDecoratorBehavior::TypedOnly),
+        ] {
+            let mut config: ConfigFile = toml::from_str(&format!(
+                "class-decorator-behavior = '{value}'\n\
+                 [[sub-config]]\n\
+                 matches = 'legacy/**'\n\
+                 class-decorator-behavior = 'ignore'\n"
+            ))
+            .unwrap();
+            config.interpreters.skip_interpreter_query = true;
+            assert!(config.configure().is_empty());
+            assert_eq!(
+                config.class_decorator_behavior(&test_path("src/main.py")),
+                expected,
+            );
+            assert_eq!(
+                config.class_decorator_behavior(&test_path("legacy/main.py")),
+                ClassDecoratorBehavior::Ignore,
+            );
+            let target_config = default_config_test_config(Some(serde_json::json!({
+                "class-decorator-behavior": value
+            })));
+            assert_eq!(
+                target_config.class_decorator_behavior(&test_path("src/main.py")),
+                expected,
+            );
+        }
+        assert!(toml::from_str::<ConfigFile>("class-decorator-behavior = 'invalid'").is_err());
+    }
+
+    #[test]
+    fn test_class_decorator_behavior_presets() {
+        for (preset, expected) in [
+            (Preset::Basic, ClassDecoratorBehavior::Ignore),
+            (Preset::Legacy, ClassDecoratorBehavior::Ignore),
+            (Preset::Default, ClassDecoratorBehavior::TypedOnly),
+            (Preset::Strict, ClassDecoratorBehavior::TypedOnly),
+            (Preset::All, ClassDecoratorBehavior::TypedOnly),
+        ] {
+            for override_behavior in [
+                None,
+                Some(ClassDecoratorBehavior::Ignore),
+                Some(ClassDecoratorBehavior::TypedOnly),
+            ] {
+                let mut config = ConfigFile::default();
+                config.interpreters.skip_interpreter_query = true;
+                config.root.preset = Some(preset);
+                config.root.class_decorator_behavior = override_behavior;
+                assert!(config.configure().is_empty());
+                assert_eq!(
+                    config.class_decorator_behavior(&test_path("src/main.py")),
+                    override_behavior.unwrap_or(expected),
+                );
+            }
+        }
     }
 
     /// `type-ignore-unknown-tag-behavior` resolves through the same chain as every
@@ -3713,7 +4506,7 @@ output-format = "omit-errors"
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("sub/**".to_owned()).unwrap(),
+                matches: Glob::new("sub/**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(HashMap::from([(
                         ErrorKind::BadReturn,
@@ -3762,7 +4555,7 @@ output-format = "omit-errors"
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("strict/**".to_owned()).unwrap(),
+                matches: Glob::new("strict/**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(HashMap::from([(
                         ErrorKind::BadAssignment,
@@ -3794,7 +4587,7 @@ output-format = "omit-errors"
                 ..Default::default()
             },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("sub/**".to_owned()).unwrap(),
+                matches: Glob::new("sub/**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     check_unannotated_defs: Some(false),
                     ..Default::default()
@@ -3815,24 +4608,21 @@ output-format = "omit-errors"
     #[test]
     fn test_preset_legacy_applies_defaults() {
         let mut config = ConfigFile {
-            preset: Some(Preset::Legacy),
+            root: ConfigBase {
+                preset: Some(Preset::Legacy),
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.configure();
 
-        assert_eq!(config.root.check_unannotated_defs, Some(false));
-        assert_eq!(
-            config.root.infer_return_types,
-            Some(InferReturnTypes::Never)
-        );
-        // Preset leaves `infer_with_first_use` unset, so the post-preset
-        // default-fill in `configure()` provides the default value of `true`.
-        assert_eq!(config.root.infer_with_first_use, Some(true));
-        assert_eq!(
-            config.root.replace_untyped_imports_with_any,
-            Some(vec![ModuleWildcard::new("*").unwrap()])
-        );
-        let errors = config.root.errors.as_ref().unwrap();
+        let path = test_path("foo.py");
+        assert!(!config.check_unannotated_defs(&path));
+        assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
+        // The preset leaves `infer_with_first_use` unset, so the built-in default applies.
+        assert!(config.infer_with_first_use(&path));
+        assert!(config.replace_untyped_imports_with_any(None, ModuleName::from_str("untyped")));
+        let errors = config.errors(&path);
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideMutableAttribute),
             Severity::Ignore
@@ -3845,10 +4635,78 @@ output-format = "omit-errors"
     }
 
     #[test]
+    fn test_descriptor_override_severity_and_presets() {
+        let kind = ErrorKind::BadOverrideDescriptor;
+        let path = test_path("descriptor.py");
+        for preset in all::<Preset>() {
+            let mut config = ConfigFile {
+                root: ConfigBase {
+                    preset: Some(preset),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.configure();
+            let expected = match preset {
+                Preset::Strict | Preset::All => Severity::Error,
+                _ => Severity::Ignore,
+            };
+            assert_eq!(config.errors(&path).severity(kind), expected, "{preset}");
+        }
+        for (preset, parent, child, expected) in [
+            (
+                Preset::Strict,
+                None,
+                Some(Severity::Ignore),
+                Severity::Ignore,
+            ),
+            (Preset::Strict, None, Some(Severity::Warn), Severity::Warn),
+            (
+                Preset::Strict,
+                Some(Severity::Ignore),
+                None,
+                Severity::Ignore,
+            ),
+            (Preset::Strict, Some(Severity::Warn), None, Severity::Warn),
+            (
+                Preset::Strict,
+                Some(Severity::Error),
+                Some(Severity::Ignore),
+                Severity::Ignore,
+            ),
+            (Preset::Default, Some(Severity::Warn), None, Severity::Warn),
+            (
+                Preset::Default,
+                Some(Severity::Error),
+                None,
+                Severity::Error,
+            ),
+        ] {
+            let mut errors = ErrorDisplayConfig::default();
+            if let Some(severity) = parent {
+                errors.set_error_severity(ErrorKind::BadOverride, severity);
+            }
+            if let Some(severity) = child {
+                errors.set_error_severity(kind, severity);
+            }
+            let mut config = ConfigFile {
+                root: ConfigBase {
+                    preset: Some(preset),
+                    errors: Some(errors),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.configure();
+            assert_eq!(config.errors(&path).severity(kind), expected);
+        }
+    }
+
+    #[test]
     fn test_preset_user_settings_override() {
         let mut config = ConfigFile {
-            preset: Some(Preset::Legacy),
             root: ConfigBase {
+                preset: Some(Preset::Legacy),
                 check_unannotated_defs: Some(true),
                 replace_untyped_imports_with_any: Some(vec![ModuleWildcard::new("!*").unwrap()]),
                 errors: Some(ErrorDisplayConfig::new(HashMap::from([(
@@ -3862,12 +4720,10 @@ output-format = "omit-errors"
         config.configure();
 
         // User setting overrides preset
-        assert_eq!(config.root.check_unannotated_defs, Some(true));
-        assert_eq!(
-            config.root.replace_untyped_imports_with_any,
-            Some(vec![ModuleWildcard::new("!*").unwrap()])
-        );
-        let errors = config.root.errors.as_ref().unwrap();
+        let path = test_path("foo.py");
+        assert!(config.check_unannotated_defs(&path));
+        assert!(!config.replace_untyped_imports_with_any(None, ModuleName::from_str("untyped")));
+        let errors = config.errors(&path);
         // Explicit user error override wins
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideMutableAttribute),
@@ -3881,9 +4737,67 @@ output-format = "omit-errors"
     }
 
     #[test]
+    fn test_use_shape_comments_and_stubs() {
+        let mut defaults = ConfigFile::default();
+        assert!(defaults.configure().is_empty());
+        assert!(defaults.use_shape_comments_and_stubs());
+
+        for enabled in [false, true] {
+            let mut config = ConfigFile::parse_config(&format!(
+                "use-shape-comments-and-stubs = {enabled}\n\
+                 [[sub-config]]\n\
+                 matches = '**/override/**'\n\
+                 use-shape-comments-and-stubs = {}\n",
+                !enabled
+            ))
+            .unwrap();
+            assert!(config.configure().is_empty());
+            assert_eq!(config.use_shape_comments_and_stubs(), enabled);
+            assert!(config.root.extras.0.is_empty());
+            // A sub-config cannot select a different interface for the same module.
+            assert!(
+                config.sub_configs[0]
+                    .settings
+                    .extras
+                    .0
+                    .contains_key("use-shape-comments-and-stubs")
+            );
+        }
+    }
+
+    #[test]
+    fn test_infer_param_types_from_docstring() {
+        let path = ModulePath::filesystem(PathBuf::from("/project/foo.py"));
+
+        let mut config = ConfigFile::default();
+        config.configure();
+        assert!(!config.infer_param_types_from_docstring(&path));
+
+        let mut config =
+            ConfigFile::parse_config("infer-param-types-from-docstring = true").unwrap();
+        config.configure();
+        assert!(config.infer_param_types_from_docstring(&path));
+    }
+
+    /// `resolved` without the name of the preset it applied, for comparing against a
+    /// config that sets the preset's values explicitly.
+    fn ignoring_preset(resolved: &ResolvedConfig) -> ResolvedConfig {
+        ResolvedConfig {
+            settings: ConfigBase {
+                preset: None,
+                ..resolved.settings.clone()
+            },
+            errors: resolved.errors.dupe(),
+        }
+    }
+
+    #[test]
     fn test_preset_default_is_noop() {
         let mut with_preset = ConfigFile {
-            preset: Some(Preset::Default),
+            root: ConfigBase {
+                preset: Some(Preset::Default),
+                ..Default::default()
+            },
             ..Default::default()
         };
         with_preset.configure();
@@ -3891,18 +4805,26 @@ output-format = "omit-errors"
         let mut without_preset = ConfigFile::default();
         without_preset.configure();
 
-        assert_eq!(with_preset.root, without_preset.root);
+        let path = test_path("foo.py");
+        assert_eq!(
+            ignoring_preset(&with_preset.resolved(&path)),
+            *without_preset.resolved(&path)
+        );
     }
 
     #[test]
     fn test_preset_strict_enables_errors() {
         let mut config = ConfigFile {
-            preset: Some(Preset::Strict),
+            root: ConfigBase {
+                preset: Some(Preset::Strict),
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::ImplicitAny), Severity::Error);
         assert_eq!(
             errors.severity(ErrorKind::DirectAbstractBaseInstantiation),
@@ -3956,8 +4878,8 @@ output-format = "omit-errors"
             errors.severity(ErrorKind::UnannotatedReturn),
             Severity::Ignore
         );
-        assert_eq!(config.root.strict_callable_subtyping, Some(true));
-        assert_eq!(config.root.strict_partial_subtyping, Some(true));
+        assert!(config.strict_callable_subtyping(&path));
+        assert!(config.strict_partial_subtyping(&path));
     }
 
     #[test]
@@ -3978,7 +4900,7 @@ output-format = "omit-errors"
         ] {
             let mut config = ConfigFile::parse_config(source).unwrap();
             config.configure();
-            let errors = config.root.errors.as_ref().unwrap();
+            let errors = config.errors(&test_path("foo.py"));
             assert_eq!(
                 errors.severity(ErrorKind::PossiblyUninitializedAttribute),
                 possibly_initialized_attribute_severity,
@@ -3997,12 +4919,16 @@ output-format = "omit-errors"
         // The `off` preset silences every error kind and leaves all other
         // settings at their defaults.
         let mut config = ConfigFile {
-            preset: Some(Preset::Off),
+            root: ConfigBase {
+                preset: Some(Preset::Off),
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
         for kind in enum_iterator::all::<ErrorKind>() {
             assert_eq!(
                 errors.severity(kind),
@@ -4011,33 +4937,27 @@ output-format = "omit-errors"
             );
         }
 
-        // Scalar fields fall back to the post-preset defaults in `configure()`.
+        // Every other setting falls back to its built-in default.
         let mut default_config = ConfigFile::default();
         default_config.configure();
         assert_eq!(
-            config.root.check_unannotated_defs,
-            default_config.root.check_unannotated_defs
+            ignoring_preset(&config.resolved(&path)).settings,
+            default_config.resolved(&path).settings
         );
-        assert_eq!(
-            config.root.infer_return_types,
-            default_config.root.infer_return_types
-        );
-        assert_eq!(
-            config.root.infer_with_first_use,
-            default_config.root.infer_with_first_use
-        );
-        assert_eq!(config.root.permissive_ignores, None);
     }
 
     #[test]
     fn test_preset_all_keeps_hints() {
         let mut config = ConfigFile {
-            preset: Some(Preset::All),
+            root: ConfigBase {
+                preset: Some(Preset::All),
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(errors.severity(ErrorKind::UnusedIgnore), Severity::Error);
         assert_eq!(errors.severity(ErrorKind::UnusedParameter), Severity::Hint);
     }
@@ -4049,12 +4969,16 @@ output-format = "omit-errors"
         // should have their configured severities; every other kind should
         // be Ignore.
         let mut config = ConfigFile {
-            preset: Some(Preset::Basic),
+            root: ConfigBase {
+                preset: Some(Preset::Basic),
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
 
         // Every enabled kind except the hints below is an error. Keeping them
         // at `Error` (rather than `Warn`) avoids the surprise of switching
@@ -4095,6 +5019,7 @@ output-format = "omit-errors"
                 "Basic preset should keep {kind:?} as Hint"
             );
         }
+        assert_eq!(errors.severity(ErrorKind::RevealType), Severity::Info);
         // A representative sample of kinds that should be silenced. Exhaustive
         // enumeration is covered by `test_preset_fields_propagate`.
         for kind in [
@@ -4119,31 +5044,63 @@ output-format = "omit-errors"
         }
 
         // Scalar/top-level settings
-        assert_eq!(config.root.check_unannotated_defs, Some(false));
-        assert_eq!(
-            config.root.infer_return_types,
-            Some(InferReturnTypes::Never)
-        );
-        assert_eq!(config.root.infer_with_first_use, Some(false));
-        assert_eq!(config.root.permissive_ignores, Some(true));
+        assert!(!config.check_unannotated_defs(&path));
+        assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
+        assert!(!config.infer_with_first_use(&path));
+        assert_eq!(config.enabled_ignores(&path), Tool::all());
     }
 
     #[test]
     fn test_preset_deserialization() {
         let config_str = r#"preset = "legacy""#;
         let config: ConfigFile = toml::from_str(config_str).unwrap();
-        assert_eq!(config.preset, Some(Preset::Legacy));
+        assert_eq!(config.root.preset, Some(Preset::Legacy));
+    }
+
+    #[test]
+    fn test_django_model_modules_deserialization() {
+        let root = TempDir::new().unwrap();
+        for (filename, prefix) in [
+            (ConfigFile::PYREFLY_FILE_NAME, ""),
+            (ConfigFile::PYPROJECT_FILE_NAME, "[tool.pyrefly]\n"),
+        ] {
+            let path = root.path().join(filename);
+            fs::write(
+                &path,
+                format!(
+                    "{prefix}django-model-modules = [\"authors.models\", \"app.books.models\"]"
+                ),
+            )
+            .unwrap();
+            let (config, errors) = ConfigFile::from_file(&path);
+            assert!(
+                errors.is_empty(),
+                "{filename}: {:?}",
+                errors
+                    .iter()
+                    .map(ConfigError::get_message)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                config.django_model_modules,
+                vec![
+                    ModuleName::from_str("authors.models"),
+                    ModuleName::from_str("app.books.models"),
+                ]
+            );
+        }
     }
 
     #[test]
     fn test_preset_fields_propagate() {
-        // Applying a preset should produce the same `root` as setting each of
-        // its fields explicitly. If `configure()` forgets to handle a new
-        // field added to `Preset::apply()`, the preset value would silently
-        // be dropped — this test catches that.
+        // Applying a preset should resolve the same settings as setting each of
+        // its fields explicitly.
         for preset in enum_iterator::all::<Preset>() {
             let mut via_preset = ConfigFile {
-                preset: Some(preset),
+                root: ConfigBase {
+                    preset: Some(preset),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             via_preset.configure();
@@ -4154,11 +5111,12 @@ output-format = "omit-errors"
             };
             via_fields.configure();
 
+            let path = test_path("foo.py");
             assert_eq!(
-                via_preset.root, via_fields.root,
-                "Preset `{preset:?}`: `configure()` produced a different `root` \
-                 when applied via `preset = ...` vs. setting the fields directly. \
-                 A preset field is probably not handled by `apply_preset_default!`."
+                ignoring_preset(&via_preset.resolved(&path)),
+                *via_fields.resolved(&path),
+                "Preset `{preset:?}`: applying it via `preset = ...` resolved different \
+                 settings from setting its fields directly."
             );
         }
     }
@@ -4170,8 +5128,8 @@ output-format = "omit-errors"
         // `Ignore` entries so the user's broader override actually takes
         // effect.
         let mut config = ConfigFile {
-            preset: Some(Preset::Legacy),
             root: ConfigBase {
+                preset: Some(Preset::Legacy),
                 errors: Some(ErrorDisplayConfig::new(HashMap::from([(
                     ErrorKind::BadOverride,
                     Severity::Error,
@@ -4182,7 +5140,7 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideMutableAttribute),
             Severity::Error
@@ -4201,9 +5159,12 @@ output-format = "omit-errors"
         // the sub-config sets `BadOverride = Error`. This gives sub-configs
         // the same "least surprise" behavior as root overrides.
         let mut config = ConfigFile {
-            preset: Some(Preset::Legacy),
+            root: ConfigBase {
+                preset: Some(Preset::Legacy),
+                ..Default::default()
+            },
             sub_configs: vec![SubConfig {
-                matches: Glob::new("tests/**".to_owned()).unwrap(),
+                matches: Glob::new("tests/**".to_owned()).unwrap().into(),
                 settings: ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(HashMap::from([(
                         ErrorKind::BadOverride,
@@ -4216,7 +5177,7 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let sub_errors = config.sub_configs[0].settings.errors.as_ref().unwrap();
+        let sub_errors = config.errors(&test_path("tests/foo.py"));
         assert_eq!(
             sub_errors.severity(ErrorKind::BadOverrideMutableAttribute),
             Severity::Error
@@ -4227,13 +5188,260 @@ output-format = "omit-errors"
         );
     }
 
+    fn configure_toml(toml: &str) -> ConfigFile {
+        let mut config = ConfigFile::parse_config(toml).unwrap();
+        config.configure();
+        config
+    }
+
+    #[test]
+    fn test_sub_config_preset_replaces_root_preset() {
+        let config = configure_toml(
+            r#"
+            preset = "basic"
+            [[sub-config]]
+            matches = "all/**"
+            preset = "all"
+            [[sub-config]]
+            matches = "default/**"
+            preset = "default"
+            "#,
+        );
+        // The sub-config presets replace the root's `basic` preset rather than stacking
+        // on it, so settings that `basic` changes return to their built-in defaults.
+        for dir in ["all", "default"] {
+            let path = test_path(&format!("{dir}/foo.py"));
+            assert_eq!(
+                config.errors(&path).severity(ErrorKind::BadReturn),
+                Severity::Error
+            );
+            assert!(config.check_unannotated_defs(&path));
+        }
+        assert_eq!(
+            config
+                .errors(&test_path("all/foo.py"))
+                .severity(ErrorKind::ImplicitAny),
+            Severity::Error
+        );
+        assert_eq!(
+            config
+                .errors(&test_path("other/foo.py"))
+                .severity(ErrorKind::BadReturn),
+            Severity::Ignore
+        );
+    }
+
+    #[test]
+    fn test_root_explicit_settings_beat_sub_config_preset() {
+        let config = configure_toml(
+            r#"
+            check-unannotated-defs = true
+            [errors]
+            bad-return = "warn"
+            bad-override = "error"
+            [[sub-config]]
+            matches = "off/**"
+            preset = "off"
+            [[sub-config]]
+            matches = "legacy/**"
+            preset = "legacy"
+            "#,
+        );
+        let errors = config.errors(&test_path("off/foo.py"));
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Warn);
+        assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Ignore);
+
+        let legacy = test_path("legacy/foo.py");
+        // The root's parent kind cascades over the `legacy` preset's child kind.
+        assert_eq!(
+            config
+                .errors(&legacy)
+                .severity(ErrorKind::BadOverrideMutableAttribute),
+            Severity::Error
+        );
+        assert!(config.check_unannotated_defs(&legacy));
+        assert_eq!(config.infer_return_types(&legacy), InferReturnTypes::Never);
+    }
+
+    #[test]
+    fn test_sub_config_permissive_ignores() {
+        let mut config = ConfigFile::parse_config(
+            r#"
+            enabled-ignores = ["pyrefly"]
+            [[sub-config]]
+            matches = "basic/**"
+            preset = "basic"
+            [[sub-config]]
+            matches = "permissive/**"
+            permissive-ignores = true
+            [[sub-config]]
+            matches = "both/**"
+            permissive-ignores = true
+            enabled-ignores = ["mypy"]
+            "#,
+        )
+        .unwrap();
+        let errors = config.configure();
+        let ignores = |dir: &str| config.enabled_ignores(&test_path(&format!("{dir}/foo.py")));
+        assert_eq!(ignores("other"), SmallSet::from_iter([Tool::Pyrefly]));
+        assert_eq!(ignores("permissive"), Tool::all());
+        // `enabled-ignores` wins over `permissive-ignores` in the same config.
+        assert_eq!(ignores("both"), SmallSet::from_iter([Tool::Mypy]));
+        let messages = errors
+            .iter()
+            .map(ConfigError::get_message)
+            .collect::<Vec<_>>();
+        assert!(
+            messages.iter().any(|m| m.contains("sub config matching")),
+            "{messages:?}"
+        );
+        // The root's explicit `enabled-ignores` beats the sub-config's `basic` preset.
+        assert_eq!(ignores("basic"), SmallSet::from_iter([Tool::Pyrefly]));
+
+        let config = configure_toml(
+            r#"
+            [[sub-config]]
+            matches = "basic/**"
+            preset = "basic"
+            "#,
+        );
+        assert_eq!(
+            config.enabled_ignores(&test_path("basic/foo.py")),
+            Tool::all()
+        );
+    }
+
+    /// Errors from several matching sub-configs don't combine, but the preset comes from
+    /// the first matching sub-config that sets one, even if an earlier one sets only errors.
+    #[test]
+    fn test_preset_from_later_matching_sub_config() {
+        let config = configure_toml(
+            r#"
+            [[sub-config]]
+            matches = "src/**"
+            [sub-config.errors]
+            bad-return = "warn"
+            [[sub-config]]
+            matches = "src/generated/**"
+            preset = "basic"
+            [[sub-config]]
+            matches = "src/generated/**"
+            preset = "legacy"
+            "#,
+        );
+        let path = test_path("src/generated/foo.py");
+        let errors = config.errors(&path);
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Warn);
+        assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Ignore);
+        assert!(!config.check_unannotated_defs(&path));
+        // `legacy`, from the third sub-config, would leave this `true`.
+        assert!(!config.infer_with_first_use(&path));
+    }
+
+    /// The errors come from the first matching sub-config that sets them, even if an
+    /// earlier one sets only a preset.
+    #[test]
+    fn test_errors_from_later_matching_sub_config() {
+        let config = configure_toml(
+            r#"
+            [[sub-config]]
+            matches = "src/**"
+            preset = "basic"
+            [[sub-config]]
+            matches = "src/generated/**"
+            [sub-config.errors]
+            bad-return = "warn"
+            "#,
+        );
+        let path = test_path("src/generated/foo.py");
+        let errors = config.errors(&path);
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Warn);
+        assert_eq!(errors.severity(ErrorKind::BadAssignment), Severity::Ignore);
+        assert!(!config.check_unannotated_defs(&path));
+    }
+
+    /// Build a config with a root preset and a sub-config preset, plus build-system
+    /// `target` and `default` configs, when given, that own every file.
+    fn build_system_preset_config(
+        target: Option<serde_json::Value>,
+        default: Option<serde_json::Value>,
+    ) -> ConfigFile {
+        let mut configs = HashMap::new();
+        let mut add_config = |name: &str, config: Option<serde_json::Value>| {
+            config.map(|config| {
+                let name: ConfigName = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+                configs.insert(name.dupe(), config);
+                name
+            })
+        };
+        let target_config_name = add_config("target", target);
+        let default_config_name = add_config("default", default);
+        let mut config = ConfigFile::parse_config(
+            r#"
+            preset = "strict"
+            [errors]
+            bad-return = "warn"
+            [[sub-config]]
+            matches = "sub/**"
+            preset = "legacy"
+            "#,
+        )
+        .unwrap();
+        config.source_db = Some(ArcId::new(Box::new(TestSourceDatabase {
+            target_config_name,
+            default_config_name,
+            configs,
+            ..Default::default()
+        })));
+        config.configure();
+        config
+    }
+
+    /// The preset comes from the target config if there is one, otherwise from
+    /// `default_config` if there is one, otherwise from the matching sub-configs, and
+    /// finally from the root.
+    #[test]
+    fn test_build_system_preset_precedence() {
+        let path = test_path("sub/foo.py");
+
+        // Each case's presets disagree on the setting it checks.
+        let config = build_system_preset_config(
+            Some(serde_json::json!({"preset": "off"})),
+            Some(serde_json::json!({"preset": "strict"})),
+        );
+        let errors = config.errors(&path);
+        assert_eq!(errors.severity(ErrorKind::BadReturn), Severity::Warn);
+        assert_eq!(errors.severity(ErrorKind::ImplicitAny), Severity::Ignore);
+
+        let config = build_system_preset_config(None, Some(serde_json::json!({"preset": "basic"})));
+        assert!(!config.infer_with_first_use(&path));
+
+        let config = build_system_preset_config(None, None);
+        assert_eq!(config.infer_return_types(&path), InferReturnTypes::Never);
+        assert_eq!(
+            config
+                .errors(&test_path("other/foo.py"))
+                .severity(ErrorKind::ImplicitAny),
+            Severity::Error
+        );
+
+        // An empty target config still replaces `default_config` and the sub-configs,
+        // leaving the root's `strict` preset.
+        let config = build_system_preset_config(
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"preset": "basic"})),
+        );
+        assert!(config.infer_with_first_use(&path));
+        assert_eq!(config.infer_return_types(&path), InferReturnTypes::Checked);
+    }
+
     #[test]
     fn test_preset_user_deprecated_alias_overrides_preset_canonical() {
         // The deprecated alias `bad-param-name-override` should override the
         // legacy preset's canonical `BadOverrideParamName` entry.
         let mut config = ConfigFile {
-            preset: Some(Preset::Legacy),
             root: ConfigBase {
+                preset: Some(Preset::Legacy),
                 errors: Some(ErrorDisplayConfig::new(HashMap::from([(
                     ErrorKind::BadParamNameOverride,
                     Severity::Error,
@@ -4244,7 +5452,7 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideParamName),
             Severity::Error
@@ -4265,11 +5473,9 @@ output-format = "omit-errors"
         // The legacy preset sets `check_unannotated_defs = false`, but the
         // deprecated field resolves to `check_unannotated_defs = true` and
         // overrides it.
-        assert_eq!(config.root.check_unannotated_defs, Some(true));
-        assert_eq!(
-            config.root.infer_return_types,
-            Some(InferReturnTypes::Checked)
-        );
+        let path = test_path("foo.py");
+        assert!(config.check_unannotated_defs(&path));
+        assert_eq!(config.infer_return_types(&path), InferReturnTypes::Checked);
     }
 
     #[test]
@@ -4730,6 +5936,7 @@ output-format = "omit-errors"
     fn test_negation_replace_imports_with_any() {
         let config = ConfigFile {
             root: ConfigBase {
+                preset: None,
                 errors: Some(Default::default()),
                 replace_imports_with_any: Some(vec![
                     ModuleWildcard::new("!example.path.specific.*").unwrap(),
@@ -4740,6 +5947,7 @@ output-format = "omit-errors"
                 untyped_def_behavior: Some(UntypedDefBehavior::CheckAndInferReturnType),
                 check_unannotated_defs: None,
                 infer_return_types: None,
+                class_decorator_behavior: None,
                 disable_type_errors_in_ide: Some(true),
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
@@ -4754,7 +5962,9 @@ output-format = "omit-errors"
                 recursion_overflow_handler: None,
                 spec_compliant_overloads: None,
                 legacy_overload_expansion: None,
+                legacy_generator_send_type: None,
                 treat_all_caps_as_final: None,
+                infer_param_types_from_docstring: None,
             },
             sub_configs: vec![],
             ..Default::default()
@@ -4774,6 +5984,7 @@ output-format = "omit-errors"
     fn test_negation_replace_imports_with_any_reorder() {
         let config = ConfigFile {
             root: ConfigBase {
+                preset: None,
                 errors: Some(Default::default()),
                 replace_imports_with_any: Some(vec![
                     ModuleWildcard::new("example.path.*").unwrap(),
@@ -4784,6 +5995,7 @@ output-format = "omit-errors"
                 untyped_def_behavior: Some(UntypedDefBehavior::CheckAndInferReturnType),
                 check_unannotated_defs: None,
                 infer_return_types: None,
+                class_decorator_behavior: None,
                 disable_type_errors_in_ide: Some(true),
                 ignore_errors_in_generated_code: Some(false),
                 infer_with_first_use: Some(true),
@@ -4798,7 +6010,9 @@ output-format = "omit-errors"
                 recursion_overflow_handler: None,
                 spec_compliant_overloads: None,
                 legacy_overload_expansion: None,
+                legacy_generator_send_type: None,
                 treat_all_caps_as_final: None,
+                infer_param_types_from_docstring: None,
             },
             sub_configs: vec![],
             ..Default::default()
@@ -4890,7 +6104,7 @@ output-format = "omit-errors"
         );
     }
 
-    /// Regression test for facebook/pyrefly#3607. With
+    /// Regression test for pyrefly-org/pyrefly#3607. With
     /// `enable-fallback-search-path = true` in the config, `configure()` must
     /// populate `fallback_search_path` with a `DirectoryRelative` walk bounded
     /// by the config root, matching what build-system configs already do.
@@ -4922,7 +6136,7 @@ output-format = "omit-errors"
         }
     }
 
-    /// Regression test for facebook/pyrefly#3005. Mirrors the polars repro:
+    /// Regression test for pyrefly-org/pyrefly#3005. Mirrors the polars repro:
     /// a src-layout project where the import root is `src/` but a test file
     /// imports from `tests.conftest`. With `enable-fallback-search-path =
     /// true`, the file's parent directory walks up to the config root, which
@@ -5181,7 +6395,7 @@ bad-return = false
             config.extended_config_paths,
             vec![shared.join(ConfigFile::PYPROJECT_FILE_NAME)]
         );
-        assert_eq!(config.preset, Some(Preset::Strict));
+        assert_eq!(config.root.preset, Some(Preset::Strict));
         assert_eq!(config.use_ignore_files, false);
 
         config.configure();
@@ -5235,7 +6449,9 @@ matches = "generated/**"
         assert_eq!(config.coverage.includes, Some(shared_glob("covered")));
         assert_eq!(
             config.sub_configs[0].matches,
-            Glob::new(shared.join("generated/**").to_string_lossy().into_owned()).unwrap()
+            Glob::new(shared.join("generated/**").to_string_lossy().into_owned())
+                .unwrap()
+                .into()
         );
         assert_eq!(
             config.python_environment.site_package_path,
@@ -5456,6 +6672,8 @@ bad-override = "error"
 
         let mut config = ConfigFile {
             search_path_from_args: vec![mylib_dir.clone()],
+            reveal_type_qualified_names: false,
+            use_shape_comments_and_stubs: None,
             import_root: Some(root.path().to_path_buf()),
             interpreters: Interpreters {
                 skip_interpreter_query: true,
@@ -5497,6 +6715,71 @@ bad-override = "error"
 
         let handle = config.handle_from_module_path(ModulePath::filesystem(init));
         assert_eq!(handle.module(), ModuleName::from_str("fastapi"));
+    }
+
+    // https://github.com/pyrefly-org/pyrefly/issues/5759
+    #[test]
+    fn test_interpreter_stdlib_module_names() {
+        let root = TempDir::new().unwrap();
+        let interpreter = root.path().join("python");
+        let stdlib = interpreter.join("Lib");
+        fs::create_dir_all(stdlib.join("email")).unwrap();
+        let mut config = ConfigFile {
+            import_root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        config.python_environment.site_package_path = Some(vec![interpreter, stdlib.clone()]);
+        config.python_environment.interpreter_stdlib_path = vec![stdlib.clone()];
+        config.python_environment.set_empty_to_default();
+
+        for (file, module) in [
+            ("typing.py", "typing"),
+            ("email/__init__.py", "email"),
+            ("email/message.py", "email.message"),
+        ] {
+            let path = stdlib.join(file);
+            fs::write(&path, "").unwrap();
+            let handle = config.handle_from_module_path(ModulePath::filesystem(path));
+            assert_eq!(handle.module(), ModuleName::from_str(module));
+        }
+    }
+
+    #[test]
+    fn test_interpreter_stdlib_preserves_explicit_search_path() {
+        let root = TempDir::new().unwrap();
+        let stdlib = root.path().join("Lib");
+        let email = stdlib.join("email");
+        fs::create_dir_all(&email).unwrap();
+        let message = email.join("message.py");
+        fs::write(&message, "").unwrap();
+        let mut config = ConfigFile {
+            search_path_from_args: vec![email],
+            ..Default::default()
+        };
+        config.python_environment.site_package_path = Some(vec![root.path().to_path_buf()]);
+        config.python_environment.interpreter_stdlib_path = vec![stdlib];
+        config.python_environment.set_empty_to_default();
+
+        let handle = config.handle_from_module_path(ModulePath::filesystem(message));
+        assert_eq!(handle.module(), ModuleName::from_str("message"));
+    }
+
+    #[test]
+    fn test_interpreter_stdlib_preserves_nested_site_packages() {
+        let root = TempDir::new().unwrap();
+        let stdlib = root.path().join("Lib");
+        let site_packages = stdlib.join("vendor");
+        let package = site_packages.join("package");
+        fs::create_dir_all(&package).unwrap();
+        let init = package.join("__init__.py");
+        fs::write(&init, "").unwrap();
+        let mut config = ConfigFile::default();
+        config.python_environment.site_package_path = Some(vec![site_packages]);
+        config.python_environment.interpreter_stdlib_path = vec![stdlib];
+        config.python_environment.set_empty_to_default();
+
+        let handle = config.handle_from_module_path(ModulePath::filesystem(init));
+        assert_eq!(handle.module(), ModuleName::from_str("package"));
     }
 
     #[test]
@@ -5642,7 +6925,7 @@ bad-override = "error"
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(
             errors.severity(ErrorKind::PytorchEfficiencyLintItemCall),
             Severity::Warn,
@@ -5669,7 +6952,7 @@ bad-override = "error"
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(
             errors.severity(ErrorKind::PytorchEfficiencyLintItemCall),
             Severity::Error,
@@ -5688,7 +6971,7 @@ bad-override = "error"
         };
         config.configure();
 
-        let errors = config.root.errors.as_ref().unwrap();
+        let errors = config.errors(&test_path("foo.py"));
         assert_eq!(
             errors.severity(ErrorKind::PytorchEfficiencyLintItemCall),
             Severity::Ignore,

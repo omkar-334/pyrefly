@@ -20,6 +20,7 @@ use crate::alt::class::class_field::ClassField;
 use crate::alt::class::variance_inference::VarianceMap;
 use crate::alt::types::abstract_class::AbstractClassMembers;
 use crate::alt::types::class_bases::ClassBases;
+use crate::alt::types::class_metadata::ClassDeprecation;
 use crate::alt::types::class_metadata::ClassDisjointBase;
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::ClassMro;
@@ -39,6 +40,7 @@ use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::BindingClass;
 use crate::binding::binding::BindingClassBaseType;
 use crate::binding::binding::BindingClassChecks;
+use crate::binding::binding::BindingClassDeprecation;
 use crate::binding::binding::BindingClassDisjointBase;
 use crate::binding::binding::BindingClassField;
 use crate::binding::binding::BindingClassMetadata;
@@ -65,6 +67,7 @@ use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyClassBaseType;
 use crate::binding::binding::KeyClassChecks;
+use crate::binding::binding::KeyClassDeprecation;
 use crate::binding::binding::KeyClassDisjointBase;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyClassMetadata;
@@ -86,7 +89,6 @@ use crate::binding::binding::KeyYield;
 use crate::binding::binding::KeyYieldFrom;
 use crate::binding::binding::Keyed;
 use crate::binding::binding::NoneIfRecursive;
-use crate::binding::binding::UndecoratedFunctionRangeAnswer;
 use crate::error::collector::ErrorCollector;
 use crate::types::annotation::Annotation;
 use crate::types::type_info::TypeInfo;
@@ -223,7 +225,7 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
                 Some(TypeInfo::of_ty(answers.heap.mk_any_implicit()))
             }
             Binding::TypeLevelLambdaParameter(parameter) => {
-                let ty = answers.resolve_map_int_tuples_mapper_parameter(&parameter.identifier);
+                let ty = answers.resolve_map_int_tuples_mapper_parameter(parameter);
                 Some(TypeInfo::of_ty(ty))
             }
             Binding::Forward(_) | Binding::Narrow(..) | Binding::Phi(JoinStyle::NarrowOf(_), _) => {
@@ -368,11 +370,11 @@ impl<Ans: LookupAnswer> Solve<Ans> for KeyUndecoratedFunction {
 impl<Ans: LookupAnswer> Solve<Ans> for KeyUndecoratedFunctionRange {
     fn solve(
         _answers: &AnswersSolver<Ans>,
-        binding: &BindingUndecoratedFunctionRange,
+        _binding: &BindingUndecoratedFunctionRange,
         _range: TextRange,
         _errors: &ErrorCollector,
     ) -> SolveResult<Self> {
-        SolveResult::Answer(UndecoratedFunctionRangeAnswer(binding.0))
+        SolveResult::Answer(EmptyAnswer)
     }
 
     fn promote_recursive(_heap: &TypeHeap, _: Var) -> Self::Answer {
@@ -385,9 +387,9 @@ impl<Ans: LookupAnswer> Solve<Ans> for KeyClass {
         answers: &AnswersSolver<Ans>,
         binding: &BindingClass,
         _range: TextRange,
-        errors: &ErrorCollector,
+        _errors: &ErrorCollector,
     ) -> SolveResult<Self> {
-        SolveResult::Answer(answers.solve_class(binding, errors))
+        SolveResult::Answer(answers.solve_class(binding))
     }
 
     fn promote_recursive(_heap: &TypeHeap, _: Var) -> Self::Answer {
@@ -505,6 +507,26 @@ impl<Ans: LookupAnswer> Solve<Ans> for KeyAnnotation {
     }
 }
 
+impl<Ans: LookupAnswer> Solve<Ans> for KeyClassDeprecation {
+    fn solve(
+        answers: &AnswersSolver<Ans>,
+        binding: &BindingClassDeprecation,
+        _range: TextRange,
+        _errors: &ErrorCollector,
+    ) -> SolveResult<Self> {
+        let metadata = answers.bindings().get(binding.class_metadata_idx);
+        let deprecation = metadata
+            .decorators
+            .iter()
+            .find_map(|idx| answers.get_idx(*idx).deprecation.clone());
+        SolveResult::Answer(ClassDeprecation(deprecation))
+    }
+
+    fn promote_recursive(_heap: &TypeHeap, _: Var) -> Self::Answer {
+        ClassDeprecation(None)
+    }
+}
+
 impl<Ans: LookupAnswer> Solve<Ans> for KeyClassMetadata {
     fn solve(
         answers: &AnswersSolver<Ans>,
@@ -594,13 +616,10 @@ impl<Ans: LookupAnswer> Solve<Ans> for KeyLegacyTypeParam {
     fn solve(
         answers: &AnswersSolver<Ans>,
         binding: &BindingLegacyTypeParam,
-        range: TextRange,
+        _range: TextRange,
         _errors: &ErrorCollector,
     ) -> SolveResult<Self> {
-        // `range` is the KeyLegacyTypeParam's own range (first occurrence of the TypeVar
-        // name in this scope), which is unique per (scope, TypeVar) pair and serves as
-        // the scope anchor for deterministic Quantified identity.
-        SolveResult::Answer(answers.solve_legacy_tparam(binding, range))
+        SolveResult::Answer(answers.solve_legacy_tparam(binding))
     }
 
     fn promote_recursive(heap: &TypeHeap, _: Var) -> Self::Answer {

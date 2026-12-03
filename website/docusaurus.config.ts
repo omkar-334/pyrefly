@@ -18,6 +18,8 @@ import path from "path";
 import fs from "fs";
 import { execSync } from "child_process";
 import remarkSandboxPlugin from "./src/sandbox/remarkSandboxPlugin";
+import remarkSincePlugin from "./src/docsVersion/remarkSincePlugin";
+import { loadPageSinceVersions, loadPyreflyVersion, loadVersionPolicy } from "./src/docsVersion/loadVersionPolicy";
 
 const BasePath = 'en/docs';
 
@@ -35,6 +37,9 @@ try {
 const baseUrl = process.env.DOCUSAURUS_BASE_URL || '/';
 
 const siteUrl = 'https://pyrefly.org';
+
+const repoRoot = path.resolve(__dirname, '..');
+const versionPolicy = loadVersionPolicy(repoRoot);
 
 function getNavBarItems() {
     return [
@@ -72,9 +77,13 @@ function getNavBarItems() {
         },
         {to: 'blog', label: 'Blog', position: 'left'},
         {to: 'talks/', label: 'Talks', position: 'left'},
+        {
+            type: 'custom-docsVersionSelector',
+            position: 'right' as const,
+        },
         // Please keep GitHub link to the right for consistency.
         {
-            href: 'https://github.com/facebook/pyrefly',
+            href: 'https://github.com/pyrefly-org/pyrefly',
             'aria-label': 'GitHub',
             position: 'right' as const,
             className: 'navbar__icon github__link',
@@ -236,7 +245,7 @@ const config: Config = {
           },
         },
       ],
-    organizationName: 'facebook', // Usually your GitHub org/user name.
+    organizationName: 'pyrefly-org', // Usually your GitHub org/user name.
     projectName: 'Pyre', // Usually your repo name.
     trailingSlash: true,
     // Adds a Cmd+K / Ctrl+K shortcut to focus the (lunr-backed) search bar.
@@ -303,6 +312,9 @@ const config: Config = {
                                 INTERNAL_STATIC_DOCS:
                                     process.env.INTERNAL_STATIC_DOCS === '1' || false,
                                 PYREFLY_COMMIT: pyreflyCommit,
+                                // The bundled build comes from this checkout, so it has this version.
+                                PYREFLY_VERSION: loadPyreflyVersion(repoRoot),
+                                PYREFLY_WASM_RELEASES_ENABLED: '',
                             }),
                         ],
                     };
@@ -527,7 +539,7 @@ const config: Config = {
                         },
                         {
                             label: 'Open a Github issue',
-                            href: 'https://github.com/facebook/pyrefly',
+                            href: 'https://github.com/pyrefly-org/pyrefly',
                         },
                         {
                             label: 'Attend Office Hours',
@@ -596,9 +608,10 @@ const config: Config = {
                     editUrl: fbContent({
                         internal:
                             'https://www.internalfb.com/code/fbsource/fbcode/pyrefly/website/',
-                        external: 'https://github.com/facebook/pyrefly/edit/main/website/',
+                        external: 'https://github.com/pyrefly-org/pyrefly/edit/main/website/',
                     }),
                     beforeDefaultRemarkPlugins: [
+                        [remarkSincePlugin, versionPolicy],
                         [remarkSandboxPlugin, {
                             sandboxExamplesDir: path.resolve(__dirname, 'sandbox-examples'),
                             sourceDirectories: {
@@ -635,4 +648,16 @@ const config: Config = {
     stylesheets: ['/css/code-block-buttons.css']
 };
 
-export default config;
+export default async function createConfig(): Promise<Config> {
+    const pageSince = await loadPageSinceVersions(
+        path.resolve(__dirname, 'docs'),
+        versionPolicy
+    );
+    return {
+        ...config,
+        customFields: {
+            ...config.customFields,
+            docsVersions: { ...versionPolicy, pageSince },
+        },
+    };
+}

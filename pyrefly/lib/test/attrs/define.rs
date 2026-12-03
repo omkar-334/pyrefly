@@ -120,7 +120,7 @@ class C:
     x: int = field()
     y: int = field(default=0)
 
-reveal_type(C.__init__)  # E: revealed type: (self: C, x: int, y: int = ...) -> None
+reveal_type(C.__init__)  # E: revealed type: (self: C, x: int, y: int = 0) -> None
 "#,
 );
 
@@ -690,7 +690,7 @@ class Base:
 @define
 class Sub(Base):
     z: bool
-    x: float  # E: not consistent with `int`
+    x: float  # E: `Sub.x` has type `float`, which is not assignable to `int`, the type of `Base.x`
 
 reveal_type(Sub.__init__)  # E: revealed type: (self: Sub, y: str, z: bool, x: float) -> None
 "#,
@@ -929,6 +929,22 @@ def f(cls: type) -> None:
 "#,
 );
 
+// For type checkers other than mypy, `AttrsInstance` is an empty protocol that every class matches,
+// so an `or` of two `has` guards must not join back to the unnarrowed `type[object]`.
+attrs_testcase!(
+    test_attrs_has_or_narrowing,
+    r#"
+from typing import assert_type
+import attr
+import attrs
+
+foo = object
+if attrs.has(foo) or attr.has(foo):
+    assert_type(foo, type[attr.AttrsInstance])
+    foo.__attrs_attrs__
+"#,
+);
+
 attrs_testcase!(
     test_attrs_fields_type_value,
     r#"
@@ -976,6 +992,28 @@ attr.fields_dict(NotAttrs)  # E: `fields_dict()` is not an attrs class
 );
 
 // Inherited fields appear, and a generic class substitutes its type argument.
+attrs_testcase!(
+    test_attrs_fields_specialized_class_def,
+    r#"
+from typing import assert_type
+import attr
+
+@attr.define
+class A[T]:
+    value: T
+
+assert_type(attr.fields_dict(A[int])["value"], attr.Attribute[int])
+Alias = A[str]
+assert_type(attr.fields_dict(Alias)["value"], attr.Attribute[str])
+
+class NotAttrs[T]:
+    value: T
+
+attr.fields(NotAttrs[int])  # E: `fields()` is not an attrs class
+attr.fields_dict(NotAttrs[int])  # E: `fields_dict()` is not an attrs class
+"#,
+);
+
 attrs_testcase!(
     test_attrs_fields_dict_inheritance_generic,
     r#"

@@ -39,6 +39,7 @@ use vec1::Vec1;
 use crate::lsp::non_wasm::module_helpers::PathRemapper;
 use crate::lsp::non_wasm::module_helpers::module_info_to_uri;
 use crate::state::lsp::DefinitionMetadata;
+use crate::state::lsp::DefinitionToSearch;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::require::Require;
@@ -161,12 +162,13 @@ pub fn transform_incoming_calls(
 pub fn transform_outgoing_calls(
     callees: Vec<(Module, Vec<(TextRange, TextRange)>)>,
     source_module: &Module,
-    fallback_uri: &lsp_types::Uri,
+    path_remapper: Option<&PathRemapper>,
 ) -> Vec<CallHierarchyOutgoingCall> {
     let mut outgoing_calls = Vec::new();
     for (target_module, calls) in callees {
-        let target_uri = lsp_types::Uri::from_file_path(target_module.path().as_path())
-            .unwrap_or_else(|()| fallback_uri.clone());
+        let Some(target_uri) = module_info_to_uri(&target_module, path_remapper) else {
+            continue;
+        };
 
         for (call_range, target_def_range) in calls {
             let target_name_short = target_module.code_at(target_def_range);
@@ -358,15 +360,22 @@ impl CancellableTransaction<'_> {
         // Pass 1: work out which files reference the target at all. This is answered from
         // the index, which every rdep carries at `Require::Indexing`, so a file that never
         // mentions the target costs nothing beyond the lookup.
-        let options = ReferenceOptions::all(true);
         let definitions = self.definitions_to_search(
             sys_info,
             &definition_kind,
             target_definition.clone(),
-            options,
-        );
+            ReferenceOptions {
+                include_reassignments: false,
+                ..ReferenceOptions::all(true)
+            },
+        )?;
         let mut references_by_handle: SmallMap<Handle, Vec<TextRange>> = SmallMap::new();
-        for (definition, options, _) in definitions {
+        for DefinitionToSearch {
+            definition,
+            options,
+            ..
+        } in definitions
+        {
             for (handle, references) in self.process_rdeps_with_definition(
                 sys_info,
                 &definition,
@@ -510,31 +519,38 @@ impl CancellableTransaction<'_> {
             (Module, Vec<(TextRange, TextRange)>),
         > = std::collections::HashMap::new();
 
+        fn visit_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+            f(expr);
+            expr.recurse(&mut |child| visit_expr(child, f));
+        }
+
         for stmt in &func_def.body {
             stmt.visit(&mut |expr| {
-                if let Expr::Call(call) = expr {
-                    let call_pos = call
-                        .func
-                        .range()
-                        .end()
-                        .checked_sub(TextSize::from(1))
-                        .unwrap_or(call.func.range().start());
+                visit_expr(expr, &mut |expr| {
+                    if let Expr::Call(call) = expr {
+                        let call_pos = call
+                            .func
+                            .range()
+                            .end()
+                            .checked_sub(TextSize::from(1))
+                            .unwrap_or(call.func.range().start());
 
-                    let definitions = self
-                        .as_ref()
-                        .find_definition(&target_handle, call_pos, FindPreference::default())
-                        .map(Vec1::into_vec)
-                        .unwrap_or_default();
+                        let definitions = self
+                            .as_ref()
+                            .find_definition(&target_handle, call_pos, FindPreference::default())
+                            .map(Vec1::into_vec)
+                            .unwrap_or_default();
 
-                    for def in definitions {
-                        let module_path = def.module.path().dupe();
-                        callees_by_module
-                            .entry(module_path)
-                            .or_insert_with(|| (def.module.clone(), Vec::new()))
-                            .1
-                            .push((call.range(), def.definition_range));
+                        for def in definitions {
+                            let module_path = def.module.path().dupe();
+                            callees_by_module
+                                .entry(module_path)
+                                .or_insert_with(|| (def.module.clone(), Vec::new()))
+                                .1
+                                .push((call.range(), def.definition_range));
+                        }
                     }
-                }
+                });
             });
         }
 

@@ -60,7 +60,7 @@ $ touch $TMPDIR/pyrefly.toml && \
 ```scrut {output_stream: stderr}
 $ $PYREFLY check --python-version 3.13.0 "$TMPDIR/*" --project-excludes="$TMPDIR/*"
 `project-excludes`: * (glob)
-No Python files matched pattern `*` (glob)
+No Python files matched patterns `*/empty.py`, * (glob)
 [1]
 ```
 
@@ -184,7 +184,7 @@ $ echo "x: str = 0" > $TMPDIR/test.py && \
 ```scrut
 $ touch $TMPDIR/pyrefly.toml && \
 > printf "from typing import reveal_type\nreveal_type(1)\n" > $TMPDIR/test.py && \
-> $PYREFLY check $TMPDIR/test.py --min-severity=info --output-format=min-text
+> $PYREFLY check --python-version 3.13.0 $TMPDIR/test.py --min-severity=info --output-format=min-text
  INFO */test.py:2:12-15: revealed type: Literal[1] [reveal-type] (glob)
 [1]
 ```
@@ -231,6 +231,18 @@ ERROR */unused/test.py:1:7-8: Parameter `x` is unused [unused-parameter] (glob)
 [1]
 ```
 
+## `only` in config file filters reported errors
+
+```scrut {output_stream: stdout}
+$ mkdir -p $TMPDIR/only_config && \
+> printf 'x: str = 1\ndef f() -> int:\n    return "a"\n' > $TMPDIR/only_config/main.py && \
+> printf 'only = ["bad-assignment"]\n' > $TMPDIR/only_config/pyrefly.toml && \
+> cd $TMPDIR/only_config && \
+> $PYREFLY check main.py --config pyrefly.toml --summary=none --output-format=min-text
+ERROR main.py:1:10-11: * [bad-assignment] (glob)
+[1]
+```
+
 ## `--output-format junit-xml` emits well-formed XML
 
 ```scrut {output_stream: stdout}
@@ -250,8 +262,9 @@ $ touch $TMPDIR/pyrefly.toml && \
 
 ## `--output-format junit-xml` omits warnings unless `--min-severity=warn`
 
-Severity filtering happens before formatting, so by default a warning-level
-finding produces an empty suite:
+The suite lists only the diagnostics that make the exit code nonzero. By default
+a warning is printed but doesn't affect the exit code, so it produces an empty
+suite:
 
 ```scrut {output_stream: stdout}
 $ touch $TMPDIR/pyrefly.toml && \
@@ -282,6 +295,21 @@ $ touch $TMPDIR/pyrefly.toml && \
 [1]
 ```
 
+## `--report-pysa` defaults `--min-severity` to `error`
+
+Pysa treats every type error as a failure, so its file leaves warnings out unless
+`--min-severity` says otherwise:
+
+```scrut
+$ mkdir -p $TMPDIR/pysa_warn && cd $TMPDIR/pysa_warn && touch pyrefly.toml && \
+> echo "x: str = 0" > warn.py && \
+> $PYREFLY check --warn=bad-assignment --report-pysa default --report-pysa-format json warn.py > /dev/null 2>&1; \
+> $PYREFLY check --warn=bad-assignment --min-severity=warn --report-pysa warn --report-pysa-format json warn.py > /dev/null 2>&1; \
+> $JQ -c '.errors | map(.kind)' default/errors.json warn/errors.json
+[]
+["bad-assignment"]
+```
+
 ## `--output-format sarif` emits a complete SARIF report
 
 ```scrut
@@ -291,5 +319,150 @@ $ SARIF_TEST=$(dirname $TEST_PY)/test/sarif && \
 > $JQ '.runs[0].tool.driver.version = "0.0.0"' $TMPDIR/diagnostics.raw.sarif > $TMPDIR/actual.sarif && \
 > $JQ . "$SARIF_TEST/diagnostics.expected.sarif" > $TMPDIR/expected.sarif && \
 > diff -u $TMPDIR/expected.sarif $TMPDIR/actual.sarif
-[0]
+```
+
+## Protocol variance advice includes its supporting member
+
+```scrut
+$ cat > "$TMPDIR/protocol_variance.py" <<'PY'
+> from typing import ParamSpec, Protocol, TypeVar
+> T = TypeVar("T")
+> U = TypeVar("U", infer_variance=True)
+> P = ParamSpec("P")
+> 
+> class FieldAdvice(Protocol[T]):
+>     _value: T
+> 
+> class MethodAdvice(Protocol[T, U]):
+>     def get(self) -> tuple[T, U]: ...
+> 
+> class InferredOnly[X](Protocol):
+>     def get(self) -> X: ...
+> 
+> class ParamSpecOnly(Protocol[P]):
+>     def call(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
+> PY
+> $PYREFLY check --preset default --python-version 3.13 --skip-interpreter-query --output=json:"$TMPDIR/protocol_variance.json" "$TMPDIR/protocol_variance.py"
+```
+
+```scrut
+$ "$JQ" -r '.errors[] | .name, .description' "$TMPDIR/protocol_variance.json"
+variance-mismatch
+Type variable `T` in class `FieldAdvice` is declared as invariant, but could be covariant based on its usage
+  Data field `_value` uses this type variable in covariant position
+variance-mismatch
+Type variable `T` in class `MethodAdvice` is declared as invariant, but could be covariant based on its usage
+  Member `get` uses this type variable in covariant position
+```
+
+## Variance diagnostics are reported at their use and independently configurable
+
+```scrut
+$ cat > "$TMPDIR/variance.py" <<'PY'
+> from typing import Generic, Protocol, TypeVar, cast
+> T = TypeVar("T", covariant=True)
+> 
+> class Both(Generic[T]):  # pyrefly: ignore[invalid-variance-data-field]
+>     value: T
+>     def get(self) -> T: ...
+>     def put(self, value: T) -> None: ...
+> 
+> class Field(Generic[T]):  # pyrefly: ignore[variance-mismatch]
+>     value: T
+> 
+> class ProtocolField(Protocol[T]):  # pyrefly: ignore[variance-mismatch]
+>     value: T
+> 
+> class Unused(Protocol[T]): ...  # pyrefly: ignore[invalid-variance-data-field]
+> 
+> class Suppressed(Generic[T]):
+>     value: T  # pyrefly: ignore[invalid-variance-data-field]
+> 
+> class RecursiveField(Generic[T]):
+>     value: T
+>     def put(self, value: "RecursiveField[T] | RecursiveField[object]") -> None: ...
+> 
+> def flag() -> bool: ...
+> 
+> class MixedField(Generic[T]):
+>     if flag():
+>         def member(self) -> T: ...
+>     else:
+>         member = cast(list[T], [])
+> 
+> class MixedMethod(Generic[T]):
+>     if flag():
+>         def member(self, value: T) -> None: ...
+>     else:
+>         member = cast(list[T], [])
+> 
+> class MixedObject(Generic[T]):  # pyrefly: ignore[invalid-variance-data-field]
+>     value: T
+>     if flag():
+>         def member(self, value: T) -> None: ...
+>     else:
+>         member = cast(object, 0)
+> 
+> U = TypeVar("U", infer_variance=True)
+> class Sink[X]:
+>     def put(self, value: X) -> None: ...
+> 
+> class HiddenPeer(Generic[T]):
+>     value: T
+>     if flag():
+>         def member(self, value: Sink[T]) -> None: ...
+>     else:
+>         member = cast(object, 0)
+> 
+> class HiddenAuto(Generic[T, U]):
+>     def wrap(self) -> "HiddenAuto[T, T]": ...
+>     if flag():
+>         def member(self) -> U: ...
+>     else:
+>         member = cast(object, 0)
+> PY
+> $PYREFLY check --preset default --python-version 3.13 --skip-interpreter-query --output=json:"$TMPDIR/variance.json" "$TMPDIR/variance.py"
+[1]
+```
+
+```scrut
+$ "$JQ" -r '.errors[] | "\(.line) \(.severity) \(.name)"' "$TMPDIR/variance.json"
+7 error invalid-variance
+10 warn invalid-variance-data-field
+13 warn invalid-variance-data-field
+21 warn invalid-variance-data-field
+30 warn invalid-variance-data-field
+34 error invalid-variance
+41 error invalid-variance
+50 warn invalid-variance-data-field
+57 warn invalid-variance-data-field
+```
+
+```scrut
+$ "$JQ" -r '.errors[] | select(.name == "invalid-variance" and .line == 7) | .description' "$TMPDIR/variance.json"
+Type variable `T` in class `Both` is declared covariant, but is used in contravariant position
+  Member `put` uses this type variable in contravariant position
+```
+
+```scrut
+$ $PYREFLY check --preset strict --python-version 3.13 --skip-interpreter-query --ignore unused-ignore --output-format=min-text --only invalid-variance-data-field "$TMPDIR/variance.py"
+ERROR */variance.py:10:* [invalid-variance-data-field] (glob)
+ERROR */variance.py:13:* [invalid-variance-data-field] (glob)
+ERROR */variance.py:21:* [invalid-variance-data-field] (glob)
+ERROR */variance.py:30:* [invalid-variance-data-field] (glob)
+ERROR */variance.py:50:* [invalid-variance-data-field] (glob)
+ERROR */variance.py:57:* [invalid-variance-data-field] (glob)
+[1]
+```
+
+```scrut
+$ $PYREFLY check --preset default --python-version 3.13 --skip-interpreter-query --ignore invalid-variance --output-format=min-text "$TMPDIR/variance.py"
+```
+
+```scrut
+$ $PYREFLY check --preset strict --python-version 3.13 --skip-interpreter-query --ignore unused-ignore --output-format=min-text --only invalid-variance "$TMPDIR/variance.py"
+ERROR */variance.py:7:* [invalid-variance] (glob)
+ERROR */variance.py:34:* [invalid-variance] (glob)
+ERROR */variance.py:41:* [invalid-variance] (glob)
+[1]
 ```

@@ -154,7 +154,7 @@ fn compute_errors(
     config.extra_file_extensions = extra_file_extensions;
     config.interpreters.skip_interpreter_query = true;
     config.disable_search_path_heuristics = true;
-    config.preset = options.preset;
+    config.root.preset = options.preset;
     config.root.permissive_ignores = Some(true);
     config.root.ignore_errors_in_generated_code = Some(true);
 
@@ -166,6 +166,14 @@ fn compute_errors(
         let mut error_config = ErrorDisplayConfig::default();
         error_config.set_error_severity(ErrorKind::Deprecated, Severity::Ignore);
         error_config.set_error_severity(ErrorKind::UnusedIgnore, Severity::Info);
+        for kind in [
+            ErrorKind::IncompatibleComparison,
+            ErrorKind::InvalidCast,
+            ErrorKind::StringAsIterable,
+            ErrorKind::Unreachable,
+        ] {
+            error_config.set_error_severity(kind, Severity::Error);
+        }
         config.root.errors = Some(error_config);
     }
     if options.report_pysa.is_some() {
@@ -186,8 +194,10 @@ fn compute_errors(
         State::new(ConfigFinder::new_constant(config), options.thread_count),
         true,
     );
-    let mut transaction =
-        Forgetter::new(state.as_ref().new_transaction(default_require, None), true);
+    let mut transaction = Forgetter::new(
+        state.as_ref().new_one_shot_transaction(default_require),
+        true,
+    );
 
     if let Some(pysa_directory) = options.report_pysa {
         let reporter = report::pysa::PysaReporter::new(
@@ -210,8 +220,9 @@ fn compute_errors(
 
     let errors = transaction.as_ref().get_errors(&modules_to_check);
 
-    // Collect main errors (done once, shared with unused ignore check)
-    let collected = errors.collect_errors();
+    // Collect main errors (done once, shared with unused ignore check), in parallel on the
+    // state's thread pool, which the check has finished with.
+    let collected = transaction.as_ref().install(|| errors.collect_errors());
     let unused = errors.collect_unused_ignore_errors_for_display(&collected);
     let mut output_errors = collected.ordinary;
     output_errors.extend(collected.hints);
@@ -243,14 +254,8 @@ fn compute_errors(
     output_errors.extend(unused.disabled);
     output_errors.sort_by_cached_key(location);
 
-    // A suppressed error whose kind is disabled would not be reported without its
-    // ignore comment either, so it is left out.
     let mut suppressed = if options.include_suppressed {
-        collected
-            .suppressed
-            .into_iter()
-            .filter(|e| e.severity() != Severity::Ignore)
-            .collect()
+        collected.suppressed
     } else {
         Vec::new()
     };
@@ -551,6 +556,34 @@ baz = 1 / 0  # pyrefly: ignore[division-by-zero]
         let (status, errors) = run_buck_check(tempdir.path(), source, &["--include-suppressed"]);
         assert_eq!(status, CommandExitStatus::Success);
         assert_eq!(summarize(&errors), vec![("bad-assignment", 1, Some(true))]);
+    }
+
+    #[test]
+    fn enabled_error_kinds_are_errors() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let source = r#"from typing import Iterable, cast
+
+def consume(xs: Iterable[str]) -> None: ...
+
+def f(x: int) -> None:
+    if x == "a":
+        pass
+    cast(str, x)
+    consume("abc")
+    return
+    print(x)
+"#;
+        // Only errors at the default `--min-severity` of `error` are written.
+        let (_, errors) = run_buck_check(tempdir.path(), source, &[]);
+        assert_eq!(
+            summarize(&errors),
+            vec![
+                ("incompatible-comparison", 6, None),
+                ("invalid-cast", 8, None),
+                ("string-as-iterable", 9, None),
+                ("unreachable", 11, None),
+            ]
+        );
     }
 
     #[test]

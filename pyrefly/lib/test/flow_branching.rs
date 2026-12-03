@@ -250,6 +250,316 @@ print("not reported for parity") if False else None
 );
 
 testcase!(
+    test_guarded_initialization_preserves_narrowing,
+    r#"
+from typing import assert_type
+
+def f(b: str):
+    x: int | None = None
+    if b == "bar":
+        x = 3
+    if b == "bar":
+        assert_type(x, int | None)
+
+def narrowed(a: bool, z: int | None) -> None:
+    x: int | None = None
+    if a:
+        x = z
+    assert x is not None
+    if a:
+        assert_type(x, int)
+        x + 1
+
+def invalidated_predicate(b: str):
+    x: int | None = None
+    if b == "bar":
+        x = 3
+    b = "baz"
+    if b == "bar":
+        assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_attribute_mutation,
+    r#"
+class A:
+    v: int
+
+def f(o: A) -> int:
+    if o.v == 1:
+        y = 3
+    o.v = 1
+    if o.v == 1:
+        return y  # E: `y` may be uninitialized
+    return 0
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_literals,
+    r#"
+from typing import Literal, assert_type
+
+def strings(a: str):
+    if a == "ready":
+        x = 1
+    if a == "ready":
+        print(x)
+
+def integers(a: int):
+    if a != 1:
+        x = 1
+    if a != 1:
+        print(x)
+    if a == 1:
+        print(x)  # E: `x` may be uninitialized
+
+def bytes_(a: bytes):
+    if a == b"ready":
+        x = 1
+    if a == b"ready":
+        print(x)
+
+def booleans(a: bool):
+    if a is False:
+        x = 1
+    if a is False:
+        print(x)
+
+def none_(a: int | None):
+    if a is None:
+        x = 1
+    if a is None:
+        print(x)
+
+def false_branch(a: bool):
+    if a:
+        pass
+    else:
+        x = 1
+    if not a:
+        print(x)
+
+def no_type_narrowing(a: bool):
+    if a:
+        x = 1
+    else:
+        x = "other"
+    if a:
+        assert_type(x, Literal[1, "other"])
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_equivalent_tests,
+    r#"
+def call(a: int):
+    if bool(a):
+        x = 1
+    if a:
+        print(x)
+
+def negated_comparison(a: int):
+    if not (a == 1):
+        x = 1
+    if a != 1:
+        print(x)
+
+def short_circuit_then_if(a: bool):
+    if a:
+        x = 1
+    print(a and x)
+    if a:
+        print(x)
+    print(x)  # E: `x` may be uninitialized
+
+def reassigned_in_guarded_branch(a: bool, b: bool):
+    if a:
+        x = 1
+    if a:
+        if b:
+            x = 2
+        print(x)
+
+def guard_reassigned_in_guarded_branch(a: bool):
+    if a:
+        x = 1
+    if a:
+        a = False
+        print(x)
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_short_circuit,
+    r#"
+def disjunction(enabled: bool, other: bool) -> bool:
+    if enabled:
+        value = 3
+    return not other or not enabled or value > 0
+
+def conjunction(enabled: bool) -> bool:
+    if enabled:
+        value = 3
+    return enabled and value > 0
+
+def compared(state: str) -> bool:
+    if state == "ready":
+        value = 3
+    return state == "ready" and value > 0
+
+def asserted(enabled: bool) -> int:
+    if enabled:
+        value = 3
+    assert enabled
+    return value
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_unsupported_conditions,
+    r#"
+def compound(a: bool, b: bool):
+    if a and b:
+        x = 1
+    if a:
+        print(x)  # E: `x` may be uninitialized
+def subscript(a: list[int]):
+    if a[0] == 1:
+        x = 1
+    a[0] = 1
+    if a[0] == 1:
+        print(x)  # E: `x` may be uninitialized
+
+def comparison_to_name(a: int, b: int):
+    if a == b:
+        x = 1
+    b = a
+    if a == b:
+        print(x)  # E: `x` may be uninitialized
+
+def elif_guard(a: bool, b: bool):
+    if b:
+        pass
+    elif a:
+        x = 1
+    if a:
+        print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_invalidated_paths,
+    r#"
+def sibling_write(a: bool):
+    if a:
+        x = 1
+    else:
+        a = True
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def branch_write(a: bool):
+    if a:
+        x = 1
+        a = False
+    if not a:
+        print(x)  # E: `x` may be uninitialized
+
+def deleted_target(a: bool):
+    if a:
+        x = 1
+    if a:
+        del x
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def nested_assignment(a: bool, b: bool):
+    if a:
+        if b:
+            x = 1
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def intervening_write(a: bool, b: bool):
+    if a:
+        x = 1
+    if b:
+        a = True
+    if a:
+        print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_loop_boundaries,
+    r#"
+def before_loop(a: bool, items: list[int]):
+    if a:
+        x = 1
+    for _ in items:
+        if a:
+            print(x)  # E: `x` may be uninitialized
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def inside_loop(a: bool, items: list[int]):
+    for _ in items:
+        if a:
+            x = 1
+        if a:
+            print(x)
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def before_while(a: bool, b: bool):
+    if a:
+        x = 1
+    while b:
+        if a:
+            print(x)  # E: `x` may be uninitialized
+        break
+    if a:
+        print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_exception_boundaries,
+    r#"
+from contextlib import suppress
+
+def try_boundary(a: bool):
+    if a:
+        x = 1
+    try:
+        if a:
+            print(x)  # E: `x` may be uninitialized
+    except Exception:
+        pass
+
+def finally_boundary(a: bool):
+    if a:
+        x = 1
+    try:
+        a = True
+    finally:
+        if a:
+            print(x)  # E: `x` may be uninitialized
+
+def suppression(a: bool):
+    with suppress(Exception):
+        if a:
+            x = 1
+        a = True
+        raise ValueError()
+    if a:
+        print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+testcase!(
     test_listcomp_simple,
     r#"
 from typing import assert_type
@@ -406,7 +716,7 @@ def f(x):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/3374
+// https://github.com/pyrefly-org/pyrefly/issues/3374
 testcase!(
     test_narrow_after_terminating_conjunction,
     r#"
@@ -1076,6 +1386,51 @@ def handle(
 );
 
 testcase!(
+    test_exception_handler_extended_tuple,
+    r#"
+from typing import assert_type
+
+errors: tuple[type[Exception], ...] = (TimeoutError,)
+errors += (ValueError,)
+try:
+    pass
+except errors as e:
+    assert_type(e, Exception | ValueError)
+"#,
+);
+
+testcase!(
+    test_exception_handler_prefix_tuple,
+    r#"
+from typing import assert_type
+
+errors: tuple[type[Exception], ...] = (TimeoutError,)
+errors2 = (KeyError,) + errors
+try:
+    pass
+except errors2 as e:
+    assert_type(e, Exception | KeyError)
+
+def f(errs: tuple[type[KeyError], *tuple[type[Exception], ...], type[ValueError]]) -> None:
+    try:
+        pass
+    except errs as e:
+        assert_type(e, Exception | KeyError | ValueError)
+"#,
+);
+
+testcase!(
+    test_exception_handler_typevartuple_middle,
+    r#"
+def f[*Ts](*args: *Ts) -> None:
+    try:
+        pass
+    except (ValueError, *args):  # E: Expected a type form, got instance of `Ts`
+        pass
+"#,
+);
+
+testcase!(
     test_exception_handler_star_unpacking,
     r#"
 import sys
@@ -1410,6 +1765,395 @@ finally:
     x = 3
 
 assert_type(x, Literal[3])
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5608
+testcase!(
+    test_finally_runs_on_early_exits,
+    r#"
+import random
+from typing import assert_type, Literal
+
+def reporter() -> None:
+    ok: bool = False
+    try:
+        if random.random() < 0.5:
+            return
+        ok = True
+    finally:
+        if ok:
+            print("ok")
+        else:
+            print("not ok")
+
+def returns(flag: bool) -> None:
+    x = 1
+    try:
+        if flag:
+            return
+        x = 2
+    finally:
+        assert_type(x, Literal[1, 2])
+
+def raises(flag: bool) -> None:
+    x = 1
+    try:
+        if flag:
+            raise ValueError()
+        x = 2
+    finally:
+        assert_type(x, Literal[1, 2])
+
+def breaks(flag: bool) -> None:
+    while True:
+        x = 1
+        try:
+            if flag:
+                break
+            x = 2
+        finally:
+            assert_type(x, Literal[1, 2])
+
+def continues(flag: bool) -> None:
+    for _ in range(3):
+        x = 1
+        try:
+            if flag:
+                continue
+            x = 2
+        finally:
+            assert_type(x, Literal[1, 2])
+
+def handler_returns() -> None:
+    x = 1
+    try:
+        x = 2
+    except ValueError:
+        x = 3
+        return
+    finally:
+        assert_type(x, Literal[2, 3])
+
+def nested(flag: bool) -> None:
+    x = 1
+    try:
+        try:
+            if flag:
+                return
+            x = 2
+        finally:
+            assert_type(x, Literal[1, 2])
+    finally:
+        assert_type(x, Literal[1, 2])
+"#,
+);
+
+testcase!(
+    test_finally_early_exits_do_not_reach_code_after_try,
+    r#"
+from typing import assert_type, Literal
+
+def narrow(x: int | None) -> None:
+    try:
+        if x is None:
+            return
+    finally:
+        pass
+    assert_type(x, int)
+
+def narrow_with_branch_in_finally(x: int | None, flag: bool) -> None:
+    try:
+        if x is None:
+            return
+    finally:
+        if flag:
+            print(flag)
+    assert_type(x, int)
+
+def narrow_with_loop_in_finally(x: int | None, items: list[int]) -> None:
+    try:
+        if x is None:
+            return
+    finally:
+        for item in items:
+            print(item)
+    assert_type(x, int)
+
+def handler_returns(x: int | None) -> None:
+    try:
+        if x is None:
+            raise ValueError()
+    except ValueError:
+        return
+    finally:
+        pass
+    assert_type(x, int)
+
+def loop(xs: list[int | None]) -> None:
+    for x in xs:
+        try:
+            if x is None:
+                continue
+        finally:
+            pass
+        assert_type(x, int)
+
+def nested(x: int | None) -> None:
+    try:
+        try:
+            if x is None:
+                return
+        finally:
+            pass
+        assert_type(x, int)
+    finally:
+        pass
+    assert_type(x, int)
+
+def finally_assigns(flag: bool) -> None:
+    y = 1
+    try:
+        if flag:
+            return
+        y = 2
+    finally:
+        y = 3
+    assert_type(y, Literal[3])
+
+def inner_finally_assigns(flag: bool) -> None:
+    try:
+        try:
+            if flag:
+                return
+        finally:
+            y = 1
+    finally:
+        assert_type(y, Literal[1])
+    assert_type(y, Literal[1])
+
+def finally_raises(x: int | None) -> None:
+    try:
+        if x is None:
+            return
+    finally:
+        raise RuntimeError()
+    print(x)  # E: This code is unreachable
+
+def every_path_exits(flag: bool) -> None:
+    try:
+        if flag:
+            return
+        return
+    finally:
+        print(flag)
+    print(flag)  # E: This code is unreachable
+"#,
+);
+
+// The code after the statement continues from the flow that reached the end of the `try` body,
+// so it keeps the names that the `finally` body assigns but not the ones it only narrows.
+testcase!(
+    bug = "Narrowing in a `finally` body is lost after a flow left the `try` early",
+    test_finally_narrowing_after_early_exit,
+    r#"
+from typing import assert_type
+
+def f(y: int | None, flag: bool) -> None:
+    try:
+        if flag:
+            return
+    finally:
+        assert y is not None
+    assert_type(y, int | None)
+"#,
+);
+
+testcase!(
+    test_finally_flows_that_do_not_leave_try,
+    r#"
+from contextlib import suppress
+
+def caught_by_own_handler() -> None:
+    try:
+        raise ValueError()
+    except ValueError:
+        x = 1
+    finally:
+        print(x)
+
+def caught_by_inner_handler() -> None:
+    try:
+        try:
+            raise ValueError()
+        except ValueError:
+            x = 1
+    finally:
+        print(x)
+
+def inner_normal_path(flag: bool) -> None:
+    try:
+        try:
+            if flag:
+                x = 1
+                return
+        finally:
+            pass
+        x = 2
+    finally:
+        print(x)
+
+def name_not_assigned_in_finally(flag: bool) -> int:
+    try:
+        sent = 1
+    except OSError:
+        return 2
+    finally:
+        if flag:
+            print(flag)
+    return sent
+
+def suppressed_by_context_manager() -> None:
+    try:
+        with suppress(ValueError):
+            raise ValueError()
+        x = 1
+    finally:
+        print(x)
+"#,
+);
+
+testcase!(
+    test_finally_runs_on_more_early_exits,
+    r#"
+from typing import assert_type, Literal
+
+def handler_reraises() -> None:
+    try:
+        resp = int("1")
+    except ValueError:
+        raise
+    finally:
+        print(resp)  # E: `resp` may be uninitialized
+
+def raises_in_else(flag: bool) -> None:
+    x = 1
+    try:
+        pass
+    except ValueError:
+        pass
+    else:
+        if flag:
+            raise ValueError()
+        x = 2
+    finally:
+        assert_type(x, Literal[1, 2])
+
+def break_inside_statement(flag: bool) -> None:
+    x = 1
+    try:
+        for _ in range(3):
+            if flag:
+                break
+        x = 2
+    finally:
+        assert_type(x, Literal[2])
+
+def break_through_two_finally_bodies(flag: bool) -> None:
+    while True:
+        x = 1
+        try:
+            try:
+                if flag:
+                    break
+                x = 2
+            finally:
+                assert_type(x, Literal[1, 2])
+        finally:
+            assert_type(x, Literal[1, 2])
+
+def returns_in_inner_finally(flag: bool) -> None:
+    x = 1
+    try:
+        try:
+            x = 2
+        finally:
+            if flag:
+                return
+        x = 3
+    finally:
+        assert_type(x, Literal[2, 3])
+"#,
+);
+
+testcase!(
+    test_finally_attribute_assignment_after_early_exit,
+    r#"
+class C:
+    x: int | None = None
+    y: int = 0
+
+def f(c: C, flag: bool) -> None:
+    c.x = 1
+    try:
+        if flag:
+            return
+    finally:
+        c.x = None
+    c.x + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+class D:
+    x: int = 0
+
+class E:
+    x: int = 0
+    def only_e(self) -> None: ...
+
+def keeps_narrow_of_name(e: E | D) -> None:
+    try:
+        if isinstance(e, D):
+            return
+    finally:
+        e.x = 1
+    e.only_e()
+
+def keeps_narrow_of_name_conditional(e: E | None) -> int:
+    try:
+        if e is None:
+            return 0
+    finally:
+        if e is not None:
+            e.x = 1
+    return e.x
+
+def keeps_other_attribute_narrows(c: C, flag: bool) -> int:
+    try:
+        if c.x is None:
+            return 0
+        if flag:
+            return 1
+    finally:
+        c.y = 1
+    return c.x
+"#,
+);
+
+// The `finally` body is bound once, on the merge of every flow that reaches it, so a name it
+// assigns only on some paths keeps the values of the flows that left early.
+testcase!(
+    bug = "A conditional assignment in `finally` keeps the types of early exits from the `try`",
+    test_finally_conditional_assignment_after_early_exit,
+    r#"
+from typing import assert_type
+
+def f(x: int | None, flag: bool) -> None:
+    try:
+        if x is None:
+            return
+    finally:
+        if flag:
+            x = 0
+    assert_type(x, int | None)
 "#,
 );
 
@@ -2001,7 +2745,7 @@ while foo:  # E: Function object `foo` used as condition
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5151
+// https://github.com/pyrefly-org/pyrefly/issues/5151
 testcase!(
     test_unused_coroutine_condition,
     r#"
@@ -2599,7 +3343,7 @@ def f(a: A):
 testcase!(
     crash_no_try_type,
     r#"
-# Used to crash, https://github.com/facebook/pyrefly/issues/766
+# Used to crash, https://github.com/pyrefly-org/pyrefly/issues/766
 try:
     pass
 except as r: # E: Parse error: Expected one or more exception types
@@ -2628,7 +3372,7 @@ def f():
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/77
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/77
 testcase!(
     loop_with_sized_operation,
     r#"
@@ -2674,6 +3418,46 @@ def f_or():
 );
 
 testcase!(
+    test_walrus_in_later_bool_op_operand_narrows,
+    r#"
+import os
+from typing import assert_type
+
+def f(u: str | os.PathLike[str]) -> None:
+    if u and (u := str(u)):
+        assert_type(u, str)
+    assert_type(u, str | os.PathLike[str])
+
+def g(u: str | os.PathLike[str], flag: bool) -> None:
+    if flag and (u := str(u)):
+        assert_type(u, str)
+    else:
+        assert_type(u, str | os.PathLike[str])
+
+def h(u: str | os.PathLike[str]) -> None:
+    if not u or not (u := str(u)):
+        return
+    assert_type(u, str)
+
+def k(u: str | os.PathLike[str]) -> None:
+    while u and (u := str(u)):
+        assert_type(u, str)
+        break
+
+def m(u: str | os.PathLike[str]) -> str:
+    return u if u and (u := str(u)) else ""
+
+def n(u: str | os.PathLike[str]) -> None:
+    x = u and (u := str(u))
+    assert_type(u, str | os.PathLike[str])
+
+def p(u: str | os.PathLike[str]) -> None:
+    if u and (u := str(u)) and u.upper():
+        assert_type(u, str)
+    "#,
+);
+
+testcase!(
     test_setitem_with_loop_and_walrus,
     r#"
 def f():
@@ -2684,7 +3468,7 @@ def f():
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/528
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/528
 testcase!(
     test_narrow_in_branch_contained_in_loop,
     r#"
@@ -2790,7 +3574,7 @@ def f(v):
     "#,
 );
 
-// Regression tests for https://github.com/facebook/pyrefly/issues/2382
+// Regression tests for https://github.com/pyrefly-org/pyrefly/issues/2382
 // Walrus operator in ternary test expression
 
 testcase!(
@@ -2868,7 +3652,7 @@ def f() -> int:
     "#,
 );
 
-// Regression tests for https://github.com/facebook/pyrefly/issues/2382
+// Regression tests for https://github.com/pyrefly-org/pyrefly/issues/2382
 // Walrus operator in if-statement test conditions
 
 // The first `if` test always evaluates, so walrus bindings should be in base flow.
@@ -3171,7 +3955,7 @@ f(C())
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1246
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1246
 testcase!(
     test_boolean_op_narrowing_example,
     r#"
@@ -3495,7 +4279,8 @@ def f(x: int | str):
         raises()
     else:
         raises()
-    assert_type(x, Never)  # E: This code is unreachable
+    assert_type(x, Never)
+    print(1)  # E: This code is unreachable
 "#,
 );
 
@@ -3533,6 +4318,101 @@ def f(x: int) -> str:
     else:
         maybe_raises()
     return y  # E: `y` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_nested_noreturn_branches_terminate_outer_branch,
+    r#"
+from typing import NoReturn
+
+def raises() -> NoReturn:
+    raise Exception()
+
+def f(cond: bool, cond2: bool) -> str:
+    if cond:
+        x = "defined"
+    else:
+        if cond2:
+            raises()
+        else:
+            raises()
+    return x
+"#,
+);
+
+testcase!(
+    test_nested_noreturn_and_non_noreturn_branches,
+    r#"
+from typing import NoReturn
+
+def raises() -> NoReturn:
+    raise Exception()
+
+def maybe_raises() -> None:
+    if True:
+        raise Exception()
+
+def f(cond: bool, cond2: bool) -> str:
+    if cond:
+        x = "defined"
+    else:
+        if cond2:
+            raises()
+        else:
+            maybe_raises()
+    return x  # E: `x` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_nested_exhaustive_match_terminates_outer_branch,
+    r#"
+class A: ...
+
+def f(flag: bool, x: A) -> int:
+    if flag:
+        y = 1
+    else:
+        match x:
+            case A():
+                raise ValueError("x")
+    return y
+"#,
+);
+
+testcase!(
+    test_nested_non_exhaustive_match_does_not_terminate_outer_branch,
+    r#"
+class A: ...
+class B: ...
+
+def f(flag: bool, x: A | B) -> int:
+    if flag:
+        y = 1
+    else:
+        match x:
+            case A():
+                raise ValueError("x")
+    return y  # E: `y` may be uninitialized
+"#,
+);
+
+testcase!(
+    test_nested_noreturn_in_loop_does_not_terminate,
+    r#"
+from typing import NoReturn
+
+def raises() -> NoReturn:
+    raise Exception()
+
+def f(cond: bool, xs: list[int]) -> str:
+    if cond:
+        x = "defined"
+    else:
+        for _ in xs:
+            raises()
+    return x  # E: `x` may be uninitialized
 "#,
 );
 
@@ -3693,7 +4573,7 @@ def f(x: Color, y: int | str) -> str:
 "#,
 );
 
-// Regression test for the first example bug reported in https://github.com/facebook/pyrefly/issues/1286
+// Regression test for the first example bug reported in https://github.com/pyrefly-org/pyrefly/issues/1286
 testcase!(
     test_match_can_narrow_union_to_never_in_wildcard,
     r#"
@@ -3756,7 +4636,7 @@ class C:
     "#,
 );
 
-// Regression test for the third example bug reported in https://github.com/facebook/pyrefly/issues/1286
+// Regression test for the third example bug reported in https://github.com/pyrefly-org/pyrefly/issues/1286
 testcase!(
     test_enum_exhaustive_match_and_uninitialized_local,
     r#"
@@ -3780,6 +4660,105 @@ match x:
 print(y)
     "#,
 );
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5186.
+testcase!(
+    test_noreturn_try_except_narrowing,
+    r#"
+from __future__ import annotations
+from typing import Never, assert_type
+
+def fail() -> Never:
+    raise Exception()
+
+def try_never(x: str | None) -> str:
+    if x is None:
+        try:
+            fail()
+        except Exception:
+            raise Exception()
+    assert_type(x, str)
+    return x
+
+def except_never(x: str | None) -> str:
+    if x is None:
+        try:
+            raise Exception()
+        except Exception:
+            fail()
+    assert_type(x, str)
+    return x
+
+def nested_try(x: str | None) -> str:
+    if x is None:
+        try:
+            try:
+                fail()
+            except ValueError:
+                raise
+        except Exception:
+            raise
+    assert_type(x, str)
+    return x
+
+def handler_returns(x: str | None) -> None:
+    if x is None:
+        try:
+            fail()
+        except Exception:
+            pass
+    assert_type(x, str | None)
+
+def try_returns(x: str | None) -> None:
+    if x is None:
+        try:
+            print(x)
+        except Exception:
+            raise
+    assert_type(x, str | None)
+"#,
+);
+
+testcase!(
+    test_noreturn_single_live_branch_initialization,
+    r#"
+from typing import Never
+
+def fail() -> Never:
+    raise Exception()
+
+def f(flag: bool, values: list[int]) -> None:
+    for value in values:
+        x = value
+    if flag:
+        return
+    else:
+        fail()
+    print(x)  # E: This code is unreachable
+
+def returns() -> None:
+    pass
+
+def ordinary_call(flag: bool, values: list[int]) -> None:
+    for value in values:
+        x = value
+    if flag:
+        return
+    else:
+        returns()
+    print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+#[test]
+fn test_noreturn_single_live_branch_long_guard_chain() -> anyhow::Result<()> {
+    let mut contents = String::from("def f(x: str | None) -> str:\n");
+    for _ in 0..100 {
+        contents.push_str("    if x is None:\n        return ''\n");
+    }
+    contents.push_str("    return x\n");
+    testcase_for_macro(TestEnv::new(), &contents, file!(), line!())
+}
 
 // Issue #2406: NoReturn in except block should make variable always initialized
 testcase!(
@@ -3821,7 +4800,7 @@ def main(resolve: bool) -> None:
 "#,
 );
 
-// for https://github.com/facebook/pyrefly/issues/1840
+// for https://github.com/pyrefly-org/pyrefly/issues/1840
 testcase!(
     test_exhaustive_flow_no_fall_through,
     r#"
@@ -3866,7 +4845,7 @@ def test_is_instance_union_aware():
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1896
+// https://github.com/pyrefly-org/pyrefly/issues/1896
 testcase!(
     test_exhaustive_flow_no_early_return_narrow,
     r#"
@@ -3903,7 +4882,7 @@ def demo_pyre_narrowing_failure() -> int:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2261
+// https://github.com/pyrefly-org/pyrefly/issues/2261
 testcase!(
     test_walrus_in_if_with_is_none,
     r#"
@@ -3914,7 +4893,7 @@ def fun(**kwargs):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1397
+// https://github.com/pyrefly-org/pyrefly/issues/1397
 testcase!(
     test_walrus_in_chained_if_re_match,
     r#"
@@ -3932,7 +4911,7 @@ if line and (match := ipv4_re.search(line)):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1397
+// https://github.com/pyrefly-org/pyrefly/issues/1397
 testcase!(
     test_walrus_in_negated_if_with_isinstance,
     r#"
@@ -3948,7 +4927,7 @@ def test(thing: Any) -> None:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1397
+// https://github.com/pyrefly-org/pyrefly/issues/1397
 testcase!(
     test_walrus_bool_in_if,
     r#"
@@ -3959,7 +4938,7 @@ def f() -> None:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_in_method_call_chain,
     r#"
@@ -3973,7 +4952,7 @@ def f(mod: str, stubs_path: pathlib.Path):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_in_comparison,
     r#"
@@ -3984,7 +4963,7 @@ def check():
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_with_and_condition,
     r#"
@@ -3995,7 +4974,7 @@ def f(v):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_in_compound_and_condition,
     r#"
@@ -4005,7 +4984,7 @@ def hello(x: int, y: int) -> int | None:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_with_none_reassignment,
     r#"
@@ -4018,7 +4997,7 @@ def func(key: str) -> str:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/913
+// https://github.com/pyrefly-org/pyrefly/issues/913
 testcase!(
     test_walrus_in_loop_with_narrowing,
     r#"
@@ -4040,7 +5019,6 @@ for x in range(10):
 // `if a:`, the variable is guaranteed to be initialized because the same
 // condition guards both the definition and the use.
 testcase!(
-    bug = "false positive: b is always initialized when a is truthy",
     test_guarded_initialization_basic,
     r#"
 def f(a: bool) -> int:
@@ -4048,7 +5026,7 @@ def f(a: bool) -> int:
         b = 3
     c = 5
     if a:
-        return b  # E: `b` may be uninitialized
+        return b
     return 9
     "#,
 );
@@ -4078,7 +5056,6 @@ def f(a: bool, c: bool) -> int:
 );
 
 testcase!(
-    bug = "false positive: b and c are always initialized when a is truthy",
     test_guarded_initialization_multiple_variables,
     r#"
 def f(a: bool) -> int:
@@ -4086,13 +5063,12 @@ def f(a: bool) -> int:
         b = 3
         c = 4
     if a:
-        return b + c  # E: `b` may be uninitialized  # E: `c` may be uninitialized
+        return b + c
     return 0
     "#,
 );
 
 testcase!(
-    bug = "false positive: b is always initialized when a is truthy",
     test_guarded_initialization_with_intermediate_statements,
     r#"
 def f(a: bool) -> int:
@@ -4101,13 +5077,12 @@ def f(a: bool) -> int:
     x = 5
     y = x + 1
     if a:
-        return b  # E: `b` may be uninitialized
+        return b
     return 9
     "#,
 );
 
 testcase!(
-    bug = "false positive: b is always initialized when a is truthy",
     test_guarded_initialization_annotation_then_guarded_assign,
     r#"
 def f(a: bool) -> int:
@@ -4115,20 +5090,19 @@ def f(a: bool) -> int:
     if a:
         b = 3
     if a:
-        return b  # E: `b` may be uninitialized
+        return b
     return 9
     "#,
 );
 
 testcase!(
-    bug = "false positive: b is always initialized when a is truthy",
     test_guarded_initialization_repeated_use,
     r#"
 def f(a: bool) -> None:
     if a:
         b = 3
     if a:
-        print(b)  # E: `b` may be uninitialized
+        print(b)
     if a:
         print(b)
     "#,
@@ -4148,13 +5122,26 @@ def f(a: bool, c: bool) -> int:
 );
 
 testcase!(
-    bug = "false positive: b is always initialized when a > 0 at both sites",
     test_guarded_initialization_complex_condition,
     r#"
 def f(a: int) -> int:
     if a > 0:
         b = 3
     if a > 0:
+        return b
+    return 9
+
+def negated(a: float) -> int:
+    if a > 0:
+        b = 3
+    if a <= 0:
+        return 9
+    return b  # E: `b` may be uninitialized
+
+def chained(a: int, c: int) -> int:
+    if a == 1 < c:
+        b = 3
+    if a == 1:
         return b  # E: `b` may be uninitialized
     return 9
     "#,
@@ -4323,6 +5310,28 @@ def genuinely_live(value: bool, mixed: Literal[False] | Literal[True]) -> None:
 "#,
 );
 
+// The value of a walrus test is the value it assigns.
+testcase!(
+    test_unreachable_branch_suite_from_walrus_test,
+    r#"
+from typing import Literal
+
+def falsy(value: Literal[False]) -> None:
+    if x := value:
+        print(1)  # E: This code is unreachable
+
+def truthy(value: Literal[True]) -> None:
+    if x := value:
+        print(2)
+    else:
+        print(3)  # E: This code is unreachable
+
+def in_a_bool_op(value: Literal[False], other: bool) -> None:
+    if (x := value) and other:
+        print(4)  # E: This code is unreachable
+"#,
+);
+
 // A test that consults the runtime environment decides its branch under this configuration only,
 // so neither the branch it guards nor the ones below it may be reported.
 testcase!(
@@ -4477,7 +5486,7 @@ def impossible_isinstance(x: int) -> None:
 );
 
 // A suite that declarations settle as dead never runs, so it should not contribute to the types
-// after the chain. See https://github.com/facebook/pyrefly/issues/3537.
+// after the chain. See https://github.com/pyrefly-org/pyrefly/issues/3537.
 testcase!(
     test_suite_settled_dead_by_declarations_is_pruned,
     r#"
@@ -4574,18 +5583,16 @@ def after_environment_clause() -> None:
 "#,
 );
 
-// The first `if` leaves `x` set or unset depending on keys of its own suites. The second `if`'s
-// `else` never reaches the merge, but a branch whose state depends on keys is not decided by its
-// own termination key, so its doubt carries through.
+// The first `if` leaves `x` unset on the path through its `else`. That path reaches the read only
+// through the second `if`'s `else`, so it needs both suites to reach their ends.
 testcase!(
-    bug = "A branch that never reaches the merge keeps doubt it carries from an earlier `if`",
-    test_doubt_from_earlier_if_survives_branch_that_never_returns,
+    test_unset_path_from_earlier_if_needs_every_branch_on_it,
     r#"
 from typing import NoReturn
 
 def stop() -> NoReturn: ...
 
-def f(c: bool, d: bool) -> None:
+def cut_off_later(c: bool, d: bool) -> None:
     if c:
         x = 1
     else:
@@ -4594,7 +5601,253 @@ def f(c: bool, d: bool) -> None:
         x = 2
     else:
         stop()
+    print(x)
+
+def cut_off_by_trailing_call(c: bool, d: bool) -> None:
+    if c:
+        if d:
+            x = 1
+        else:
+            pass
+        stop()
+    else:
+        x = 2
+    print(x)
+
+def cut_off_earlier(c: bool, d: bool) -> None:
+    if c:
+        x = 1
+    else:
+        stop()
+    if d:
+        x = 2
+    else:
+        print(0)
+    print(x)
+
+def not_cut_off(c: bool, d: bool) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    if d:
+        x = 2
+    else:
+        print(0)
     print(x)  # E: `x` may be uninitialized
+
+def cut_off_two_merges_later(c: bool, d: bool, e: bool) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    if d:
+        print(0)
+    else:
+        print(1)
+    if e:
+        x = 2
+    else:
+        stop()
+    print(x)
+
+# Branches that carry the same unset paths share one node, and a merge in which every branch
+# carries them adds no node at all.
+def many_later_merges(c: bool, e: list[bool]) -> None:
+    if c:
+        x = 1
+    if e[0]: print(0)
+    if e[1]: print(1)
+    if e[2]: print(2)
+    if e[3]: print(3)
+    if e[4]: print(4)
+    if e[5]: print(5)
+    if e[6]: print(6)
+    if e[7]: print(7)
+    if e[8]: print(8)
+    if e[9]: print(9)
+    if e[10]: print(10)
+    if e[11]: print(11)
+    if e[12]: print(12)
+    if e[13]: print(13)
+    if e[14]: print(14)
+    if e[15]: print(15)
+    if e[16]: print(16)
+    if e[17]: print(17)
+    if e[18]: print(18)
+    if e[19]: print(19)
+    if e[20]: print(20)
+    if e[21]: print(21)
+    if e[22]: print(22)
+    if e[23]: print(23)
+    if e[24]: print(24)
+    if e[25]: print(25)
+    if e[26]: print(26)
+    if e[27]: print(27)
+    if e[28]: print(28)
+    if e[29]: print(29)
+    print(x)  # E: `x` may be uninitialized
+
+# A value assigned inside nested `if`s carries the unset paths to the outer merge beside the earlier
+# value. The two share their earlier nodes, so the graph grows by a few nodes per `if` instead of
+# doubling.
+def nested_later_merges(c: bool, d: list[bool], e: list[bool]) -> None:
+    if c:
+        x = 0
+    if d[0]:
+        if e[0]: x = 1
+    if d[1]:
+        if e[1]: x = 2
+    if d[2]:
+        if e[2]: x = 3
+    if d[3]:
+        if e[3]: x = 4
+    if d[4]:
+        if e[4]: x = 5
+    if d[5]:
+        if e[5]: x = 6
+    if d[6]:
+        if e[6]: x = 7
+    if d[7]:
+        if e[7]: x = 8
+    if d[8]:
+        if e[8]: x = 9
+    if d[9]:
+        if e[9]: x = 10
+    if d[10]:
+        if e[10]: x = 11
+    if d[11]:
+        if e[11]: x = 12
+    if d[12]:
+        if e[12]: x = 13
+    if d[13]:
+        if e[13]: x = 14
+    if d[14]:
+        if e[14]: x = 15
+    if d[15]:
+        if e[15]: x = 16
+    if d[16]:
+        if e[16]: x = 17
+    if d[17]:
+        if e[17]: x = 18
+    if d[18]:
+        if e[18]: x = 19
+    if d[19]:
+        if e[19]: x = 20
+    if d[20]:
+        if e[20]: x = 21
+    if d[21]:
+        if e[21]: x = 22
+    if d[22]:
+        if e[22]: x = 23
+    if d[23]:
+        if e[23]: x = 24
+    if d[24]:
+        if e[24]: x = 25
+    if d[25]:
+        if e[25]: x = 26
+    if d[26]:
+        if e[26]: x = 27
+    if d[27]:
+        if e[27]: x = 28
+    if d[28]:
+        if e[28]: x = 29
+    if d[29]:
+        if e[29]: x = 30
+    print(x)  # E: `x` may be uninitialized
+
+# The same nesting stays exact: a later branch that never returns cuts off every path.
+def nested_then_cut_off(c: bool, d: list[bool], e: list[bool]) -> None:
+    if c:
+        x = 0
+    if d[0]:
+        if e[0]: x = 1
+    if d[1]:
+        if e[1]: x = 2
+    if d[2]:
+        if e[2]: x = 3
+    if d[3]:
+        if e[3]: x = 4
+    if d[4]:
+        if e[4]: x = 5
+    if d[5]:
+        x = 6
+    else:
+        stop()
+    print(x)
+
+# Two branches carry the unset paths through one merge, and only one of them never returns.
+def shared_merge(c: bool, d: bool, e: bool) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    if d:
+        x = 2
+    elif e:
+        stop()
+    else:
+        pass
+    print(x)  # E: `x` may be uninitialized
+"#,
+);
+
+// A `match`, a `try`, and a loop's `else` are merges too, and a branch of one that never returns
+// cuts off the paths that pass through it.
+testcase!(
+    test_unset_path_from_earlier_if_cut_off_by_other_merges,
+    r#"
+from typing import NoReturn
+
+def stop() -> NoReturn: ...
+
+def through_match(c: bool, v: int) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    match v:
+        case 0:
+            x = 2
+        case _:
+            stop()
+    print(x)
+
+def through_try(c: bool) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    try:
+        x = 2
+    except ValueError:
+        stop()
+    print(x)
+
+def through_for_else(c: bool, d: bool, r: list[int]) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    for i in r:
+        if d:
+            x = 2
+            break
+    else:
+        stop()
+    print(x)
+
+def through_while_else(c: bool, d: bool) -> None:
+    if c:
+        x = 1
+    else:
+        pass
+    while d:
+        x = 2
+        break
+    else:
+        stop()
+    print(x)
 "#,
 );
 
@@ -5011,6 +6264,419 @@ def reads(c: C, u: Cfg | OtherCfg, h: Holder, pick: bool) -> None:
 "#,
 );
 
+fn env_imported_constants() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add(
+        "cfg",
+        r#"
+from typing import Final, Literal
+
+def enabled():
+    return False
+
+DEBUG: Final = False
+ON: Final[Literal[True]] = True
+TYPED: Final[bool] = False
+INFERRED: Final = enabled()
+PLAIN = False
+ANNOTATED: Literal[False] = False
+"#,
+    );
+    env.add("reexport", "from cfg import DEBUG as DEBUG");
+    env.add("pkg", "");
+    env.add("pkg.sub", "from typing import Final\nOFF: Final = False");
+    env.add(
+        "plat",
+        r#"
+import sys
+from typing import Final
+
+if sys.platform == "win32":
+    IS_WIN: Final = True
+    from cfg import ON as CHOSEN
+    import cfg as config
+    from cfg import *
+else:
+    IS_WIN: Final = False
+    from cfg import DEBUG as CHOSEN
+    import pkg.sub as config
+    from pkg.sub import *
+"#,
+    );
+    env.add(
+        "holder",
+        r#"
+import pkg.sub as sub_alias
+import plat
+import settings
+from chooser import chooser as conf
+held = plat.config
+"#,
+    );
+    env.add(
+        "chooser",
+        r#"
+import sys
+
+if sys.platform == "win32":
+    import cfg as chooser
+else:
+    import pkg.sub as chooser
+"#,
+    );
+    env.add(
+        "early",
+        r#"
+import sys
+from typing import Final
+
+def flag() -> bool: ...
+
+if flag():
+    EARLY: Final = False
+    LATE: Final = False
+elif sys.platform == "win32":
+    LATE: Final = True
+else:
+    raise ImportError()
+"#,
+    );
+    env.add(
+        "star_defaults",
+        "from typing import Final\nOVERRIDE: Final = False\nfrom win_override import *",
+    );
+    env.add(
+        "win_override",
+        "import sys\nif sys.platform == \"win32\":\n    OVERRIDE = True",
+    );
+    env.add(
+        "settings",
+        "from typing import Final\nOFF: Final = False\nsettings = 1",
+    );
+    env.add_with_path("rpkg", "rpkg/__init__.py", "from . import sub");
+    env.add("rpkg.sub", "from typing import Final\nOFF: Final = False");
+    env.add("win_sub", "from typing import Final\nOFF: Final = True");
+    env.add(
+        "nested_win",
+        r#"
+import sys
+from typing import Final
+
+G: Final = False
+DEEP: Final = False
+if sys.platform == "win32":
+    if sys.version_info < (3, 10):
+        G: Final = True
+        from win_deep import *
+"#,
+    );
+    env.add("win_deep", "from typing import Final\nDEEP: Final = True");
+    env.add(
+        "defaults_then_win",
+        r#"
+import sys
+from pkg.sub import *
+
+if sys.platform == "win32":
+    from win_sub import *
+"#,
+    );
+    env.add(
+        "rebinder",
+        r#"
+from cfg import DEBUG
+
+def enable() -> None:
+    global DEBUG
+    DEBUG = True
+"#,
+    );
+    env
+}
+
+// Another module can reassign its variables, and tests patch them, so a name from another module
+// settles a test only if it is `Final` with a declared type: `Final[T]`, or a bare `Final` assigned
+// a literal. A name, or a module, defined or imported under a test of the environment has another
+// value elsewhere.
+testcase!(
+    test_final_from_another_module_settles_tests,
+    env_imported_constants(),
+    r#"
+import cfg
+import cfg as cfg_alias
+import defaults_then_win
+import holder
+import plat
+import rpkg
+import star_defaults
+import sys
+from cfg import ANNOTATED, DEBUG, INFERRED, ON, PLAIN, TYPED
+from early import EARLY, LATE
+from holder import held
+from pkg import sub
+from star_defaults import OVERRIDE
+from pkg.sub import OFF as LOCAL_OFF
+from plat import IS_WIN
+from reexport import DEBUG as REEXPORTED
+from typing import Literal, assert_type
+
+if sys.platform == "win32":
+    import cfg as chosen
+    from win_sub import OFF as LOCAL_OFF
+else:
+    import pkg.sub as chosen
+aliased = chosen
+
+def settled() -> None:
+    if DEBUG:
+        print(1)  # E: This code is unreachable
+    if ON:
+        x = 1
+    else:
+        x = 2  # E: This code is unreachable
+    assert_type(x, Literal[1])
+    if cfg.DEBUG:
+        print(2)  # E: This code is unreachable
+    if REEXPORTED:
+        print(3)  # E: This code is unreachable
+    if cfg_alias.DEBUG:
+        print(31)  # E: This code is unreachable
+    if sub.OFF:
+        print(32)  # E: This code is unreachable
+    if holder.sub_alias.OFF:
+        print(33)  # E: This code is unreachable
+    if rpkg.sub.OFF:
+        print(34)  # E: This code is unreachable
+    if holder.settings.OFF:
+        print(35)  # E: This code is unreachable
+    if EARLY:
+        print(37)  # E: This code is unreachable
+
+def not_settled() -> None:
+    if TYPED:
+        print(4)
+    if INFERRED:
+        print(5)
+    if PLAIN:
+        print(6)
+    if ANNOTATED:
+        print(7)
+    if cfg.PLAIN:
+        print(8)
+    if IS_WIN:
+        print(9)
+    if plat.CHOSEN:
+        print(10)
+    if plat.OFF:
+        print(11)
+    if chosen.OFF:
+        print(12)
+    if plat.config.OFF:
+        print(13)
+    if defaults_then_win.OFF:
+        print(14)
+    if LOCAL_OFF:
+        print(15)
+    if aliased.OFF:
+        print(16)
+    if holder.held.OFF:
+        print(17)
+    if held.OFF:
+        print(18)
+    if LATE:
+        print(19)
+    if holder.conf.OFF:
+        print(20)
+    if OVERRIDE:
+        print(21)
+    if star_defaults.OVERRIDE:
+        print(22)
+"#,
+);
+
+// The imported name is not itself `Final`, so a module that rebinds or deletes it settles nothing
+// through it, while a submodule attribute still settles.
+testcase!(
+    test_final_from_another_module_rebound_by_importer,
+    env_imported_constants(),
+    r#"
+import pkg.sub
+from cfg import DEBUG, ON
+
+def enable() -> None:
+    global DEBUG
+    DEBUG = True
+
+del ON
+
+def reads() -> None:
+    if DEBUG:
+        print(1)
+    if pkg.sub.OFF:
+        print(2)  # E: This code is unreachable
+    if ON:
+        print(3)
+"#,
+);
+
+// Another configuration may run a definition that this one rules out two tests deep, or one that
+// a star import in a suite this configuration rules out brings in.
+testcase!(
+    test_override_in_skipped_suite_settles_nothing,
+    env_imported_constants(),
+    r#"
+import nested_win
+import sys
+from typing import Final
+
+G: Final = False
+if sys.platform == "win32":
+    if sys.version_info < (3, 10):
+        G: Final = True
+if G:
+    print(1)
+
+OFF: Final = False
+if sys.platform == "win32":
+    from win_sub import *
+if OFF:
+    print(2)
+
+if nested_win.G:
+    print(3)
+
+DEEP: Final = False
+if sys.platform == "win32":
+    if sys.version_info < (3, 10):
+        from win_deep import *
+if DEEP:
+    print(4)
+
+if nested_win.DEEP:
+    print(5)
+"#,
+);
+
+// Only the importing module's own `global` declarations are checked, not those of a module the
+// name is re-exported through.
+testcase!(
+    bug = "A re-exporting module that rebinds a `Final` through `global` still settles it",
+    test_final_reexported_by_rebinding_module,
+    env_imported_constants(),
+    r#"
+import rebinder
+
+rebinder.enable()
+if rebinder.DEBUG:
+    print(1)  # E: This code is unreachable
+"#,
+);
+
+// A test of the environment chooses which definition the configuration sees, and another
+// configuration chooses another, so the definition settles nothing.
+testcase!(
+    test_definition_under_environment_test_settles_nothing,
+    r#"
+import sys
+from typing import Final, Literal
+
+def flag() -> bool: ...
+
+if sys.platform == "win32":
+    IS_WIN: Final = True
+    def native() -> Literal[True]: ...
+else:
+    IS_WIN: Final = False
+    def native() -> Literal[False]: ...
+
+if IS_WIN:
+    print(1)
+if native():
+    print(2)
+
+def f() -> None:
+    if IS_WIN:
+        print(3)
+
+# The test chooses whether a function or class exists, but not what its body defines.
+if sys.version_info >= (3, 8):
+    def g(flag: Literal[False]) -> None:
+        if flag:
+            print(4)  # E: This code is unreachable
+
+    class C:
+        OFF: Final = False
+        if OFF:
+            print(5)  # E: This code is unreachable
+
+    # A read inside the same suite exists exactly when the definition does.
+    SAME: Final = False
+    if SAME:
+        print(6)  # E: This code is unreachable
+    if flag():
+        pass
+    AFTER_NESTED: Final = False
+OUTSIDE: Final = False
+if OUTSIDE:
+    print(7)  # E: This code is unreachable
+if SAME:
+    print(8)
+if AFTER_NESTED:
+    print(11)
+
+# Another configuration sees the definition in the suite this one rules out.
+OVERRIDDEN: Final = False
+if sys.platform == "win32":
+    OVERRIDDEN: Final = True
+if OVERRIDDEN:
+    print(9)
+
+# A definition before the first test of the environment is the same in every configuration, but
+# a suite after it may override it.
+if flag():
+    CHAINED: Final = False
+elif sys.platform == "win32":
+    CHAINED: Final = True
+else:
+    raise ValueError()
+if CHAINED:
+    print(10)
+if flag():
+    EARLIER: Final = False
+elif sys.platform == "win32":
+    raise ValueError()
+else:
+    raise ValueError()
+if EARLIER:
+    print(17)  # E: This code is unreachable
+
+# An override nested in the same suite may run before a read there.
+if sys.platform == "linux":
+    NESTED: Final = False
+    if sys.version_info < (3, 10):
+        NESTED: Final = True
+    if NESTED:
+        print(12)
+
+# Another configuration may choose a suite after the one this configuration chooses.
+LATER: Final = False
+if sys.platform == "linux":
+    pass
+else:
+    LATER: Final = True
+if LATER:
+    print(13)
+
+# A suite that runs is followed by the code after it, so an override nested in it reaches there.
+CHOSEN_OUTER: Final = False
+if sys.platform == "linux":
+    if sys.version_info < (3, 10):
+        CHOSEN_OUTER: Final = True
+if CHOSEN_OUTER:
+    print(15)
+"#,
+);
+
 // The paths inside a suite that declarations settle as dead never reach the end, whether the
 // suite ends in an expression or in a nested `if`.
 testcase!(
@@ -5204,14 +6870,13 @@ def mixed_with_return() -> None:
 "#,
 );
 
-// Two kinds of path the compound gate never reports. A branch the environment pruned decides the
-// statement under this configuration only. An exhaustive chain is dead only by narrowing, which
-// `assert_never` deliberately relies on, so reporting it would condemn the idiom.
+// A branch the environment pruned decides the statement under this configuration only, and a
+// suite dead under one configuration is live under another, so the compound gate never reports it.
 testcase!(
-    test_no_compound_gate_for_environment_or_exhaustiveness,
+    test_no_compound_gate_for_environment,
     r#"
 import sys
-from typing import Never, NoReturn, assert_never
+from typing import NoReturn
 
 def never() -> NoReturn: ...
 
@@ -5221,16 +6886,192 @@ def environment_decided() -> None:
     else:
         never()
     print(1)
+"#,
+);
+
+// A `match` that narrowing proves exhaustive, and whose every case diverges, cannot be passed
+// either. The proof is the one that already reports a dead `case` and types the function's
+// implicit return as `Never`, so the code after it is dead by the same token.
+testcase!(
+    test_unreachable_after_type_exhaustive_match,
+    r#"
+from typing import NoReturn
+
+def never() -> NoReturn: ...
 
 class Dog: pass
 class Cat: pass
 
+def exhaustive_match(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            raise ValueError()
+        case Cat():
+            never()
+    print(1)  # E: This code is unreachable
+
+# One case returns normally, so the statement is passed.
+def one_case_falls_through(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            raise ValueError()
+        case Cat():
+            pass
+    print(2)
+
+# A value escapes every case, so the statement is passed.
+def not_exhaustive(pet: Dog | Cat | None) -> None:
+    match pet:
+        case Dog():
+            raise ValueError()
+        case Cat():
+            raise ValueError()
+    print(3)
+
+# An `if` chain's fall-through is dead code only when its test settles it. Its narrowing is not
+# trusted here, since a test can be settled by a value the check deliberately ignores.
 def exhaustive_chain(pet: Dog | Cat) -> None:
     if isinstance(pet, Dog):
         return
     if isinstance(pet, Cat):
         return
+    print(4)
+"#,
+);
+
+// `assert_never` relies on exactly that deadness: it sits where narrowing proves nothing runs, so
+// the checker confirms the proof and the runtime enforces it. It is exempt as a statement, not as
+// a mechanism. A divergence marker, a `raise`, a failing `assert` or an expression of type
+// `Never`, is never where a dead region begins, and the code after the marker is still reported.
+testcase!(
+    test_divergence_marker_after_exhaustive_match_is_not_reported,
+    r#"
+from typing import Never, NoReturn, assert_never, assert_type
+
+class Dog: pass
+class Cat: pass
+
+def never() -> NoReturn: ...
+
+def idiom(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
     assert_never(pet)
+
+def idiom_in_case(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+        case _:
+            assert_never(pet)
+
+def idiom_in_chain(pet: Dog | Cat) -> None:
+    if isinstance(pet, Dog):
+        return
+    if isinstance(pet, Cat):
+        return
+    assert_never(pet)
+
+# The `Never` came in through the argument rather than from the call, and the statement still
+# says that nothing continues.
+def type_assertion(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    assert_type(pet, Never)
+
+def custom_helper(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            raise ValueError()
+        case Cat():
+            raise ValueError()
+    never()
+
+def defensive_raise(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    raise AssertionError("unreachable")
+
+def defensive_assert(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    assert False, "unreachable"
+
+def after_the_marker(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    assert_never(pet)
+    print(1)  # E: This code is unreachable
+
+def after_the_raise(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    raise AssertionError("unreachable")
+    print(2)  # E: This code is unreachable
+
+def after_the_type_assertion(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    assert_type(pet, Never)
+    print(3)  # E: This code is unreachable
+
+# A call that returns is not a marker, so the region begins there.
+def returning_call_is_not_a_marker(pet: Dog | Cat) -> None:
+    match pet:
+        case Dog():
+            return
+        case Cat():
+            return
+    print(4)  # E: This code is unreachable
+    print(5)
+"#,
+);
+
+// The exemption is about the statement, not about where the deadness came from, so a defensive
+// marker after a call that never returns is not reported either. The code after it still is.
+testcase!(
+    test_divergence_marker_after_a_diverging_call,
+    r#"
+from typing import NoReturn
+
+def never() -> NoReturn: ...
+
+def defensive_raise() -> None:
+    never()
+    raise AssertionError("unreachable")
+
+def two_calls() -> None:
+    never()
+    never()
+    print(1)  # E: This code is unreachable
+
+def after_defensive_raise() -> None:
+    never()
+    raise AssertionError("unreachable")
+    print(2)  # E: This code is unreachable
 "#,
 );
 
@@ -5420,4 +7261,119 @@ def f(x: Mapping[Any, Any]):
     assert_type(y, dict[Any, Any])
     assert_type(z, dict[Any, Any])
     "#,
+);
+
+testcase!(
+    test_unnecessary_assert_tuple,
+    r#"
+from typing import Any
+
+def check(condition: bool, fixed: tuple[int, str], variable: tuple[int, ...],
+          maybe_empty: tuple[()] | tuple[int], unknown: Any):
+    assert (condition, "message")  # E: Assertion is always true because a nonempty tuple is truthy
+    assert fixed  # E: Assertion is always true because a nonempty tuple is truthy
+    assert (condition,)  # E: Assertion is always true because a nonempty tuple is truthy
+    assert condition, "message"
+    assert variable
+    assert maybe_empty
+    assert unknown
+    assert isinstance(condition, bool)
+    assert True
+    while True:
+        break
+
+def empty():
+    assert ()
+"#,
+);
+
+testcase!(
+    test_unnecessary_runtime_class_condition,
+    TestEnv::new().enable_redundant_type_check_warning(),
+    r#"
+import builtins
+from typing import Any, Protocol, runtime_checkable, assert_type
+
+class Base: pass
+class Child(Base):
+    value: int
+
+def identity(value: int) -> int:
+    return value
+
+@runtime_checkable
+class P(Protocol):
+    def run(self) -> None: ...
+
+class Meta(type):
+    def __instancecheck__(self, value: object) -> bool:
+        return True
+class Dynamic(metaclass=Meta): pass
+
+def check(value: int, child: Child, cls: type[Child], mixed: int | str,
+          gradual: int | Any, unknown: Any, floating: float, dynamic: type[int],
+          class_tuple: tuple[type[int], ...]):
+    if isinstance(value, int): pass  # E: Condition `isinstance(...)` is always `True`
+    if not isinstance(value, str): pass  # E: Condition `not isinstance(...)` is always `True`
+    if isinstance(child, Base): pass  # E: Condition `isinstance(...)` is always `True`
+    if issubclass(cls, Base): pass  # E: Condition `issubclass(...)` is always `True`
+    if isinstance(mixed, (int, str)): pass  # E: Condition `isinstance(...)` is always `True`
+    if isinstance(mixed, int): pass
+    if isinstance(gradual, int): pass
+    if isinstance(unknown, int): pass
+    if isinstance(floating, float): pass
+    if isinstance(value, float): pass
+    if isinstance(value, P): pass
+    if isinstance(value, Dynamic): pass
+    if isinstance(value, dynamic): pass
+    if isinstance(value, class_tuple): pass
+    if builtins.isinstance(value, int): pass
+    if isinstance(identity(value), int): pass
+    if isinstance(child.value, int): pass
+    if isinstance([value][0], int): pass
+    if isinstance(value, builtins.int): pass
+    if isinstance(value, (*class_tuple, int)): pass
+    assert isinstance(value, int)
+    assert issubclass(cls, Base)
+    assert_type(isinstance(value, int), bool)
+    assert_type(issubclass(cls, Base), bool)
+
+
+def require_int(value: int) -> None:
+    if not isinstance(value, int):  # E: Condition `not isinstance(...)` is always `False`
+        raise TypeError
+
+def promoted_classes(float_cls: type[float], complex_cls: type[complex]) -> None:
+    if issubclass(float_cls, float): pass
+    if issubclass(float_cls, int): pass
+    if issubclass(complex_cls, complex): pass
+    if issubclass(complex_cls, float): pass
+
+promoted_classes(int, float)
+"#,
+);
+
+testcase!(
+    test_redundant_type_check_suppression,
+    TestEnv::new().enable_redundant_type_check_warning(),
+    r#"
+def check(value: int, cls: type[int]) -> None:
+    if isinstance(value, int): pass  # pyrefly: ignore[redundant-type-check]
+    if issubclass(cls, int): pass  # pyrefly: ignore[redundant-type-check]
+    if isinstance(value, int): pass  # pyrefly: ignore[redundant-condition]  # E: Condition `isinstance(...)` is always `True` according to the inferred types
+    if issubclass(cls, int): pass  # pyrefly: ignore[redundant-condition]  # E: Condition `issubclass(...)` is always `True` according to the inferred types
+    if check: pass  # pyrefly: ignore[redundant-type-check]  # E: Function object `check` used as condition
+    assert (value, "message")  # pyrefly: ignore[redundant-type-check]  # E: Assertion is always true because a nonempty tuple is truthy
+"#,
+);
+
+testcase!(
+    test_redundant_type_check_default,
+    r#"
+def check(value: int, cls: type[int]) -> None:
+    if isinstance(value, int): pass
+    if issubclass(cls, int): pass
+    if check: pass  # E: Function object `check` used as condition
+    assert (value, "message")  # E: Assertion is always true because a nonempty tuple is truthy
+"#,
 );

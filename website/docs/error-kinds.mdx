@@ -26,7 +26,7 @@ diagnostics correspond to the kinds below.
 
 Diagnostics have several possible severity levels, which can be [configured](../configuration#errors) in `pyrefly.toml` or via CLI:
 - **ignore**: the diagnostic is not emitted
-- **hint**: in the IDE, unused code is greyed out and deprecated names are struck through, and any other diagnostic set to `hint` shows up blue like `info`. `pyrefly check` doesn't mention it unless `--min-severity hint` is passed
+- <Since version="1.5.0">**hint**: in the IDE, unused code is greyed out and deprecated names are struck through, and any other diagnostic set to `hint` shows up blue like `info`. `pyrefly check` doesn't mention it unless `--min-severity hint` is passed</Since>
 - **info**: the diagnostic shows up blue in the IDE
 - **warn**: the diagnostic shows up yellow in the IDE
 - **error**: the diagnostic shows up red in the IDE
@@ -35,10 +35,6 @@ The default severity for diagnostics is `error` unless otherwise noted. Diagnost
 
 By default, `pyrefly check` only displays diagnostics with severity `error` or higher.
 Use the [`min-severity`](../configuration#min-severity) config option or `--min-severity` CLI flag to also show lower-severity diagnostics (e.g. `--min-severity warn`).
-
-By default, only `error`-level diagnostics cause a nonzero exit code in the CLI. When [`min-severity`](../configuration#min-severity) is set, any diagnostic at or above that threshold causes a nonzero exit.
-
-In the IDE, diagnostics below `error` severity are only shown for files that are currently open in the editor.
 
 ## abstract-method-call
 
@@ -58,9 +54,56 @@ Base.build()
 # Cannot call abstract method `Base.build` [abstract-method-call]
 ```
 
+<Since version="1.5.0">
+
+## abstract-method-with-implementation
+
+Default severity: `ignore`
+
+Pyrefly emits this error when a method decorated with `@abstractmethod` contains a
+non-placeholder implementation. Abstract methods may provide an implementation at
+runtime, so this diagnostic is disabled by default.
+
+```python
+from abc import ABC, abstractmethod
+
+class Base(ABC):
+    @abstractmethod
+    def run(self) -> None:
+        print("run")  # abstract-method-with-implementation
+
+    @abstractmethod
+    def stop(self) -> None:
+        raise NotImplementedError  # OK: canonical abstract placeholder
+```
+
+</Since>
+
+<Since version="1.6.0">
+
+## any-function-decorator
+
+Default severity: `ignore`
+
+A function or method decorator obscures the function's type because the decorator itself has an explicit `Any` type or applying it produces a top-level explicit `Any`, including a union member. Implicit unknowns are reported separately by [`untyped-function-decorator`](#untyped-function-decorator).
+
+```python
+from typing import Any
+
+def dec(value: Any) -> Any:
+    return value
+
+@dec  # the type of `fn` is lost [any-function-decorator]
+def fn(value: int) -> None: ...
+```
+
+</Since>
+
 ## assert-type
 
 An `assert-type` error is raised when a `typing.assert_type()` call fails.
+
+<Since version="1.4.0">
 
 ## assert-type-unspellable-subtype
 
@@ -85,6 +128,10 @@ This is a sub-kind of [assert-type](#assert-type), so configuring or suppressing
 also applies to this diagnostic. Suppressing only `assert-type-unspellable-subtype` keeps other
 `assert_type()` failures visible.
 
+</Since>
+
+<Since version="1.4.0">
+
 ## attribute-assign-on-never
 
 Default severity: `warn`
@@ -101,6 +148,8 @@ def f(a: A):
     if a.x is None:
         a.x = 0  # attribute-assign-on-never
 ```
+
+</Since>
 
 ## bad-argument-count
 
@@ -134,7 +183,7 @@ type.
 ```python
 def example(x: int) -> None:
   ...
-example("one")  # Argument `Literal['two']` is not assignable to parameter `x` with type `int` in function `example` [bad-argument-type]
+example("one")  # Argument `Literal['one']` is not assignable to parameter `x` with type `int` in function `example` [bad-argument-type]
 ```
 
 This can also happen with `*args` and `**kwargs`:
@@ -150,7 +199,7 @@ bad_args(1, "two")  # Argument `Literal['two']` is not assignable to parameter w
 def bad_kwargs(**kwargs: int) -> None:
   ...
 
-bad_args(x=1, y="two")  # Keyword argument `y` with type `Literal['two']` is not assignable to kwargs type `int` in function `bad_kwargs` [bad-argument-type]
+bad_kwargs(x=1, y="two")  # Keyword argument `y` with type `Literal['two']` is not assignable to kwargs type `int` in function `bad_kwargs` [bad-argument-type]
 ```
 
 ## bad-assignment
@@ -196,10 +245,6 @@ Ex = Enum("Ex", [("Red", 1), ("Blue", 2), ("Red", 3)])  # Duplicate field `Red` 
 
 However, it is best practice to use the class syntax if possible, which doesn't treat duplicate names as an error.
 
-It also covers decorators applied to a class kind they cannot be applied to,
-such as `@dataclass` on a `Protocol`, `@disjoint_base` on a `TypedDict` or
-`Protocol`, or `@runtime_checkable` on a non-`Protocol` class.
-
 ## bad-context-manager
 
 This error occurs when a type that cannot be used as a context manager appears in a `with` statement.
@@ -210,14 +255,15 @@ class A:
 with A(): ...  # `A` is missing an `__exit__` method!
 ```
 
+<Since version="1.3.0">
+
 ## bad-dataclass-descriptor
 
 A dataclass field is typed as a descriptor whose read-back type does not match what the
 synthesized `__init__` writes.
 
-A **data descriptor** defines `__set__` and/or `__delete__`. It always takes priority over the
-instance dictionary, so when one is used as a dataclass field the class-level descriptor acts as
-the field's default. If it also defines `__get__`, reading the field yields the `__get__` return
+A **data descriptor** defines `__set__` and/or `__delete__`.
+If it also defines `__get__`, reading the field yields the `__get__` return
 type while writing it goes through `__set__`, so the two must agree:
 
 ```python
@@ -248,8 +294,34 @@ class C:
     x: Desc = Desc()  # instance attribute shadows the descriptor [bad-dataclass-descriptor]
 ```
 
-A non-data descriptor whose `__get__` returns `Self` or its own class is exempt, since the
-shadowing value then has the same type as the read-back value.
+</Since>
+
+<Since version="1.6.0">
+
+## bad-descriptor-inheritance
+
+Default severity: `warn`
+
+A descriptor's `__get__` return type is incompatible with a base class that has no getter.
+Widening the descriptor to that base type can hide its descriptor behavior when it is stored on a class.
+
+```python
+class A: ...
+
+class B(A):
+    def __get__(self, instance: object | None, owner: type[object]) -> int:  # incompatible with A
+        return 1
+```
+
+Every advertised getter return type, including class and instance overloads, must be assignable to each non-descriptor direct base.
+Returning `Self` preserves that contract. Bases with getters remain subject to ordinary override checks.
+This conservative signature check does not select overloads for a particular receiver or owner. Implementation-inheritance mixins may therefore require a named suppression or a different base.
+It checks declarations in checked files, not structural protocol assignments or unchecked third-party declarations; setter contracts and function method-binding behavior are outside its scope. Dynamic or unresolved getters and `Any` follow gradual typing.
+
+The check is a warning by default and an error in `strict` and `all`. Disable it with `bad-descriptor-inheritance = "ignore"` under `[errors]`.
+It is independently configurable: existing `bad-override` settings do not enable or disable it. Nominal subtyping is unchanged.
+
+</Since>
 
 ## bad-dunder-all
 
@@ -272,9 +344,6 @@ y = 10  # Now `y` is defined
 
 Like `bad-class-definition`, this error kind is uncommon because other error kinds are used for more specific issues.
 For example, argument order is enforced by the parser, so `def f(x: int = 1, y: str)` is a `parse-error`.
-
-It also covers decorators applied to a function when the typing spec only
-allows them on classes, such as `@disjoint_base` on a function.
 
 ## bad-index
 
@@ -376,11 +445,67 @@ That means everywhere that we call `Base.f` can safely call `Sub.f`.
 
 The opposite case, where `Base.f` takes `float` and `Sub.f` takes `int`, is an error because `Sub.f` cannot accept every `float` value.
 
-Note that bad overrides caused by inconsistent parameter names are separately reported as [bad-override-param-name](#bad-override-param-name), and bad overrides caused by mutable attribute type changes are separately reported as [bad-override-mutable-attribute](#bad-override-mutable-attribute).
+Note that bad overrides caused by inconsistent parameter names are separately reported as [bad-override-param-name](#bad-override-param-name), some overrides involving mutable attributes are reported as [bad-override-mutable-attribute](#bad-override-mutable-attribute), <Since version="1.6.0">and compatibility checks requested by `@override` on normally exempt members are reported as [bad-override-explicit](#bad-override-explicit)</Since>.
+
+<Since version="1.6.0">
+
+## bad-override-descriptor
+
+Default severity: `ignore`
+
+A descriptor override has an incompatible type when accessed through the class, even if instance access is compatible.
+
+```python
+from typing import overload
+
+class Descriptor:
+    @overload
+    def __get__(self, instance: None, owner: type) -> str: ...
+    @overload
+    def __get__(self, instance: object, owner: type) -> int: ...
+    def __get__(self, instance: object | None, owner: type) -> str | int: ...
+
+class Base:
+    value = Descriptor()
+
+class Child(Base):
+    value = 1  # Class access returns int rather than str
+```
+
+This check is ignored by default and enabled by the `strict` and `all` presets. Libraries that intentionally change class-access behavior can set `bad-override-descriptor = "ignore"` under `[errors]` without disabling instance override checks.
+It is a sub-kind of [bad-override](#bad-override): suppressing `bad-override` also suppresses this error.
+
+</Since>
+
+<Since version="1.6.0">
+
+## bad-override-explicit
+
+Pyrefly normally allows incompatible overrides of `__init__`, `__new__`, `__init_subclass__`, and `__class__`.
+Adding `@override` explicitly requests compatibility checking for these members, including when the inherited definition comes from `object`.
+The same applies to `__call__` overrides of members inherited from non-Protocol classes; overrides of Protocol members are checked even without the decorator and use the ordinary override error codes.
+This error is enabled by default and covers both incompatible types and parameter names.
+
+```python
+from typing import override
+
+class Example:
+  @override
+  def __init_subclass__(cls, enabled: bool) -> None:  # Error
+    pass
+```
+
+Here, `object.__init_subclass__` accepts no `enabled` argument.
+Remove `@override` if you do not want to assert compatibility, or keep the decorator and suppress this check with `# pyrefly: ignore[bad-override-explicit]`.
+To disable it project-wide, set `bad-override-explicit = "ignore"` in the `[errors]` section of `pyrefly.toml`.
+Suppressing this error does not suppress other errors on the member, such as overriding a `@final` method.
+This is a sub-kind of [bad-override](#bad-override): suppressing `bad-override` also suppresses this error.
+
+</Since>
 
 ## bad-override-mutable-attribute
 
-Arises when a subclass overrides a mutable (read-write) attribute of a parent class with an incompatible type.
+Arises when a subclass narrows the type of a mutable (read-write) attribute inherited from a parent class.
 Mutable attributes require invariant types — the child's type must be exactly compatible with the parent's — because the attribute can be both read and written through a reference to the parent class.
 
 ```python
@@ -463,6 +588,8 @@ def bad_gen() -> Generator[int, None, str]:
   return 2  # should be a str!
 ```
 
+<Since version="1.2.0">
+
 ## bad-singledispatch-register
 
 A `functools.singledispatch` implementation is registered with a dispatch type that is not a subtype of the fallback function's first parameter. Since that parameter defines the function's declared domain, the registration is outside it and can never be dispatched to through type-correct calls (often meaning the fallback was annotated too narrowly).
@@ -476,6 +603,8 @@ def f(arg: int) -> None: ...
 @f.register
 def _(arg: str) -> None: ...  # bad-singledispatch-register: `str` is not a subtype of `int`
 ```
+
+</Since>
 
 ## bad-specialization
 
@@ -548,6 +677,8 @@ def two_elems() -> tuple:
 a, b, c = two_elems()
 ```
 
+<Since version="1.3.0">
+
 ## column-schema-mismatch
 
 A Polars DataFrame's data columns do not name exactly the columns declared by its `schema=`. A declared `schema` is the authoritative column set, so a data column that is missing from it or absent from the data raises `ValueError` or `KeyError` at runtime.
@@ -558,6 +689,10 @@ import polars as pl
 pl.DataFrame({"x": [1]}, schema={"a": pl.Int64})  # data column `x` is not in the schema, and `a` has no data
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## column-type-mismatch
 
 A Polars DataFrame column literal has an element whose type does not fit the column's dtype. Polars infers the dtype from the first element and requires every later element to fit it, so a mismatch raises `TypeError` at runtime.
@@ -567,6 +702,8 @@ import polars as pl
 
 pl.DataFrame({"a": [1, 2.0]})  # column `a` is `int`, so the `float` does not fit
 ```
+
+</Since>
 
 ## deprecated
 
@@ -581,6 +718,8 @@ def f(): ...
 f()  # deprecated!
 ```
 
+<Since version="1.2.0">
+
 ## direct-abstract-base-instantiation
 
 Default severity: `warn`
@@ -589,6 +728,8 @@ This diagnostic is raised when code instantiates a class that directly extends
 `abc.ABC` or directly uses `abc.ABCMeta`, even if the class has no abstract
 methods. Python permits such classes to be instantiated, and some libraries use
 `ABC` without prohibiting construction.
+
+</Since>
 
 ## division-by-zero
 
@@ -602,6 +743,8 @@ y = 10 // 0  # error: division by zero
 z = 10 % 0   # error: division by zero
 ```
 
+<Since version="1.3.0">
+
 ## duplicate-column
 
 A Polars operation produces more than one column with the same name. Pyrefly reports this for projections with duplicate output names and join suffix collisions that Polars rejects at execution.
@@ -612,6 +755,10 @@ import polars as pl
 df = pl.DataFrame({"a": [1]})
 df.select("a", "a")
 ```
+
+</Since>
+
+<Since version="1.2.0">
 
 ## empty-body
 
@@ -626,6 +773,10 @@ methods, overload declarations, and `if TYPE_CHECKING` blocks.
 ```python
 def f() -> int: ...  # error: empty body
 ```
+
+</Since>
+
+<Since version="1.1.0">
 
 ## explicit-any
 
@@ -644,17 +795,17 @@ def f(x: object) -> object:
     return x
 ```
 
+</Since>
+
+<Since version="1.5.0">
+
 ## explicit-any-use
 
 Default severity: `ignore`
 
 A value's type is an explicit `Any`, which allows arbitrary operations on it without any checking. The `Any` usually comes from an annotation, either here or in a library: a parameter annotated `Any`, or a function like `json.loads` that returns `Any`.
 
-Uses are reported at the same kinds of places as the unknown-type checks: variables, arguments, attribute accesses, class attributes, and values returned from functions without a return annotation and from lambdas. Like basedpyright's `reportAny`, every such place is reported, including each attribute in a chain.
-
-A loop, unpacking, `with` or comprehension target is reported at its name, like [unknown-variable-type](#unknown-variable-type). [unknown-from-error](#unknown-from-error) reports such targets at the value instead, because it is reported only where the unknown type arises.
-
-The annotation itself is reported as [explicit-any](#explicit-any). Returning an explicit `Any` from a function whose return annotation is concrete is reported as [no-any-return-explicit](#no-any-return-explicit). A return annotation of `Any` is not reported, because it already tells the reader that the value is unchecked, and neither is `object`, which forces the caller to narrow before use. A union with an `Any` member, such as `int | Any`, is not reported as [no-any-return-explicit](#no-any-return-explicit), following mypy. Its other members still go unchecked, so the returned value is reported here, as in a function without a return annotation.
+The annotation itself is reported as [explicit-any](#explicit-any).
 
 ```python
 import json
@@ -673,6 +824,10 @@ config = json.loads(open("config.json").read())  # the type of `config` is an ex
 def handle_typed(event: Event) -> None:
     name = event.name
 ```
+
+</Since>
+
+<Since version="1.5.0">
 
 ## fallback-search-path-relative-import
 
@@ -695,6 +850,27 @@ import helper  # fallback-search-path-relative-import
 from . import helper
 # or: import pkg.helper
 ```
+
+</Since>
+
+<Since version="1.6.0">
+
+## ignore-without-code
+
+Default severity: `ignore`
+
+A `# pyrefly: ignore` comment suppresses any error on its line without naming the specific error code(s) it silences. This rule is off by default; enable it to require every Pyrefly suppression to be explicit, so a blanket ignore can't silently hide a new, unrelated error introduced later. Only `# pyrefly: ignore` comments are checked, since Pyrefly only honors error codes for its own tool.
+
+```python
+def f() -> int:
+    return "oops"  # pyrefly: ignore  # ignore-without-code
+
+# Fix: name the error code being suppressed.
+def g() -> int:
+    return "oops"  # pyrefly: ignore[bad-return]
+```
+
+</Since>
 
 ## implicit-abstract-class
 
@@ -777,6 +953,8 @@ x: list[int] = []
 x = [1, 2, 3]
 ```
 
+<Since version="1.2.0">
+
 ## implicit-any-lambda
 
 Default severity: `ignore`
@@ -791,6 +969,8 @@ f = lambda x: x  # error: implicit-any-lambda
 from typing import Callable
 g: Callable[[int], int] = lambda x: x  # OK: `x` is inferred as `int` from context
 ```
+
+</Since>
 
 ## implicit-any-parameter
 
@@ -824,6 +1004,8 @@ def f(xs: list[int]) -> tuple[int, ...]:
     return tuple(xs)
 ```
 
+<Since version="1.2.0">
+
 ## implicit-bool
 
 Default severity: `ignore`
@@ -845,6 +1027,8 @@ if temperature is None:
     raise RuntimeError("Temperature sensor unavailable")
 ```
 
+</Since>
+
 ## implicit-import
 
 Default severity: `warn`
@@ -865,6 +1049,8 @@ import urllib.request
 urllib.request.urlopen(...)
 
 ```
+
+<Since version="1.2.0">
 
 ## implicit-reexport
 
@@ -894,6 +1080,8 @@ from bar import a  # error: `a` is not exported from module `bar`
 from foo import a as a  # or add `a` to `__all__`
 ```
 
+</Since>
+
 ## implicitly-defined-attribute
 
 Default severity: `ignore`
@@ -911,21 +1099,77 @@ class C:
         self.y = 0  # error, `y` may be undefined if `f` does not execute
 ```
 
+<Since version="1.6.0">
+
+## import-cycle
+
+Default severity: `ignore`
+
+A module imports itself through a chain of other first-party modules. For each
+group of modules that import each other, Pyrefly reports one shortest cycle, at
+an import in the module of the group whose name sorts first. Every import
+statement counts, including imports inside functions and under
+`if TYPE_CHECKING:`, and importing `a.b` also imports the package `a`. Imports
+of stub files and installed packages are not followed. Which imports count
+matches basedpyright's `reportImportCycles`, which can report several cycles
+for the same group.
+
+```python
+# a.py
+from b import g  # import-cycle: Import cycle: `a` -> `b` -> `a`
+
+def f() -> None: ...
+
+# b.py
+from a import f
+
+def g() -> None: ...
+```
+
+</Since>
+
+<Since version="1.5.0">
+
+## inactive-code
+
+Default severity: `hint`
+
+A block of code that is inactive in the current type-checking configuration. Pyrefly does not check
+inactive code, and the IDE greys it out.
+
+Before 1.5.0, this was an IDE-only diagnostic named `unreachable-code`, which could not be
+configured.
+
+```python
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+else:
+    Sequence = list  # inactive-code: This code is inactive for the current type-checking configuration
+```
+
+</Since>
+
+<Since version="1.1.0">
+
 ## incompatible-comparison
 
 Default severity: `ignore`
 
 This error is raised when Pyrefly can prove that an equality (`==`) or inequality
 (`!=`) comparison is made between incompatible built-in types (for example, `int`
-versus `str`). This check is currently limited to a small allowlist: numeric
-types (including `decimal.Decimal`), bytes-like types, set-like types, and `str`.
-It does not analyze unions, `None`, or user-defined classes.
+versus `str`).
 
 ```python
 x: int = 1
 y: str = ""
 if x == y: ...  # Comparison `==` between incompatible types `int` and `str` [incompatible-comparison]
 ```
+
+</Since>
+
+<Since version="1.4.0">
 
 ## incompatible-overload-argument
 
@@ -948,10 +1192,33 @@ def project[S](func: Callable[[S], S], y: S) -> Callable[[], S]:
 project(f, 1)  # Overload type was not compatible with solved type variables: S = int
 ```
 
+</Since>
+
+<Since deprecated="1.4.0">
+
 ## incompatible-overload-residual
 
 Deprecated: this error code has been renamed to [incompatible-overload-argument](#incompatible-overload-argument).
 The old name is still accepted in suppression comments and configuration for backwards compatibility.
+
+</Since>
+
+<Since version="1.6.0">
+
+## inconsistent-constructor
+
+`__new__` and `__init__` have no common argument list. This check detects incompatible
+argument counts and required keyword-only names; parameter types are not compared.
+
+```python
+from typing import Self
+
+class C:
+    def __new__(cls, value: int) -> Self: ...
+    def __init__(self) -> None: ...  # error: no common argument list
+```
+
+</Since>
 
 ## inconsistent-inheritance
 
@@ -999,15 +1266,55 @@ def f(x: bool = False) -> int | None:
     return 0 if x else None
 ```
 
+<Since version="1.6.0">
+
+## ineffective-final
+
+Default severity: `warn`
+
+`final` was called directly on a class. Only `@final` used as a decorator marks a class as
+final, so subclasses of the result are not reported.
+
+```python
+from typing import final
+MyClass = final(type("MyClass", (), {}))  # error, calling `final` on a class has no effect
+```
+
+</Since>
+
+<Since version="1.5.0">
+
+## instance-var-assign
+
+Default severity: `ignore`
+
+Assigning to an instance variable via the class object — e.g. `C.instance_var = ...`
+where the class body declares `instance_var: int` without `ClassVar` — misuses the
+declaration: instance variables should be assigned on instances. Pyrefly flags such
+assignments when this kind is enabled (it is on in strict mode).
+
+```python
+class C:
+    instance_var: int
+C.instance_var = 3  # Cannot set instance variable `instance_var` from the class [instance-var-assign]
+```
+
+Unannotated assignments and `ClassVar` declarations are class variables and may be
+assigned via the class.
+
+</Since>
+
 ## internal-error
 
-Ideally you'll never see this one. If you do, please consider [filing a bug](https://github.com/facebook/pyrefly/issues).
+Ideally you'll never see this one. If you do, please consider [filing a bug](https://github.com/pyrefly-org/pyrefly/issues).
+
+<Since version="1.2.0">
 
 ## invalid-abstract-method
 
 Default severity: `ignore`
 
-Pyrefly emits this error when a class that is not abstract (does not inherit from `abc.ABC`, use `abc.ABCMeta`, have any transitive abstract base, or define a `Protocol` or `NewType`) defines a method decorated with `@abstractmethod`. Such a class is directly instantiable at runtime, yet contains an unimplemented method — a likely programming mistake.
+Pyrefly emits this error when a class that is not abstract defines a method decorated with `@abstractmethod`. Such a class is directly instantiable at runtime, yet contains an unimplemented method — a likely programming mistake.
 
 ```python
 from abc import abstractmethod
@@ -1018,6 +1325,8 @@ class Foo:
 ```
 
 To fix the issue, either inherit from `abc.ABC` to make the class abstract, define a `Protocol` if the class is an interface, or remove the `@abstractmethod` decorator and provide a concrete implementation.
+
+</Since>
 
 ## invalid-annotation
 
@@ -1055,22 +1364,18 @@ if isinstance(1, UserId):
   ...
 ```
 
+<Since version="1.2.0">
+
 ## invalid-cast
 
 Default severity: `ignore`
 
 This warning is raised when `typing.cast` or `typing_extensions.cast` converts
-between types that Pyrefly can prove have disjoint runtime classes. The check
-applies to class instances and objects, literals, `None`, tuples, `TypedDict`,
-and unions containing only supported types. Literals and structural containers
-are compared using their nominal runtime classes. This means that a
-`TypedDict` overlaps with `dict`, and tuple element types do not by themselves
-make two tuples disjoint. Generic arguments similarly do not make two class
-instances disjoint, so casting `list[int]` to `list[str]` does not produce this
-warning. Type variables, protocols, `Never`, callables, and other types without
-a sufficiently precise nominal runtime class are not reported. Two open nominal
-classes are not considered disjoint unless their disjoint-base representatives
-conflict, because a multiple-inheritance subclass could satisfy both.
+between types that Pyrefly can prove have disjoint runtime classes. Generic
+arguments do not make two class instances disjoint, so casting `list[int]` to
+`list[str]` does not produce this warning. Two open nominal classes are not
+considered disjoint unless their disjoint-base representatives conflict, because
+a multiple-inheritance subclass could satisfy both.
 
 ```python
 from typing import cast
@@ -1078,6 +1383,8 @@ from typing import cast
 x: int = 1
 cast(str, x)  # Cast from `int` to `str` is invalid because the types are disjoint [invalid-cast]
 ```
+
+</Since>
 
 ## invalid-decorator
 
@@ -1097,6 +1404,42 @@ Decorator misuse that violates the typing spec — for example, `@dataclass` on 
 `@runtime_checkable` on a non-`Protocol` class, or `@disjoint_base` on a
 function — is reported under `bad-class-definition` or
 `bad-function-definition` instead, both of which default to `error`.
+
+<Since version="1.5.0">
+
+## invalid-format-spec
+
+Default severity: `ignore`
+
+An f-string format specification is incompatible with the value's static type or
+with the known builtin formatting rules. This optional check validates literal,
+nonempty specifications, including unsupported formatting, incompatible presentation
+types, invalid flags, and unrecognized specifications.
+
+```python
+f"{None:>10}"  # invalid-format-spec, if enabled
+f"{'text':.2f}"  # invalid-format-spec, if enabled
+f"{1:.2d}"  # invalid-format-spec, if enabled
+```
+
+</Since>
+
+<Since version="1.6.0">
+
+## invalid-ignore-comment
+
+Default severity: `warn`
+
+Malformed ignore comments are flagged without changing their lenient suppression effects: misspelled tool directives (`# pyrefly: ignoree`), unterminated lists (`# pyrefly: ignore[bad-code`), and empty lists (`# pyrefly: ignore[]`). Identifier extensions in `# type: <identifier>` can be ordinary type comments, so they are not flagged as typos.
+
+```python
+x: int = "oops"  # pyrefly: ignoree  # invalid-ignore-comment: did you mean `ignore`?
+
+# Fix: use a valid directive.
+y: int = "oops"  # pyrefly: ignore[bad-assignment]
+```
+
+</Since>
 
 ## invalid-inheritance
 
@@ -1200,6 +1543,8 @@ class TD(TypedDict):
     x: Optional[Self]  # error: `Self` is not allowed in a `TypedDict`
 ```
 
+<Since version="1.1.0">
+
 ## invalid-sentinel
 
 An error caused by incorrect definition of a Sentinel. A few examples:
@@ -1214,6 +1559,8 @@ A = Sentinel(my_str)
 # Invalid arguments passed to sentinel constructor
 MISSING = Sentinel("MISSING", non_existent="")
 ```
+
+</Since>
 
 ## invalid-super-call
 
@@ -1257,6 +1604,8 @@ x = 2
 Bad: TypeAlias = x
 ```
 
+<Since version="1.2.0">
+
 ## invalid-type-checking-constant
 
 A module-level `TYPE_CHECKING` constant that is not typed as `bool`. Type checkers treat
@@ -1266,6 +1615,8 @@ A module-level `TYPE_CHECKING` constant that is not typed as `bool`. Type checke
 ```python
 TYPE_CHECKING: str = ""  # error: not a bool
 ```
+
+</Since>
 
 ## invalid-type-var
 
@@ -1327,6 +1678,25 @@ class BadContravariant(Generic[T_contra]):
     def get_value(self) -> T_contra: ...
 ```
 
+<Since version="1.6.0">
+
+## invalid-variance-data-field
+
+Default severity: `warn`
+
+A class's data fields make its declared variance invalid when the bases and methods alone would not.
+
+```python
+from typing import Generic, TypeVar
+
+T = TypeVar("T", covariant=True)
+
+class Box(Generic[T]):
+    value: T  # invalid-variance-data-field
+```
+
+</Since>
+
 ## invalid-yield
 
 This error arises when `yield` is used in a way that is not allowed. For example:
@@ -1341,6 +1711,8 @@ def bad_yield_from() -> Generator[int, None, None]:
   # `yield from` can only be used with iterables.
   yield from 1
 ```
+
+<Since version="1.4.0">
 
 ## method-assign
 
@@ -1359,6 +1731,10 @@ def replacement(self: Service) -> None: ...
 Service.run = replacement  # method-assign
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## misplaced-ignore
 
 Default severity: `warn`
@@ -1375,6 +1751,8 @@ import os
 # pyrefly: ignore-errors  # inert here — flagged as misplaced-ignore
 x: int = "not an int"  # this error is still reported
 ```
+
+</Since>
 
 ## missing-argument
 
@@ -1401,6 +1779,8 @@ os.jongleur()  # missing-attribute
 
 Note that objects with type `Any` will never raise this error.
 
+<Since version="1.3.0">
+
 ## missing-attribute-patch-target
 
 Default severity: `warn`
@@ -1414,6 +1794,8 @@ def f(): ...
 ```
 
 This is a sub-kind of [missing-attribute](#missing-attribute): suppressing `missing-attribute` also suppresses this error.
+
+</Since>
 
 ## missing-import
 
@@ -1449,28 +1831,11 @@ A method overrides a parent class method but does not have the `@override` decor
 This error supports strict override enforcement as specified in the [typing spec](https://typing.python.org/en/latest/spec/class-compat.html#strict-enforcement-per-project). When enabled, it requires all overriding methods to be explicitly marked with `@typing.override`.
 
 ```python
-from typing import override
-
 class Base:
     def foo(self) -> None: ...
-    def __len__(self) -> int: ...
 
 class Derived(Base):
     def foo(self) -> None: ...  # missing-override-decorator
-
-    def __len__(self) -> int: ...  # missing-override-decorator (inherited from Base, not object)
-
-    def __repr__(self) -> str: ...  # OK (inherited from object)
-
-    @override
-    def foo(self) -> None: ...  # OK
-```
-
-To enable strict override enforcement, set the severity to `error` in your configuration:
-
-```toml
-[tool.pyrefly]
-errors = { missing-override-decorator = "error" }
 ```
 
 ## missing-source
@@ -1480,15 +1845,11 @@ Default severity: `ignore`
 Pyrefly was able to find a stubs package but no corresponding source package. For example, this can
 happen if you install the `types-requests` package but forget to install `requests`.
 
-This error is not reported for imports that never run: imports in stub files (`.pyi`) and imports
-inside `if TYPE_CHECKING:` blocks.
-
 ## missing-source-for-stubs
 
 Pyrefly has bundled stubs for a package, but no corresponding source package was found.
 
-Like `missing-source`, this error is not reported for imports in stub files (`.pyi`) or inside
-`if TYPE_CHECKING:` blocks.
+<Since version="1.2.0">
 
 ## missing-super-call
 
@@ -1506,12 +1867,7 @@ class Child(Base):
         pass
 ```
 
-To enable this check, set the severity to `error` in your configuration:
-
-```toml
-[tool.pyrefly]
-errors = { missing-super-call = "error" }
-```
+</Since>
 
 ## name-mismatch
 
@@ -1542,6 +1898,8 @@ class Ex:
 del Ex.meaning  # no-access
 ```
 
+<Since version="1.2.0">
+
 ## no-any-return
 
 Default severity: `ignore`
@@ -1551,6 +1909,10 @@ Umbrella error code for cases where a returned expression is `Any` in a function
 Concrete diagnostics are emitted under one of the more specific sub-kinds:
 - [`no-any-return-explicit`](#no-any-return-explicit)
 - [`no-any-return-implicit`](#no-any-return-implicit)
+
+</Since>
+
+<Since version="1.2.0">
 
 ## no-any-return-explicit
 
@@ -1574,6 +1936,10 @@ def get_typed_port(config: dict[str, object]) -> int:
     raise ValueError("port must be an int")
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## no-any-return-implicit
 
 Default severity: `ignore`
@@ -1593,6 +1959,8 @@ def get_typed_port(config: dict[str, object]) -> int:
         return port
     raise ValueError("port must be an int")
 ```
+
+</Since>
 
 ## no-matching-overload
 
@@ -1627,36 +1995,14 @@ def f(): return g()
 def g(): return [f()]
 ```
 Here, return-type inference for `f` depends on the return type of `g`, and vice versa
-so we get a cycle. Similarly, in
-```
-x = 1
-while some_condition():
-  x = [x]
-```
-the type of `x` at the end of the loop body depends on the type of `x` at the beginning,
-and this forms a cycle (and in this case the type doesn't converge to any closed form;
-the true type is a recursive type but Pyrefly will not infer an anonymous recursive type).
+so we get a cycle.
 
-Many more cycles are possible, sometimes involving harder-to-visualize problems like
-classes whose type parameters have constraints that are recursive, or class fields
-whose inferred types depend on one another.
-
-Pyrefly will attempt to resolve all such recursion using a *fixpoint*, where we
-repeatedly analyze the related entities in type inference. But because the results
-do not always converge (like `x = [x]` above), we have to limit the number of
-iterations, which means sometimes we cannot ensure that the inferred result
-is correct.
-
-In these cases, Pyrefly will produce a `non-convergent-recursion` error that
-warns you our fixpoint did not converge, and tells you the result we inferred
-based on the last iteration. In some cases, the error message will recommend
-that by adding more annotations you may be able to help Pyrefly determine the
-correct type.
-
-If you're filing a bug report for this error, set the environment variable
-`PYREFLY_FIXPOINT_DETAILS=1` when running Pyrefly and include additional
-diagnostic information in the issue that will help the Pyrefly team root cause
-the non-convergence.
+Pyrefly resolves such cycles by repeatedly analyzing the entities involved, up to a
+limited number of iterations. If the inferred types still have not converged, Pyrefly
+reports a `non-convergent-recursion` error and uses the result of the last iteration.
+Adding annotations can break the cycle. If you're filing a bug report for this error,
+set the environment variable `PYREFLY_FIXPOINT_DETAILS=1` and include the extra
+diagnostic information in the issue.
 
 ## non-exhaustive-match
 
@@ -1682,6 +2028,8 @@ def describe(color: Color) -> str:
       return "danger"
 ```
 
+<Since version="1.3.0">
+
 ## non-exhaustive-match-open-type
 
 Default severity: `ignore`
@@ -1691,6 +2039,8 @@ subject type such as `int`, `str`, or `object` is non-exhaustive.
 
 This is a sub-kind of [non-exhaustive-match](#non-exhaustive-match), so
 configuring or suppressing the parent kind also applies to this diagnostic.
+
+</Since>
 
 ## not-a-type
 
@@ -1728,9 +2078,7 @@ function `async` or finding an existing `async` function to use instead.
 
 ## not-callable
 
-A straightforward error: something that is not a function was used as if it were a function.
-
-One interesting place this error may occur is with decorators:
+A value that is not callable is called or used as a decorator.
 
 ```python
 x = 1
@@ -1819,6 +2167,8 @@ class OpenTypedDict(TypedDict, closed=True): ...
 Note: In Python versions before 3.15, import `TypedDict` from `typing_extensions` rather than
 `typing` to use the `closed` feature.
 
+<Since version="1.5.0">
+
 ## ordered-dataclass-inheritance
 
 Default severity: `warn`
@@ -1828,14 +2178,10 @@ definition is valid Python, but mixed comparisons between parent and subclass in
 `TypeError` at runtime because the generated ordering methods only compare instances of the exact
 same class.
 
-The warning is also reported when the ordering methods are inherited through intermediate classes,
-such as a plain subclass or a dataclass without `order=True`, and the message names the dataclass
-that generates them. It is not reported when every mixed comparison reaches a user-defined
+It is not reported when every mixed comparison reaches a user-defined
 `__lt__`, `__le__`, `__gt__`, or `__ge__` instead, for example when the subclass, or a mixin listed
 before the dataclass, defines all four. Overriding only some of them is not enough, because the
-remaining generated methods still reject instances of the other class. The warning is also not
-reported if a class created through some other `dataclass_transform` library generates ordering
-methods first, because Pyrefly does not know how those methods compare instances.
+remaining generated methods still reject instances of the other class.
 
 ```python
 from dataclasses import dataclass
@@ -1850,9 +2196,31 @@ class Child(Parent):  # ordered-dataclass-inheritance
 Child(1) < Parent(2)  # TypeError
 ```
 
+</Since>
+
 ## parse-error
 
 An error related to parsing or syntax. This covers a variety of cases, such as function calls with duplicate keyword args, some poorly defined functions, and so on.
+
+<Since version="1.6.0">
+
+## partially-any-return
+
+Default severity: `ignore`
+
+The returned type contains a nested `Any`, such as `list[Any]`, so it is not fully checked against the declared return type. This error is reported only when the declared return type contains no `Any`. A top-level `Any`, alone or in a union such as `bytes | Any`, is reported by [`no-any-return`](#no-any-return) instead.
+
+```python
+import sqlite3
+
+def usernames(db: sqlite3.Connection) -> list[str]:
+    # partially-any-return: Returned type `list[Any]` contains `Any`, so it is not fully checked against declared return type `list[str]`
+    return db.execute("SELECT username FROM users").fetchall()
+```
+
+</Since>
+
+<Since version="1.5.0">
 
 ## partially-unknown-type
 
@@ -1867,41 +2235,65 @@ def untyped(p):  # the parameter is an implicit `Any`
 v = [untyped(1)]  # `v` has type `list[Unknown]`: partially unknown
 ```
 
+</Since>
+
+<Since version="1.5.0">
+
 ## possibly-uninitialized-attribute
 
 Default severity: `ignore`
 
 The `strict` preset enables this check as an error.
 
-Pyrefly checks whether each value assigned in a class body exists when that body
-completes. Every completing path must assign the attribute. A path that raises or
-ends in a `Never` or `NoReturn` call does not require an assignment.
+Pyrefly reports an attribute that the class body or an initialization method assigns on some paths but not others, so an instance may be created without it.
 
 ```python
 class C:
     if enabled():
-        value = 1  # possibly-uninitialized-attribute
+        flag = True  # possibly-uninitialized-attribute
+
+    def __init__(self, value: int | None) -> None:
+        if value is not None:
+            self.value = value  # possibly-uninitialized-attribute
 ```
 
-Pyrefly reports the error at the definition, even if the attribute is never read.
-A later `hasattr` guard does not suppress it. An assignment in `__init__` does not
-initialize a class attribute. Inherited attributes, conditional method definitions,
-and stub (`.pyi`) files are exempt.
+Every path that completes normally must assign the attribute, including one that ends in an early `return`.
+A path that raises, or ends in a call to a `Never` or `NoReturn` function, does not need to.
 
-To disable this check while retaining other strict checks, use:
+A bare class-body annotation is checked against the methods that assign it.
+If no initialization method assigns it, [`uninitialized-instance-variable`](#uninitialized-instance-variable) reports it instead.
 
-```toml
-preset = "strict"
+</Since>
 
-[errors]
-possibly-uninitialized-attribute = "ignore"
+<Since version="1.6.0">
+
+## possibly-unsolved-type-var
+
+Default severity: `warn`
+
+In a stub, or any function whose body is `...` (such as an overload), a `...` default does not
+give the parameter a value. If only such parameters mention a type variable in the return type, a
+call that omits them leaves the type variable unsolved, and the call returns `Unknown`. Type
+variables with defaults are not reported.
+
+```python
+def first[T](items: list[T] = ...) -> T: ...  # possibly-unsolved-type-var
+
+first()  # Unknown
 ```
 
-This setting does not disable [`missing-attribute`](#missing-attribute).
+To fix it, add an overload for calls that omit the argument, or give the type variable a default.
+
+This is a sub-kind of [invalid-type-var](#invalid-type-var): suppressing `invalid-type-var` also suppresses this error.
+
+</Since>
+
+<Since version="1.1.0">
 
 ## potential-bad-keyword-argument
 
 Default severity: `ignore`
+(`error` before 1.4.0)
 
 A potential conflict between an explicit keyword argument and a NotRequired TypedDict field. The field may be absent at runtime, so the conflict is not guaranteed. This is a separate error code from `bad-keyword-argument` to allow users to opt-in to this stricter check.
 
@@ -1918,12 +2310,39 @@ opts: Options = {}
 f(name="test", **opts)  # E: Multiple values for argument `name`
 ```
 
+</Since>
+
+<Since version="1.6.0">
+
+## property-type-mismatch
+
+Default severity: `ignore`
+
+The `strict` preset enables this check as an error.
+
+Pyrefly reports a property setter whose value type cannot overlap the getter's return type.
+Such a property is type safe, but reading it back never returns a value of the type that was assigned, which is usually a mistake.
+A setter that accepts a wider or narrower type than the getter returns is not reported.
+
+```python
+class Config:
+    @property
+    def port(self) -> int: ...
+
+    @port.setter
+    def port(self, value: str) -> None: ...  # property-type-mismatch
+```
+
+</Since>
+
+<Since version="1.5.0">
+
 ## protected-access
 
 Default severity: `ignore`
 
-The `protected-access` error is reported when a protected class member, whose name starts with a
-single underscore, is accessed from outside its defining class or a subclass.
+The `protected-access` error checks protected class members outside their class hierarchy
+and private module names that are not exported in `__all__`.
 
 ```python
 class Service:
@@ -1932,10 +2351,9 @@ class Service:
 Service()._reset()  # protected-access
 ```
 
-Protected member access is allowed within the defining class and its subclasses, including nested
-class and function scopes. Members defined in stub files and the public underscore-prefixed
-NamedTuple APIs are exempt. Double-underscore private attributes are checked separately under
-[`no-access`](#no-access).
+Double-underscore private class attributes are checked separately under [`no-access`](#no-access).
+
+</Since>
 
 ## protocol-implicitly-defined-attribute
 
@@ -1953,6 +2371,8 @@ class Template(Protocol):
         self.temp: list[int] = []  # protocol-implicitly-defined-attribute
 ```
 
+<Since version="1.1.0">
+
 ## pytorch-efficiency-lint-cuda-call
 
 Default severity: `ignore`
@@ -1969,11 +2389,15 @@ def f(x: torch.Tensor) -> None:
     # Fix: y = x.to(device)
 ```
 
+</Since>
+
+<Since version="1.1.0">
+
 ## pytorch-efficiency-lint-item-call
 
 Default severity: `ignore`
 
-Calling `.item()` on a `torch.Tensor` forces GPU-to-CPU synchronization, blocking the training loop until all pending GPU operations complete. This can reduce GPU utilization from over 90% to under 50%. Prefer `tensor[0]` for scalar tensors, accumulate values on the GPU with `torch.sum()`, or defer `.item()` to outside the training loop.
+Calling `.item()` on a `torch.Tensor` forces GPU-to-CPU synchronization, blocking the training loop until all pending GPU operations complete. Prefer `tensor[0]` for scalar tensors, accumulate values on the GPU with `torch.sum()`, or defer `.item()` to outside the training loop.
 
 This is a sub-kind of [pytorch-efficiency-lints](#pytorch-efficiency-lints): enabling `pytorch-efficiency-lints` also enables this error.
 
@@ -1983,6 +2407,10 @@ import torch
 def f(x: torch.Tensor) -> None:
     v = x.item()  # pytorch-efficiency-lint-item-call
 ```
+
+</Since>
+
+<Since version="1.1.0">
 
 ## pytorch-efficiency-lint-print-tensor
 
@@ -2000,6 +2428,10 @@ def f(x: torch.Tensor) -> None:
     # Fix: print(x.shape) or print(x.dtype)
 ```
 
+</Since>
+
+<Since version="1.1.0">
+
 ## pytorch-efficiency-lint-redundant-to-call
 
 Default severity: `ignore`
@@ -2016,6 +2448,10 @@ x = torch.zeros(3, 4).to(device)  # pytorch-efficiency-lint-redundant-to-call
 # Fix: x = torch.zeros(3, 4, device=device)
 ```
 
+</Since>
+
+<Since version="1.3.0">
+
 ## pytorch-efficiency-lints
 
 Default severity: `ignore`
@@ -2028,6 +2464,8 @@ All concrete diagnostics are emitted under one of the more specific sub-kinds:
 - [`pytorch-efficiency-lint-item-call`](#pytorch-efficiency-lint-item-call)
 - [`pytorch-efficiency-lint-print-tensor`](#pytorch-efficiency-lint-print-tensor)
 - [`pytorch-efficiency-lint-redundant-to-call`](#pytorch-efficiency-lint-redundant-to-call)
+
+</Since>
 
 ## read-only
 
@@ -2072,13 +2510,11 @@ obj: object = "hello"
 s = typing.cast(str, obj)  # No warning - this is a valid cast
 ```
 
-The redundant cast warning helps identify unnecessary type casts that don't provide any additional type safety benefits.
-
 ## redundant-condition
 
 Default severity: `warn`
 
-This error is used to indicate a type that's equivalent to True or False is used as a boolean condition (e.g. an uncalled function)
+This warning flags predictably true or false conditions (e.g. an uncalled function) and nonempty tuple assertions.
 
 ```python
 def f() -> bool:
@@ -2092,6 +2528,26 @@ if "abc":
   ...
 ```
 
+<Since version="1.6.0">
+
+## redundant-type-check
+
+Default severity: `ignore`
+
+This warning flags `isinstance` and `issubclass` conditions whose result is determined by the inferred types. Only named callees and values, with named classes or flat tuples of class names, are checked. Gradual types, protocols and custom metaclasses represented in typing metadata, and numeric promotion are excluded; direct assertions are exempt.
+
+Intentional runtime validation can be redundant under annotations. Enable this warning with `pyrefly check --warn=redundant-type-check example.py`; its severity is independent of `redundant-condition`.
+
+```python
+def check(value: int) -> None:
+    if isinstance(value, int):  # redundant-type-check
+        print(value)
+```
+
+</Since>
+
+<Since version="1.3.0">
+
 ## regex
 
 This error is raised when Pyrefly can statically detect an invalid regular expression pattern.
@@ -2102,6 +2558,8 @@ import re
 re.compile("(")  # missing ), unterminated subpattern [regex]
 ```
 
+</Since>
+
 ## reveal-type
 
 Default severity: `info`
@@ -2109,6 +2567,18 @@ Default severity: `info`
 Pyrefly uses this diagnostic to communicate the output of the [`reveal_type`](https://typing.python.org/en/latest/spec/directives.html#reveal-type) function.
 
 `reveal_type` is a *directive* — it is always shown in CLI output regardless of the [`min-severity`](../configuration#min-severity) threshold, and is never subject to suppression or baseline exclusion. To hide it, set `reveal-type = "ignore"` in the [`errors`](../configuration#errors) table.
+
+Pass `--reveal-type-qualified-names` to display revealed types with their fully qualified names. Builtins are not qualified.
+
+```python
+import numpy as np
+
+reveal_type(np.timedelta64(1, "D"))
+# default:  timedelta64[timedelta]
+# with --reveal-type-qualified-names:  numpy.timedelta64[datetime.timedelta]
+```
+
+<Since version="1.1.0">
 
 ## string-as-iterable
 
@@ -2126,6 +2596,8 @@ def takes_items(xs: Iterable[str]) -> None:
 
 takes_items("hello")  # Passing `str` treats it as an iterable of characters
 ```
+
+</Since>
 
 ## unannotated-attribute
 
@@ -2154,11 +2626,39 @@ class MyProto(Protocol):
     x: int | None = None
 ```
 
+<Since version="1.6.0">
+
+## unannotated-public-return
+
+Default severity: `ignore`
+
+A public function is missing a return annotation. Here, public means a name without a leading underscore (or a dunder name), with only public classes as enclosing scopes. Functions nested inside functions are excluded. This is a name-based check: it does not follow `__all__`, re-exports, or module visibility. As with [unannotated-return](#unannotated-return), `__init__` methods and `@no_type_check` functions are exempt.
+
+To require return annotations only on public functions:
+
+```toml
+[errors]
+unannotated-return = "ignore"
+unannotated-public-return = "error"
+```
+
+```python
+def calculate_sum(x: int, y: int):  # error: missing a return annotation
+    return x + y
+
+def _helper():  # private: return type is inferred
+    return 1
+```
+
+This is a sub-kind of `unannotated-return`: it inherits that code's configured severity unless overridden explicitly. Suppressing `unannotated-return` also suppresses this code.
+
+</Since>
+
 ## unannotated-return
 
 Default severity: `ignore`
 
-This error is raised when a function is missing a return type annotation. This helps enforce fully-typed codebases by ensuring all functions declare their return types explicitly. To fix it, add a return type annotation to the function.
+This error is raised when a function is missing a return type annotation. This helps enforce fully-typed codebases by ensuring all functions declare their return types explicitly. Public functions are reported under the [unannotated-public-return](#unannotated-public-return) sub-kind. To fix it, add a return type annotation to the function.
 
 ```python
 def calculate_sum(x: int, y: int):  # error: `calculate_sum` is missing a return annotation
@@ -2193,6 +2693,23 @@ def two_args(a: int, b: int) -> int:
 two_args(a=1, b=2, c=3)
 ```
 
+<Since version="1.5.0">
+
+## unexpected-never
+
+Default severity: `warn`
+
+Pyrefly emits this warning when a function can never return, contrary to its
+annotation.
+
+```python
+def f() -> int:  # Function declared to return `int` but can never return [unexpected-never]
+    while True:
+        pass
+```
+
+</Since>
+
 ## unexpected-positional-argument
 
 A positional argument was passed for a keyword-only parameter.
@@ -2204,6 +2721,22 @@ def takes_kwonly(*, x: int) -> int:
 takes_kwonly(1)  # should be `takes_kwonly(x=1)`!
 ```
 
+<Since version="1.6.0">
+
+## unhashable
+
+Default severity: `warn`
+
+A set element or dictionary key has a type that is not hashable, so building the
+set or dictionary raises `TypeError` at runtime.
+
+```python
+{[1, 2]}  # unhashable
+{[1, 2]: "a"}  # unhashable
+```
+
+</Since>
+
 ## unimported-directive
 
 Using a [type checker directive](https://typing.python.org/en/latest/spec/directives.html#type-checker-directives) without importing it from `typing` first will result in a runtime error.
@@ -2213,11 +2746,13 @@ reveal_type(1)  # error
 assert_type(1, int)  # error
 ```
 
+<Since version="1.4.0">
+
 ## uninitialized-instance-variable
 
 Default severity: `ignore`
 
-An instance attribute is declared with a type annotation in the class body but is never assigned a value there or in a recognized method such as `__init__`, so reading it raises `AttributeError` at runtime. Enable this check to require that annotated instance attributes are initialized. This mirrors pyright's `reportUninitializedInstanceVariable`. `ClassVar` and `Final` members, `NamedTuple` and `Protocol` classes, and dataclasses whose synthesized `__init__` initializes their fields are not reported. A plain `@dataclass(init=False)` synthesizes no `__init__`, so its annotation-only fields are reported — a case pyright misses.
+An instance attribute is declared with a type annotation in the class body but is never assigned a value there or in a recognized method such as `__init__`, so reading it raises `AttributeError` at runtime. Enable this check to require that annotated instance attributes are initialized. This mirrors pyright's `reportUninitializedInstanceVariable`.
 
 ```python
 class C:
@@ -2226,6 +2761,10 @@ class C:
     def __init__(self) -> None:
         pass
 ```
+
+</Since>
+
+<Since version="1.2.0">
 
 ## unknown-argument-type
 
@@ -2242,11 +2781,15 @@ def f(n: int) -> None: ...
 f(untyped(1))  # the argument's type is unknown [unknown-argument-type]
 ```
 
+</Since>
+
+<Since version="1.4.0">
+
 ## unknown-attribute-access
 
 Default severity: `ignore`
 
-An attribute is accessed whose type is an implicit `Any` (unknown), so uses of the result are not checked. This mirrors pyright's `reportUnknownMemberType` for member accesses. Every such access is reported, including accesses on a value that is itself unknown, so a chain like `obj.a.b` on an unannotated parameter reports both `a` and `b`. Accesses on an explicit `Any` are treated as intentional and are not reported.
+An attribute is accessed whose type is an implicit `Any` (unknown), so uses of the result are not checked. This mirrors pyright's `reportUnknownMemberType` for member accesses. Accesses on an explicit `Any` are treated as intentional and are not reported.
 
 Compare this with [unknown-attribute-type](#unknown-attribute-type), which is reported where an unannotated attribute is assigned a value of unknown type.
 
@@ -2263,11 +2806,15 @@ def use(c: C, obj) -> None:
     obj.attr.deeper  # both `attr` and `deeper` are unknown [unknown-attribute-access]
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## unknown-attribute-type
 
 Default severity: `ignore`
 
-An unannotated attribute is assigned a value whose type is unknown, so the attribute is inferred as `Any`. This includes class attributes bound in the class body by unpacking, a `for` loop, or `with ... as`. Add an explicit attribute annotation or fix the right-hand side so Pyrefly can infer a concrete type.
+An unannotated attribute is assigned a value whose type is unknown, so the attribute is inferred as `Any`. Add an explicit attribute annotation or fix the right-hand side so Pyrefly can infer a concrete type.
 
 This is not a sub-kind of [implicit-any](#implicit-any): suppressing `implicit-any` does not suppress this error.
 
@@ -2281,6 +2828,10 @@ class C:
         self.y: int = untyped(1)  # downstream users treat `self.y` as `int`
 ```
 
+</Since>
+
+<Since version="1.5.0">
+
 ## unknown-base-class
 
 Default severity: `ignore`
@@ -2289,14 +2840,7 @@ A class whose base class has an implicit `Any` (unknown) type, for example from 
 annotation. Pyrefly can't check attribute accesses on such a class. A bare `type`
 annotation counts as unknown, because it means `type[Any]` with an implicit `Any`.
 
-An explicit `Any` base, such as `class Foo(Any)`, is not reported. Neither is a base
-that comes from an unresolved import or an undefined name, since that error is already
-reported elsewhere. This also applies to modules listed in `ignore-missing-imports` or
-`replace-imports-with-any`.
-
-However, an explicit `Any` becomes an implicit `Any` when it is read. A base that comes
-from a variable annotated as `Any`, or from a function that returns `Any`, is therefore
-still reported. To mark a base as intentionally dynamic, annotate it as `type[Any]`
+To mark a base as intentionally dynamic, annotate it as `type[Any]`
 instead.
 
 ```py
@@ -2306,29 +2850,29 @@ def fn(cls: type):
     class Foo(cls):  # Type of base class is Unknown [unknown-base-class]
         ...
 
-Base: Any = object
-class Bar(Base):  # Type of base class is Unknown [unknown-base-class]
-    ...
-
 DynamicBase: type[Any] = object
 class Baz(DynamicBase):  # OK
     ...
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## unknown-column
 
 Accessing a DataFrame column that does not exist in the inferred schema.
 
+</Since>
+
+
+<Since version="1.5.0">
 
 ## unknown-from-error
 
 Default severity: `ignore`
 
 A value's type is unknown because it comes from an error, such as an unresolved import or an annotation that refers to a name that does not exist. That error is reported once where it happens, and if it is suppressed, for example for a dependency with missing types, nothing else shows that the value is unknown. This kind reports such values at the same kinds of places as the other unknown-type checks: variables, arguments, attribute accesses, class attributes, returned values, and lambdas.
-
-It is not repeated through an expression that only passes the unknown value along. An attribute access on a value that is already unknown, or an access that fails, is not reported; a failed access is skipped even when its own error, such as [missing-attribute](#missing-attribute), is disabled. An expression is also not reported when another error that is shown or suppressed lies within it, because that error is usually the cause or a more precise report of the same unknown value: `takes(undefined_name)` reports only `unknown-name`, and `takes(Config().timeout)` reports only the access to `timeout`. Only errors that can cause an error `Any` are considered: errors whose kind is disabled are not, and neither are soft diagnostics, such as [unknown-argument-type](#unknown-argument-type) and the other kinds ignored by default, or [deprecated](#deprecated). Like the other unknown-type checks and Pyright, each use of a variable whose type is unknown is still reported, such as passing it as an argument or returning it.
-
-For a loop, comprehension, `with`, unpacking or match capture target, the report is placed on the expression the value comes from, so that a root error in that expression explains it. Unpacking into several targets, such as `a, b = untyped_dependency.pair()`, therefore gives one report per target on the same expression.
 
 ```python
 import untyped_dependency  # pyrefly: ignore[missing-import]
@@ -2341,6 +2885,8 @@ def wait(seconds: int) -> None: ...
 wait(Config().timeout)  # the type of attribute `timeout` is unknown because it comes from an error
 handler = untyped_dependency.make_handler()  # the type of attribute `make_handler` is unknown because it comes from an error
 ```
+
+</Since>
 
 ## unknown-name
 
@@ -2356,11 +2902,13 @@ def where() -> None:
   global spoon
 ```
 
+<Since version="1.4.0">
+
 ## unknown-return-type
 
 Default severity: `ignore`
 
-A function without a return annotation, or a lambda, returns a value of unknown type. For a function, or a lambda without an expected type, this makes the inferred return type unknown, so callers get an implicit `Any`. A lambda checked against an expected `Callable` type keeps that type, but the unknown value inside it is unchecked. Annotating the function's parameters or its return type fixes this. A function with a return annotation is covered by [no-any-return-implicit](#no-any-return-implicit) instead, except that a return annotation that is a union with an explicit `Any` member, such as `int | Any`, is reported here.
+A function without a return annotation, or a lambda, returns a value of unknown type. For a function, or a lambda without an expected type, this makes the inferred return type unknown, so callers get an implicit `Any`. Annotating the function's parameters or its return type fixes this. A function with a return annotation is covered by [no-any-return-implicit](#no-any-return-implicit) instead.
 
 ```python
 def get(obj):  # `obj` is unannotated, so `obj.value` is unknown
@@ -2373,13 +2921,15 @@ def get(obj: Config) -> int:
     return obj.value
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## unknown-variable-type
 
 Default severity: `ignore`
 
 A variable assigned a value of unknown type without an explicit annotation is inferred as `Any`, which hides type errors wherever it is used. Adding an annotation gives the variable a concrete type.
-
-This covers plain assignments as well as `for` loop targets, unpacking targets, `with ... as` targets, and comprehension targets. Loop, unpacking, and `with ... as` targets in a class body define class attributes, so they are reported as [unknown-attribute-type](#unknown-attribute-type) instead.
 
 ```python
 def untyped(x):  # unannotated: returns an implicit `Any`
@@ -2393,12 +2943,13 @@ for item in untyped(1):  # the type of `item` is unknown
 a, b = untyped(1)  # the types of `a` and `b` are unknown
 ```
 
+</Since>
+
 ## unnecessary-comparison
 
 Default severity: `warn`
 
-This warning is raised when an identity comparison (`is` or `is not`) is made between
-literals whose comparison result is statically known.
+This warning flags identity or builtin membership comparisons whose result is statically known.
 
 ```python
 def test0() -> None:
@@ -2431,112 +2982,57 @@ def f(x: str) -> None:
     y = str(x)  # unnecessary-type-conversion: `x` is already of type `str`
 ```
 
+<Since version="1.6.0">
+
+## unnecessary-type-var
+
+Default severity: `ignore`
+
+A function-scoped type variable that appears only once in the function's signature relates no
+types, so its bound (or `object`) can be used instead. Nested uses such as `list[T]` are not
+reported, because `list[T]` accepts lists that `list[object]` does not.
+
+```python
+def log[T](value: T) -> None:  # unnecessary-type-var: use `object` instead
+    print(value)
+```
+
+This is a sub-kind of [invalid-type-var](#invalid-type-var): suppressing `invalid-type-var` also suppresses this error.
+
+</Since>
+
 ## unreachable
 
-Default severity: `warn`
+Default severity: `hint`
+(`warn` before 1.5.0)
 
-This error is raised when code can never execute because it comes after a statement that
-always exits the current flow, such as `return`, `raise`, `break`, or `continue`. One
-diagnostic is reported per block, covering everything from the first dead statement to the
-end of the block.
+This diagnostic is reported when code can never execute because it comes after a statement that
+always exits the current flow, such as `return`, `raise`, `break`, or `continue`.
+
+The [`all`](../configuration#preset-all) preset
+reports it as an error.
 
 ```python
 def example():
     return 1
     print("dead")  # This code is unreachable [unreachable]
     print("also dead, but covered by the same diagnostic")
-
-def loop_example():
-    while True:
-        break
-        return 1  # This code is unreachable [unreachable]
 ```
 
-A dead region consisting only of `yield`s is not reported. That is how a generator
-is written: the `yield` is what makes the function a generator. A dead
-`yield` alongside any other dead statement is ordinary dead code and is still reported.
-
-```python
-def empty_generator():
-    return
-    yield  # Not reported: this is what makes the function a generator
-
-def mixed():
-    return
-    yield  # Not reported: this might be used to make the function a generator
-    print("hello!")  # This code is unreachable [unreachable]
-```
+Code after a call that never returns, such as `sys.exit()` or a function annotated `NoReturn`,
+is reported too, as is code after an `if` or `match` whose every branch ends that way.
 
 It is also raised for the body of an `if` or `while` whose condition is statically known,
-and for the branches that a chosen branch makes dead:
-
-```python
-if False:
-    print("dead")  # This code is unreachable [unreachable]
-
-if True:
-    pass
-else:
-    print("dead")  # This code is unreachable [unreachable]
-```
-
-The same applies when a declaration fixes the condition's value, such as an annotation, a
-return type, or a `__bool__` method. A value that is only inferred is not enough: a variable
-assigned `False` may be reassigned in ways the analysis does not follow, and narrowing
-describes what the annotations promise rather than what callers pass. Likewise, an attribute
-counts only if it is annotated, or is read through a property or descriptor whose getter has an
-annotated return type. A call counts only if the function it calls has an annotated return
-type, and a `__bool__` method only if its own return type is annotated. A constructor call, or
-a call to a generic function, counts through the type the call is inferred to return.
-
-```python
-from typing import Literal
-
-def example(flag: Literal[False], other: bool) -> None:
-    if flag:
-        print("dead")  # This code is unreachable [unreachable]
-    DEBUG = False
-    if DEBUG:
-        print("not reported")  # the value is only inferred
-    if other:
-        return
-    if other:
-        print("not reported")  # dead only by narrowing
-```
+and for the branches that a chosen branch makes dead.
 
 A condition that consults the runtime environment — `sys.version_info`, `sys.platform`,
 `os.name`, or `TYPE_CHECKING` — is **not** reported. Such a branch is dead only under the
 configuration being checked and is live under another, so flagging it would be a false
-positive on code that deliberately supports several environments:
+positive on code that deliberately supports several environments.
 
-```python
-import sys
+Unreachable regions are grayed out in the editor.
 
-if sys.version_info < (3, 10):
-    print("not reported")   # live on older interpreters
-
-if sys.platform == "win32":
-    print("not reported")   # live on Windows
-```
-
-A dead `if` branch is skipped entirely, so nothing inside it is analysed. A `while` body is
-still bound and type-checked as ordinary code, so real problems inside it are reported. An `if`
-branch that declarations make dead is also analysed, but it does not contribute to the types
-of names after the `if` statement, with three exceptions: a name assigned only in the dead
-branch keeps the type assigned there, and values that leave the branch through `break` or
-`continue`, or that reach an `except` handler, are still counted.
-
-Unreachable regions are grayed out in the editor. Blocks disabled by the environment (e.g.
-`sys.platform == "linux"`) are grayed out, but do not receive an error.
-
-Note that `yield` statements can follow other `yield` statements without error, since generators
-can produce multiple values:
-
-```python
-def valid_generator():
-    yield 1
-    yield 2  # This is valid
-```
+<Since version="1.4.0">
 
 ## unreachable-except-clause
 
@@ -2556,31 +3052,9 @@ except Exception:  # This `except` clause is unreachable, because an earlier cla
     pass
 ```
 
-The same applies to `except*`, and to a bare `except`, which catches `BaseException`.
-Note that a bare `except` after `except Exception` is *not* flagged: it still catches
-the `BaseException`s that `Exception` does not, such as `KeyboardInterrupt`.
+</Since>
 
-A clause that lists several classes is still reachable as long as one of them can match.
-The classes that cannot are reported individually, judged against both the earlier
-clauses and their own earlier siblings:
-
-```python
-try:
-    pass
-except ValueError:
-    pass
-except (ValueError, TypeError):  # `ValueError` is already caught earlier in this `try` statement, so it never matches here [unreachable-except-clause]
-    pass
-
-try:
-    pass
-except (Exception, ValueError):  # `ValueError` is already caught earlier in this `try` statement, so it never matches here [unreachable-except-clause]
-    pass
-```
-
-Nothing is reported unless every class in the clause is understood. A class whose type is
-unknown, or that does not derive from `BaseException` (already reported as
-`invalid-inheritance`), is ignored rather than assumed to catch everything.
+<Since version="1.1.0">
 
 ## unreachable-match-case
 
@@ -2596,8 +3070,7 @@ def example(x: list[int]) -> None:
             pass
 ```
 
-This check currently covers value patterns (literals, `None`) and class patterns
-on attributes, but does not flag top-level class patterns like `case SomeClass()`.
+</Since>
 
 ## unresolvable-dunder-all
 
@@ -2619,9 +3092,29 @@ __all__ = generate_all()
 # `__all__` could not be statically analyzed [unresolvable-dunder-all]
 ```
 
+<Since version="1.6.0">
+
+## unsafe-multiple-inheritance
+
+Default severity: `ignore`
+
+A class inherits from multiple base classes that define `__init__`. Only one of them is called directly when the class is instantiated, and whether the others are called depends on cooperative `super()` calls and the method resolution order, so there is no way to guarantee that they are called with the correct arguments, or at all. This matches basedpyright's `reportUnsafeMultipleInheritance`.
+
+```python
+class A:
+    def __init__(self) -> None: ...
+
+class B:
+    def __init__(self) -> None: ...
+
+class C(A, B): ...  # unsafe-multiple-inheritance: `B.__init__` may not get called
+```
+
+</Since>
+
 ## unsafe-overlap
 
-Protocols decorated with `@runtime_checkable` may be used in `isinstance` and `issubclass` checks, but the runtime will only checks that all the required attributes are present, without looking at their types.
+Protocols decorated with `@runtime_checkable` may be used in `isinstance` and `issubclass` checks, but the runtime will only check that all the required attributes are present, without looking at their types.
 
 This error occurs when the object you're checking against the protocol has all the required attributes, but their types are not compatible.
 
@@ -2653,6 +3146,8 @@ This error occurs when attempting to `del` something that cannot be deleted.
 Besides obvious things like built-in values (you can't `del True`!), some object attributes are protected from deletion.
 For example, read-only and required `TypedDict` fields cannot be deleted.
 
+<Since version="1.2.0">
+
 ## unsupported-dynamic-base
 
 Default severity: `ignore`
@@ -2668,6 +3163,8 @@ def factory(base: type[Base]) -> type:
     # Base class `type[Base]` in `type()` call is not a statically known class [unsupported-dynamic-base]
 ```
 
+</Since>
+
 ## unsupported-operation
 
 This error arises when attempting to perform an operation between values of two incompatible types.
@@ -2676,18 +3173,20 @@ This error arises when attempting to perform an operation between values of two 
 x = 1 + "oops"  # `+` is not supported between `int` and `str` [unsupported-operation]
 ```
 
+<Since version="1.2.0">
+
 ## untyped-class-decorator
 
 Default severity: `ignore`
 
-A class decorator may modify the class in unexpected ways, either because the decorator's own type is `Any` or because it returns an unknown type. This mirrors pyright's `reportUntypedClassDecorator`, except that fully unannotated decorators are also reported, as with [untyped-function-decorator](#untyped-function-decorator). A decorator annotated to return an explicit `Any` is treated as intentional and is not reported.
+A class decorator may modify the class in unexpected ways, either because the decorator's own type is `Any` or because it returns an unknown type. Under [`class-decorator-behavior = "typed-only"`](../configuration#class-decorator-behavior), a partly unknown result, such as `list[Unknown]`, is also reported. Pyrefly keeps the class's type in all of these cases. This mirrors pyright's `reportUntypedClassDecorator`, except that fully unannotated decorators are also reported. A decorator annotated to return an explicit `Any` is treated as intentional and is not reported.
 
 ```python
 from typing import Any
 
 my_decorator: Any = lambda cls: cls
 
-@my_decorator  # `my_decorator` is `Any`, so the type of `A` is lost [untyped-class-decorator]
+@my_decorator  # `my_decorator` is `Any`, so it may change `A` [untyped-class-decorator]
 class A: ...
 
 def unannotated(cls):  # returns an implicit `Any`
@@ -2697,21 +3196,17 @@ def unannotated(cls):  # returns an implicit `Any`
 class B: ...
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## untyped-function-decorator
 
 Default severity: `ignore`
 
-A function or method decorator obscures the decorated function's type, either because the decorator's own type is `Any` or because applying it produces an unknown type. This mirrors pyright's `reportUntypedFunctionDecorator`, except that fully unannotated decorators are also reported: pyright keeps the undecorated type for them, while Pyrefly does not. A decorator annotated to return an explicit `Any` is treated as intentional and is not reported.
+A function or method decorator obscures the decorated function's type because the decorator's own type or its result is an implicit `Any` (unknown). Fully unannotated decorators are also reported. Explicit `Any` is covered separately by [`any-function-decorator`](#any-function-decorator).
 
 ```python
-from typing import Any
-
-my_decorator: Any = lambda f: f
-
-@my_decorator  # `my_decorator` is `Any`, so the type of `g` is lost [untyped-function-decorator]
-def g() -> int:
-    return 1
-
 def unannotated(f):  # returns an implicit `Any`
     return f
 
@@ -2720,13 +3215,39 @@ def h() -> int:
     return 1
 ```
 
+</Since>
+
 ## untyped-import
 
 Default severity: `warn`
 
 Type information for some third-party libraries is shipped in a stubs package separate from the
 library's source code. This error is emitted when we detect that a library is being used without
-the recommended stubs package being installed.
+the recommended stubs package being installed. It only applies to libraries found on the site package
+path that do not ship a `py.typed` file; modules found on the search path, such as local stubs in a
+`typings/` directory or your own code, are never reported.
+
+<Since version="1.6.0">
+
+## untyped-import-no-stubs
+
+Default severity: `ignore`
+
+An installed third-party module has no applicable `.pyi` stub file or `py.typed` marker,
+and Pyrefly has no separately distributed stubs package to recommend for it, including modules omitted by
+partial stubs. Enable this rule with
+`untyped-import-no-stubs = "error"` in `[errors]` to identify libraries that need
+custom stubs. Modules on the search path or in editable installations are not reported;
+known stubs packages are covered by `untyped-import`.
+
+```python
+# With pymsteams installed without stubs or py.typed:
+from pymsteams import TeamsWebhookException  # untyped-import-no-stubs
+```
+
+</Since>
+
+<Since version="1.4.0">
 
 ## untyped-namedtuple
 
@@ -2746,12 +3267,15 @@ class Point(NamedTuple):
     y: int
 ```
 
+</Since>
+
+<Since version="1.2.0">
+
 ## unused-call-result
 
 Default severity: `ignore`
 
-This rule is disabled by default and must be explicitly enabled. Once enabled, it reports when the
-result of a call expression is discarded and the result type is informative (not `None`, `Any`, or
+This rule reports when the result of a call expression is discarded and the result type is informative (not `None`, `Any`, or
 `Never`). This is often a sign of a mistake, such as forgetting to use the return value.
 
 ```python
@@ -2763,6 +3287,8 @@ combine(items, [4, 5])  # warning: result is discarded
 print(items)  # ok: print returns None
 x = combine(items, [4, 5])  # ok: result is used
 ```
+
+</Since>
 
 ## unused-coroutine
 
@@ -2790,6 +3316,8 @@ Default severity: `ignore`
 
 This error is raised when a `# pyrefly: ignore` comment is not used to suppress an error, and can be safely removed.
 
+<Since version="1.5.0">
+
 ## unused-import
 
 Default severity: `hint`
@@ -2800,16 +3328,24 @@ A module-level import whose name is never used. The IDE greys it out. Star impor
 import os  # unused-import: Import `os` may be unused
 ```
 
+</Since>
+
+<Since version="1.5.0">
+
 ## unused-parameter
 
 Default severity: `hint`
 
-A function parameter that is never used in the function body. The IDE greys it out. Parameters whose names start with `_`, `self`, `cls`, `*args` and `**kwargs` are not reported, and neither are the parameters of overloads, abstract methods, `@override` methods, or functions whose body is only a placeholder such as `pass`, `...` or `raise NotImplementedError`. Functions without annotations get no parameter hints when [`check-unannotated-defs`](../configuration#check-unannotated-defs) is off, as in the `basic` preset.
+A function parameter that is never used in the function body. The IDE greys it out. Parameters whose names start with `_`, `self`, `cls`, `*args` and `**kwargs` are not reported.
 
 ```python
 def handler(request: str, context: str) -> str:  # unused-parameter: Parameter `context` is unused
     return request
 ```
+
+</Since>
+
+<Since version="1.1.0">
 
 ## unused-type-ignore
 
@@ -2817,16 +3353,24 @@ Default severity: `ignore`
 
 This error is raised when a `# type: ignore` comment is not used to suppress any error, and can be safely removed. This rule is distinct from `unused-ignore` so that projects using multiple type checkers can leave `# type: ignore` comments for other tools (e.g. mypy) without pyrefly flagging them. Enable this rule if your project uses pyrefly exclusively.
 
+</Since>
+
+<Since version="1.5.0">
+
 ## unused-variable
 
 Default severity: `hint`
 
-A local variable that is assigned but never used. The IDE greys it out. Variables with a leading underscore, such as `_` or `_unused`, are not reported. Functions without annotations get no variable hints when [`check-unannotated-defs`](../configuration#check-unannotated-defs) is off, as in the `basic` preset.
+A local variable that is assigned but never used. The IDE greys it out. Variables with a leading underscore, such as `_` or `_unused`, are not reported.
 
 ```python
 def f() -> None:
     result = compute()  # unused-variable: Variable `result` is unused
 ```
+
+</Since>
+
+<Since version="1.2.0">
 
 ## useless-overload-body
 
@@ -2844,17 +3388,25 @@ def parse(x: int) -> int:
     return x + 1  # warning: executable logic in an overload body
 ```
 
+</Since>
+
 ## variance-mismatch
 
 Default severity: `warn`
 
-The inferred variance of a type variable does not match its declared variance. This warning is raised for protocols where the way a type variable is used implies a different variance than what was declared. For example, if a protocol only uses `T` in covariant positions but `T` is declared as invariant, this warning suggests declaring `T` as covariant.
+This warning suggests covariance or contravariance for an explicitly declared
+protocol `TypeVar` when its structural usage permits it. If no variance-bearing
+use constrains the parameter, covariance is expected. Inferred parameters are
+not checked. Incorrect usage of an explicitly covariant or contravariant
+`TypeVar` is reported as [`invalid-variance`](#invalid-variance) instead.
 
 ```python
 from typing import Protocol, TypeVar
 
 T = TypeVar("T")
 
-class A(Protocol[T]):  # variance-mismatch: Type variable `T` in class `A` is declared as invariant, but could be covariant based on its usage
+class A(Protocol[T]):  # variance-mismatch: T could be covariant
     def f(self) -> T: ...
+
+class Empty(Protocol[T]): ...  # variance-mismatch: T could be covariant
 ```

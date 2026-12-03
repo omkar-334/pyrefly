@@ -6,7 +6,7 @@
  */
 
 use pyrefly_python::ast::Ast;
-use pyrefly_python::docstring::Docstring;
+use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModuleStyle;
@@ -15,7 +15,6 @@ use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::function::Deprecation;
 use pyrefly_util::visit::Visit;
-use ruff_python_ast::Decorator;
 use ruff_python_ast::ExceptHandler;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
@@ -37,11 +36,14 @@ use starlark_map::small_map::Entry;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
+use crate::binding::scope::is_constant_name;
 use crate::binding::stmt::SpecialImportForm;
 use crate::binding::stmt::is_special_import_function;
 use crate::binding::stmt::special_import_form;
 use crate::binding::stmt::special_import_module;
 use crate::export::deprecation::parse_deprecation;
+use crate::export::doc_ranges::class_doc_ranges;
+use crate::export::doc_ranges::function_doc_ranges;
 use crate::export::special::SpecialExport;
 use crate::types::globals::ImplicitGlobal;
 
@@ -107,9 +109,8 @@ pub struct Definition {
     /// Does this definition require an `Anywhere` binding at binding time? Typically yes if there
     /// are multiple definitions, but mutable captures and `del` both require special handling.
     pub needs_anywhere: bool,
-    /// If the first statement in a definition (class, function) is a string literal, PEP 257 convention
-    /// states that is the docstring.
-    pub docstring_range: Option<TextRange>,
+    /// The documentation of a class or function definition.
+    pub doc_ranges: DocRanges,
     /// The range of the textually last site that assigns or rebinds this name, including an
     /// `import foo.bar` that rebinds an alias bound by `import foo as <alias>`. When there is
     /// only one definition, this equals `range`. Used to determine if a variable is
@@ -118,29 +119,60 @@ pub struct Definition {
     /// True while every definition site is inside an `if __name__ == "__main__":` body.
     /// Such names resolve in-module but are not importable, so the export surface excludes them.
     pub main_guard_only: bool,
-    /// True if any definition site assigns, imports or annotates the name (a bare `x: int`
-    /// counts), as opposed to merely declaring it (`global`/`nonlocal`) or deleting it. A
-    /// `MutableCapture` whose own scope defines a value (`global x; x = 1`) legally creates
-    /// the outer-scope name, so it needs no pre-existing outer definition.
-    pub has_value_definition: bool,
-    /// True while every definition site is a `def`. This is purely syntactic: a decorated `def`
-    /// (e.g. `@property`) counts, but a method-like assignment such as `f = staticmethod(g)` or
-    /// `f = lambda self: 1` does not. Telling such assignments apart from data attributes would
-    /// need type information, so the syntactic rule is much simpler and stays predictable.
-    pub function_def_only: bool,
+    /// Whether the definition sites bind a value to the name.
+    pub sites: DefinitionSites,
 }
 
-/// Does this definition style give the name a value in the current scope?
-/// `global`/`nonlocal` declarations and `del` do not; implicit globals are
-/// injected module-level, not defined here.
-fn is_value_definition(style: &DefinitionStyle) -> bool {
-    !matches!(
-        style,
-        DefinitionStyle::MutableCapture(..)
-            | DefinitionStyle::Delete
+/// Whether a name's definition sites bind a value to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionSites {
+    /// No site binds a value: each one declares the name (`global`, `nonlocal`, or a bare
+    /// `x: int`) or deletes it.
+    NoValue,
+    /// Some site binds a value by assigning or importing the name.
+    SomeValue,
+    /// Every site is a `def` or `class` statement. This is purely syntactic: a decorated `def`
+    /// (e.g. `@property`) counts, but a method- or class-like assignment such as
+    /// `f = staticmethod(g)`, `f = lambda self: 1`, or `Color = Enum("Color", "A B")` does not.
+    /// Telling such assignments apart from data attributes would need type information, so the
+    /// syntactic rule is much simpler and stays predictable.
+    OnlyDefOrClass,
+}
+
+impl DefinitionSites {
+    /// Classifies a single site by its style. A bare annotation has the same style as an
+    /// annotated assignment, so its caller classifies it instead. Implicit globals are injected
+    /// module-level, not defined here.
+    fn of_style(style: &DefinitionStyle) -> Self {
+        match style {
+            DefinitionStyle::Unannotated(SymbolKind::Function | SymbolKind::Class) => {
+                Self::OnlyDefOrClass
+            }
+            DefinitionStyle::Annotated(..)
+            | DefinitionStyle::Unannotated(..)
+            | DefinitionStyle::ImportAs(..)
+            | DefinitionStyle::ImportAsEq(..)
+            | DefinitionStyle::Import(..)
+            | DefinitionStyle::ImportModule(..) => Self::SomeValue,
+            DefinitionStyle::MutableCapture(..)
             | DefinitionStyle::ImplicitGlobal
             | DefinitionStyle::ImportInvalidRelative
-    )
+            | DefinitionStyle::Delete => Self::NoValue,
+        }
+    }
+
+    /// Combines the sites of two definitions of the same name.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::OnlyDefOrClass, Self::OnlyDefOrClass) => Self::OnlyDefOrClass,
+            (Self::NoValue, Self::NoValue) => Self::NoValue,
+            _ => Self::SomeValue,
+        }
+    }
+
+    pub fn binds_value(self) -> bool {
+        self != Self::NoValue
+    }
 }
 
 impl Definition {
@@ -151,11 +183,15 @@ impl Definition {
         }
     }
 
-    fn merge(&mut self, other: DefinitionStyle, range: TextRange, in_main_guard: bool) {
+    fn merge(
+        &mut self,
+        other: DefinitionStyle,
+        range: TextRange,
+        in_main_guard: bool,
+        sites: DefinitionSites,
+    ) {
         self.main_guard_only &= in_main_guard;
-        self.function_def_only &=
-            matches!(other, DefinitionStyle::Unannotated(SymbolKind::Function));
-        self.has_value_definition |= is_value_definition(&other);
+        self.sites = self.sites.merge(sites);
         // To ensure binding code cannot produce invalid lookups, we ensure that
         // `self.style` and `self.range` always match.
         if other < self.style {
@@ -181,6 +217,17 @@ impl Definition {
     }
 }
 
+/// What the export step records about a name marked `Final`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalName {
+    /// The assigned value, if it is a string literal (e.g. `X: Final = "x"`), used to resolve
+    /// Final variable references in synthesized class field names.
+    pub string_value: Option<String>,
+    /// Whether the name's type is declared rather than inferred: `Final[T]` gives the type, and
+    /// a bare `Final` assigned a literal has the literal's type.
+    pub has_declared_type: bool,
+}
+
 /// Find the definitions available in a scope. Does not traverse inside classes/functions,
 /// since they are separate scopes.
 #[derive(Debug, Clone, Default)]
@@ -198,10 +245,14 @@ pub struct Definitions {
     pub implicitly_imported_submodules: SmallSet<Name>,
     /// Deprecated names that are defined in this module.
     pub deprecated: SmallMap<Name, Deprecation>,
-    /// Names that are marked `Final`, with their string literal value if assigned one.
-    /// The `Option<String>` is `Some` when the RHS is a string literal (e.g. `X: Final = "x"`),
-    /// used to resolve Final variable references in synthesized class field names.
-    pub final_names: SmallMap<Name, Option<String>>,
+    /// Names that are marked `Final`.
+    pub final_names: SmallMap<Name, FinalName>,
+    /// Names with a definition inside an `if` whose tests depend on the environment, which
+    /// another configuration would replace with another definition or none.
+    pub environment_names: SmallSet<Name>,
+    /// Modules imported with `from ... import *` inside an `if` whose tests depend on the
+    /// environment, so that every name they bring in is chosen by the environment.
+    pub environment_import_all: SmallSet<ModuleName>,
     /// Special exports defined in this module
     pub special_exports: SmallMap<Name, SpecialExport>,
     /// Names that are read (not just defined) in this scope.
@@ -227,10 +278,11 @@ pub enum DunderAllKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DunderAllEntry {
-    Name(TextRange, Name),
+    /// The optional content range excludes the delimiters of a single string literal.
+    Name(TextRange, Name, Option<TextRange>),
     Module(TextRange, ModuleName),
     // We have to have this explicitly, as you might remove something in a Module
-    Remove(TextRange, Name),
+    Remove(TextRange, Name, Option<TextRange>),
 }
 
 /// The `__all__` variable contents with tracking of whether it was user-specified.
@@ -299,9 +351,11 @@ impl DunderAllEntry {
 
     fn as_item(x: &Expr) -> Option<Self> {
         match x {
-            Expr::StringLiteral(x) => {
-                Some(DunderAllEntry::Name(x.range, Name::new(x.value.to_str())))
-            }
+            Expr::StringLiteral(x) => Some(DunderAllEntry::Name(
+                x.range,
+                Name::new(x.value.to_str()),
+                x.as_single_part_string().map(|part| part.content_range()),
+            )),
             _ => None,
         }
     }
@@ -313,6 +367,9 @@ struct DefinitionsBuilder {
     sys_info: SysInfo,
     inner: Definitions,
     in_main_guard: bool,
+    /// Whether we are inside an `if` with a test that depends on the environment, such as
+    /// `sys.platform`, so the definitions here hold for this configuration only.
+    in_environment_branch: bool,
     /// Top-level modules with an `import foo.bar` in this scope, with the range of the last one.
     submodule_import_roots: SmallMap<Name, TextRange>,
     /// Names bound by `import foo as <alias>` in this scope, keyed by `foo`.
@@ -338,29 +395,35 @@ fn implicitly_imported_submodule(
 
 /// Check if an annotation refers to `Final` or `Final[T]`,
 /// handling both bare names and qualified forms like `typing.Final`.
-fn is_final_annotation(annotation: &Expr) -> bool {
+pub(crate) fn is_final_annotation(annotation: &Expr) -> bool {
     let target = match annotation {
         Expr::Subscript(sub) => &*sub.value,
         other => other,
     };
-    let (base, value) = match target {
-        Expr::Name(x) => (None, &x.id),
-        Expr::Attribute(ExprAttribute { value, attr, .. }) if let Expr::Name(base) = &**value => {
-            (Some(&base.id), &attr.id)
-        }
-        _ => return false,
-    };
-    SpecialExport::new(value).is_some_and(|special| {
-        special == SpecialExport::Final
-            && base.is_none_or(|base| special.defined_in(ModuleName::from_name(base)))
-    })
+    SpecialExport::from_syntax(target) == Some(SpecialExport::Final)
 }
 
-fn is_overload_decorator(decorator: &Decorator) -> bool {
-    decorator
-        .expression
-        .as_name_expr()
-        .is_some_and(|x| x.id == "overload" || x.id == "typing.overload")
+/// The symbol kind of a name that an assignment binds, matching `Binding::symbol_kind` for the
+/// binding that the binding step creates for the same assignment.
+fn assignment_symbol_kind(name: &Name, value: Option<&Expr>, is_final: bool) -> SymbolKind {
+    match value {
+        _ if is_final => SymbolKind::Constant,
+        Some(Expr::Call(call))
+            if matches!(
+                SpecialExport::from_syntax(&call.func),
+                Some(
+                    SpecialExport::TypeVar
+                        | SpecialExport::IntVar
+                        | SpecialExport::ParamSpec
+                        | SpecialExport::TypeVarTuple
+                )
+            ) =>
+        {
+            SymbolKind::TypeParameter
+        }
+        Some(_) if is_constant_name(name) => SymbolKind::Constant,
+        _ => SymbolKind::Variable,
+    }
 }
 
 impl Definitions {
@@ -371,6 +434,7 @@ impl Definitions {
             is_init,
             inner: Definitions::default(),
             in_main_guard: false,
+            in_environment_branch: false,
             submodule_import_roots: SmallMap::new(),
             module_aliases: SmallMap::new(),
         };
@@ -404,11 +468,10 @@ impl Definitions {
                     range: TextRange::default(),
                     style: DefinitionStyle::ImplicitGlobal,
                     needs_anywhere: false,
-                    docstring_range: None,
+                    doc_ranges: DocRanges::default(),
                     last_range: TextRange::default(),
                     main_guard_only: false,
-                    has_value_definition: false,
-                    function_def_only: false,
+                    sites: DefinitionSites::NoValue,
                 },
             );
         }
@@ -452,7 +515,7 @@ impl Definitions {
             {
                 self.dunder_all
                     .entries
-                    .push(DunderAllEntry::Name(def.range, name.clone()));
+                    .push(DunderAllEntry::Name(def.range, name.clone(), None));
             }
         }
     }
@@ -473,13 +536,54 @@ impl Definitions {
             if let Some(def) = self.definitions.get(name) {
                 self.dunder_all
                     .entries
-                    .push(DunderAllEntry::Name(def.range, name.clone()))
+                    .push(DunderAllEntry::Name(def.range, name.clone(), None))
             }
         }
     }
 }
 
 impl DefinitionsBuilder {
+    fn decorator_special_export(&self, expr: &Expr) -> Option<SpecialExport> {
+        let (name, member) = match expr {
+            Expr::Name(name) => (&name.id, None),
+            Expr::Attribute(ExprAttribute { value, attr, .. })
+                if let Expr::Name(base) = &**value =>
+            {
+                (&base.id, Some(&attr.id))
+            }
+            _ => return None,
+        };
+        let Some(def) = self.inner.definitions.get(name) else {
+            return SpecialExport::from_syntax(expr);
+        };
+        let (module, exported_name) = match (&def.style, member) {
+            (DefinitionStyle::Import(module) | DefinitionStyle::ImportAsEq(module), None) => {
+                (*module, name)
+            }
+            (DefinitionStyle::ImportAs(module, original), None) => (*module, original),
+            (DefinitionStyle::ImportModule(_), Some(member)) => {
+                (ModuleName::from_name(name), member)
+            }
+            (DefinitionStyle::ImportAs(module, original), Some(member))
+                if ModuleName::from_name(original) == *module =>
+            {
+                (*module, member)
+            }
+            (DefinitionStyle::ImportAsEq(module), Some(member))
+                if ModuleName::from_name(name) == *module =>
+            {
+                (*module, member)
+            }
+            _ => return None,
+        };
+        SpecialExport::new(exported_name).filter(|special| special.defined_in(module))
+    }
+
+    fn is_deprecated_decorator(&self, func: &Expr) -> bool {
+        SpecialExport::from_syntax(func) == Some(SpecialExport::Deprecated)
+            || self.decorator_special_export(func) == Some(SpecialExport::Deprecated)
+    }
+
     fn stmts(&mut self, xs: &[Stmt]) {
         for x in xs {
             let previous = self.inner.last_finally_or_class;
@@ -491,39 +595,51 @@ impl DefinitionsBuilder {
         }
     }
 
-    fn add_name_with_body(
+    fn add_name_with_docs(
         &mut self,
         x: &Name,
         range: TextRange,
         style: DefinitionStyle,
-        body: Option<&[Stmt]>,
+        doc_ranges: DocRanges,
+        sites: DefinitionSites,
     ) {
         if x.is_empty() {
             return;
         }
         let in_main_guard = self.in_main_guard;
-        let has_value_definition = is_value_definition(&style);
-        let function_def_only = matches!(style, DefinitionStyle::Unannotated(SymbolKind::Function));
+        if self.in_environment_branch {
+            self.inner.environment_names.insert(x.clone());
+        }
         match self.inner.definitions.entry(x.clone()) {
             Entry::Occupied(mut e) => {
-                e.get_mut().merge(style, range, in_main_guard);
+                e.get_mut().merge(style, range, in_main_guard, sites);
             }
             Entry::Vacant(e) => {
                 e.insert(Definition {
                     range,
                     style,
                     needs_anywhere: false,
-                    docstring_range: body.and_then(Docstring::range_from_stmts),
+                    doc_ranges,
                     last_range: range,
                     main_guard_only: in_main_guard,
-                    has_value_definition,
-                    function_def_only,
+                    sites,
                 });
             }
         }
     }
 
     fn add_name(&mut self, x: &Name, range: TextRange, style: DefinitionStyle) {
+        let sites = DefinitionSites::of_style(&style);
+        self.add_name_with_sites(x, range, style, sites)
+    }
+
+    fn add_name_with_sites(
+        &mut self,
+        x: &Name,
+        range: TextRange,
+        style: DefinitionStyle,
+        sites: DefinitionSites,
+    ) {
         if matches!(
             style,
             DefinitionStyle::Annotated(..) | DefinitionStyle::Unannotated(..)
@@ -532,20 +648,21 @@ impl DefinitionsBuilder {
         {
             self.inner.special_exports.insert(x.clone(), special_export);
         }
-        self.add_name_with_body(x, range, style, None)
+        self.add_name_with_docs(x, range, style, DocRanges::default(), sites)
     }
 
     fn add_identifier(&mut self, x: &Identifier, style: DefinitionStyle) {
         self.add_name(&x.id, x.range, style);
     }
 
-    fn add_identifier_with_body(
+    fn add_identifier_with_docs(
         &mut self,
         x: &Identifier,
         style: DefinitionStyle,
-        body: Option<&[Stmt]>,
+        doc_ranges: DocRanges,
     ) {
-        self.add_name_with_body(&x.id, x.range, style, body);
+        let sites = DefinitionSites::of_style(&style);
+        self.add_name_with_docs(&x.id, x.range, style, doc_ranges, sites);
     }
 
     fn expr_lvalue(&mut self, x: &Expr) {
@@ -657,6 +774,9 @@ impl DefinitionsBuilder {
                     if &a.name == "*" {
                         if let Some(module) = name {
                             self.inner.import_all.insert(module, a.name.range);
+                            if self.in_environment_branch {
+                                self.inner.environment_import_all.insert(module);
+                            }
                         }
                     } else {
                         let style = match name {
@@ -684,27 +804,30 @@ impl DefinitionsBuilder {
                     }
                 }
             }
-            Stmt::ClassDef(StmtClassDef {
-                name,
-                body,
-                decorator_list,
-                ..
-            }) => {
+            Stmt::ClassDef(
+                class_def @ StmtClassDef {
+                    name,
+                    decorator_list,
+                    ..
+                },
+            ) => {
                 self.inner.last_finally_or_class = Some(x.range());
                 let mut deprecated_decoration = None;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
                     if deprecated_decoration.is_none() {
-                        deprecated_decoration = parse_deprecation(&d.expression);
+                        deprecated_decoration = parse_deprecation(&d.expression, |func| {
+                            self.is_deprecated_decorator(func)
+                        });
                     }
                 }
                 if let Some(decoration) = deprecated_decoration {
                     self.inner.deprecated.insert(name.id.clone(), decoration);
                 }
-                self.add_identifier_with_body(
+                self.add_identifier_with_docs(
                     name,
                     DefinitionStyle::Unannotated(SymbolKind::Class),
-                    Some(body),
+                    class_doc_ranges(class_def),
                 );
                 return; // These things are inside a scope
             }
@@ -728,8 +851,19 @@ impl DefinitionsBuilder {
             }
             Stmt::Assign(x) => {
                 self.named_in_expr(&x.value);
+                match x.targets.as_slice() {
+                    [Expr::Name(name)] => self.add_name(
+                        &name.id,
+                        name.range,
+                        DefinitionStyle::Unannotated(assignment_symbol_kind(
+                            &name.id,
+                            Some(&x.value),
+                            false,
+                        )),
+                    ),
+                    targets => targets.iter().for_each(|t| self.expr_lvalue(t)),
+                }
                 for t in &x.targets {
-                    self.expr_lvalue(t);
                     if DunderAllEntry::is_all(t) {
                         match DunderAllEntry::as_list(&x.value) {
                             Some(mut entries) => {
@@ -772,29 +906,44 @@ impl DefinitionsBuilder {
                         }
                     }
                 }
-                let has_final_annotation = is_final_annotation(&x.annotation);
-                let final_string_value = if has_final_annotation {
-                    match x.value.as_deref() {
+                let final_name = is_final_annotation(&x.annotation).then(|| FinalName {
+                    string_value: match x.value.as_deref() {
                         Some(Expr::StringLiteral(s)) => Some(s.value.to_string()),
                         _ => None,
-                    }
-                } else {
-                    None
-                };
+                    },
+                    has_declared_type: matches!(*x.annotation, Expr::Subscript(_))
+                        || matches!(
+                            x.value.as_deref(),
+                            Some(
+                                Expr::BooleanLiteral(_)
+                                    | Expr::NoneLiteral(_)
+                                    | Expr::NumberLiteral(_)
+                                    | Expr::StringLiteral(_)
+                                    | Expr::BytesLiteral(_)
+                            )
+                        ),
+                });
                 match &*x.target {
-                    Expr::Name(x) => {
-                        self.add_name(
-                            &x.id,
-                            x.range,
+                    Expr::Name(name) => {
+                        self.add_name_with_sites(
+                            &name.id,
+                            name.range,
                             DefinitionStyle::Annotated(
-                                SymbolKind::Variable,
-                                ShortIdentifier::expr_name(x),
+                                assignment_symbol_kind(
+                                    &name.id,
+                                    x.value.as_deref(),
+                                    final_name.is_some(),
+                                ),
+                                ShortIdentifier::expr_name(name),
                             ),
+                            if x.value.is_some() {
+                                DefinitionSites::SomeValue
+                            } else {
+                                DefinitionSites::NoValue
+                            },
                         );
-                        if has_final_annotation {
-                            self.inner
-                                .final_names
-                                .insert(x.id.clone(), final_string_value);
+                        if let Some(final_name) = final_name {
+                            self.inner.final_names.insert(name.id.clone(), final_name);
                         }
                     }
                     _ => self.expr_lvalue(&x.target),
@@ -906,13 +1055,14 @@ impl DefinitionsBuilder {
                             }
                         },
                         "remove" => {
-                            if let Some(DunderAllEntry::Name(range, remove)) =
+                            if let Some(DunderAllEntry::Name(range, remove, content_range)) =
                                 DunderAllEntry::as_item(&arguments.args[0])
                             {
-                                self.inner
-                                    .dunder_all
-                                    .entries
-                                    .push(DunderAllEntry::Remove(range, remove));
+                                self.inner.dunder_all.entries.push(DunderAllEntry::Remove(
+                                    range,
+                                    remove,
+                                    content_range,
+                                ));
                             }
                         }
                         _ => {}
@@ -927,19 +1077,24 @@ impl DefinitionsBuilder {
                     self.expr_lvalue(&x.name)
                 }
             }
-            Stmt::FunctionDef(StmtFunctionDef {
-                name,
-                body,
-                decorator_list,
-                ..
-            }) => {
+            Stmt::FunctionDef(
+                func_def @ StmtFunctionDef {
+                    name,
+                    decorator_list,
+                    ..
+                },
+            ) => {
                 let mut is_overload = false;
                 let mut deprecated_decoration = None;
                 for d in decorator_list {
                     self.named_in_expr(&d.expression);
-                    is_overload = is_overload || is_overload_decorator(d);
+                    is_overload = is_overload
+                        || self.decorator_special_export(&d.expression)
+                            == Some(SpecialExport::Overload);
                     if deprecated_decoration.is_none() {
-                        deprecated_decoration = parse_deprecation(&d.expression);
+                        deprecated_decoration = parse_deprecation(&d.expression, |func| {
+                            self.is_deprecated_decorator(func)
+                        });
                     }
                 }
                 // If the function is not an overload and decorated with
@@ -951,10 +1106,10 @@ impl DefinitionsBuilder {
                         .deprecated
                         .insert(name.id.clone(), deprecated_decoration);
                 }
-                self.add_identifier_with_body(
+                self.add_identifier_with_docs(
                     name,
                     DefinitionStyle::Unannotated(SymbolKind::Function),
-                    Some(body),
+                    function_doc_ranges(func_def),
                 );
                 return; // don't recurse because a separate scope
             }
@@ -996,11 +1151,46 @@ impl DefinitionsBuilder {
             Stmt::If(x) => {
                 self.named_in_expr(&x.test);
                 let sys_info = self.sys_info;
-                for (_, test, body) in sys_info.pruned_if_branches(x) {
+                // Suites before the first test of the environment are chosen the same way under
+                // every configuration, so only that test's suite and later ones are chosen by it.
+                let environment_start = Ast::if_branches(x)
+                    .find(|(_, test, _)| test.is_some_and(SysInfo::depends_on_sys_info))
+                    .map(|(range, _, _)| range.start());
+                let chosen_by_environment = |range: TextRange| {
+                    environment_start.is_some_and(|start| range.start() >= start)
+                };
+                let outer_environment = self.in_environment_branch;
+                let mut walked = SmallSet::new();
+                for (range, test, body) in sys_info.pruned_if_branches(x) {
+                    walked.insert(range);
+                    self.in_environment_branch = outer_environment || chosen_by_environment(range);
                     let outer = self.in_main_guard;
                     self.in_main_guard = outer || test.is_some_and(Ast::is_main_guard);
                     self.stmts(body);
                     self.in_main_guard = outer;
+                }
+                self.in_environment_branch = outer_environment;
+                // Another configuration walks the suites this one rules out instead, so the names
+                // they define or star-import are chosen by the environment too.
+                for (range, _, body) in Ast::if_branches(x) {
+                    if !walked.contains(&range) && chosen_by_environment(range) {
+                        let skipped =
+                            Definitions::new(body, self.module_name, self.is_init, sys_info);
+                        // The scan rules out nested suites by the configuration too, and
+                        // records what they define.
+                        self.inner.environment_names.extend(
+                            skipped
+                                .definitions
+                                .into_keys()
+                                .chain(skipped.environment_names),
+                        );
+                        self.inner.environment_import_all.extend(
+                            skipped
+                                .import_all
+                                .into_keys()
+                                .chain(skipped.environment_import_all),
+                        );
+                    }
                 }
                 return; // We went through the relevant branches already
             }
@@ -1130,9 +1320,12 @@ mod tests {
 
     fn unrange(x: &mut DunderAllEntry) {
         match x {
-            DunderAllEntry::Name(range, _)
-            | DunderAllEntry::Module(range, _)
-            | DunderAllEntry::Remove(range, _) => {
+            DunderAllEntry::Name(range, _, content_range)
+            | DunderAllEntry::Remove(range, _, content_range) => {
+                *range = TextRange::default();
+                *content_range = None;
+            }
+            DunderAllEntry::Module(range, _) => {
                 *range = TextRange::default();
             }
         }
@@ -1305,6 +1498,42 @@ def bar(x: str) -> str: ...
     }
 
     #[test]
+    fn test_all_content_ranges() {
+        let source = "__all__ = [r'foo', \"\"\"bar\"\"\", 'ba' 'z']\n__all__.remove('foo')\n";
+        let defs = Definitions::new(
+            &Ast::parse(source, PySourceType::Python).0.body,
+            ModuleName::from_str("main"),
+            false,
+            SysInfo::default(),
+        );
+        let entries = defs
+            .dunder_all
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                DunderAllEntry::Name(range, name, content_range)
+                | DunderAllEntry::Remove(range, name, content_range) => (
+                    &source[*range],
+                    name.as_str(),
+                    content_range.map(|range| &source[range]),
+                ),
+                DunderAllEntry::Module(..) => {
+                    unreachable!("The fixture contains only string entries")
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![
+                ("r'foo'", "foo", Some("foo")),
+                ("\"\"\"bar\"\"\"", "bar", Some("bar")),
+                ("'ba' 'z'", "baz", None),
+                ("'foo'", "foo", Some("foo")),
+            ],
+        );
+    }
+
+    #[test]
     fn test_all() {
         let defs = calculate_unranged_definitions_with_defaults(
             r#"
@@ -1327,10 +1556,10 @@ __all__.remove('r')
         assert_eq!(defs.dunder_all.kind, DunderAllKind::Specified);
 
         let loc = TextRange::default();
-        let a = &DunderAllEntry::Name(loc, Name::new_static("a"));
-        let b = &DunderAllEntry::Name(loc, Name::new_static("b"));
+        let a = &DunderAllEntry::Name(loc, Name::new_static("a"), None);
+        let b = &DunderAllEntry::Name(loc, Name::new_static("b"), None);
         let foo = &DunderAllEntry::Module(loc, ModuleName::from_str("foo"));
-        let r = &DunderAllEntry::Remove(loc, Name::new_static("r"));
+        let r = &DunderAllEntry::Remove(loc, Name::new_static("r"), None);
         assert_eq!(
             defs.dunder_all.entries.map(|x| x),
             vec![a, b, a, b, foo, a, b, foo, a, r]
@@ -1368,8 +1597,8 @@ __all__: list[str] = ["a", "b"]
         assert_definition_names(&defs, &["a", "b", "__all__"]);
         assert_eq!(defs.dunder_all.kind, DunderAllKind::Specified);
         let loc = TextRange::default();
-        let a = &DunderAllEntry::Name(loc, Name::new_static("a"));
-        let b = &DunderAllEntry::Name(loc, Name::new_static("b"));
+        let a = &DunderAllEntry::Name(loc, Name::new_static("a"), None);
+        let b = &DunderAllEntry::Name(loc, Name::new_static("b"), None);
         assert_eq!(defs.dunder_all.entries.map(|x| x), vec![a, b]);
     }
 
@@ -1406,8 +1635,8 @@ __all__ = ["a"] + ["b"]
         );
         assert_eq!(defs.dunder_all.kind, DunderAllKind::Specified);
         let loc = TextRange::default();
-        let a = &DunderAllEntry::Name(loc, Name::new_static("a"));
-        let b = &DunderAllEntry::Name(loc, Name::new_static("b"));
+        let a = &DunderAllEntry::Name(loc, Name::new_static("a"), None);
+        let b = &DunderAllEntry::Name(loc, Name::new_static("b"), None);
         assert_eq!(defs.dunder_all.entries.map(|x| x), vec![a, b]);
     }
 
@@ -1421,7 +1650,7 @@ __all__ = ["a"] + foo.__all__
         );
         assert_eq!(defs.dunder_all.kind, DunderAllKind::Specified);
         let loc = TextRange::default();
-        let a = &DunderAllEntry::Name(loc, Name::new_static("a"));
+        let a = &DunderAllEntry::Name(loc, Name::new_static("a"), None);
         let foo = &DunderAllEntry::Module(loc, ModuleName::from_str("foo"));
         assert_eq!(defs.dunder_all.entries.map(|x| x), vec![a, foo]);
     }
@@ -1437,7 +1666,7 @@ __all__ = [*foo.__all__, "a"]
         assert_eq!(defs.dunder_all.kind, DunderAllKind::Specified);
         let loc = TextRange::default();
         let foo = &DunderAllEntry::Module(loc, ModuleName::from_str("foo"));
-        let a = &DunderAllEntry::Name(loc, Name::new_static("a"));
+        let a = &DunderAllEntry::Name(loc, Name::new_static("a"), None);
         assert_eq!(defs.dunder_all.entries.map(|x| x), vec![foo, a]);
     }
 

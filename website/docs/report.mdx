@@ -20,6 +20,9 @@ description: Measure and enforce type coverage in your Python codebase with Pyre
 - [`pyrefly coverage report`](#generating-a-json-report) emits a JSON report with per-module
   statistics.
 
+Before 1.1.0, `pyrefly coverage report` was named `pyrefly report`, and `pyrefly coverage check` did
+not exist.
+
 ## How coverage is measured
 
 Coverage is counted over _typables_: function return types, function parameters, module-level
@@ -34,6 +37,19 @@ Only public symbols count: names without a leading underscore, plus anything in 
 `self`/`cls` are not typable, overloads are merged, and `.py` files are skipped when their `.pyi`
 stub is also analyzed (`--prefer-stubs=false` disables this). With `--public-only`, only symbols
 reachable from public modules via re-export chains count: the library's public API.
+
+A simple unannotated assignment to a module-level variable only counts as a typable if the value is
+a call, since a call hides the type at the assignment site. Four kinds of call are exempt:
+
+- <Since version="1.5.0">Constructors of non-generic classes that return an instance of that class, like `Path(".")`.</Since>
+- <Since version="1.3.0">Constructors of some generic builtins, like `list()`.</Since>
+- <Since version="1.4.1">Explicitly specialized classes, like `Spam[int]()`.</Since>
+- <Since version="1.5.0">Anything that returns a `logging.Logger` or `re.Pattern`, since those are conventionally left
+  unannotated.</Since>
+
+A variable assigned in both branches of an `if`/`else` counts whatever the values.
+
+<Since version="1.4.1">
 
 ### Cython
 
@@ -57,6 +73,10 @@ An extension type's `__cinit__` counts as its `__new__`, so a stub must declare 
 - Keyword declarations such as `cython.declare(x=cython.int)` aren't recognized.
 
 :::
+
+</Since>
+
+<Since version="1.1.0">
 
 ## Checking coverage against a threshold
 
@@ -95,6 +115,18 @@ code is 0:
 Findings go to stdout, the summary to stderr. With `--strict`, annotations that resolve to `Any`
 count as untyped. `--output-format` controls the findings format.
 See `pyrefly coverage check --help` for all flags.
+
+<Since version="1.4.1">
+
+### Pre-commit
+
+To check coverage on every commit with [prek](https://prek.j178.dev/) or
+[pre-commit](https://pre-commit.com/), use the `pyrefly-coverage-check` hook from
+[pyrefly-org/pyrefly-pre-commit](https://github.com/pyrefly-org/pyrefly-pre-commit#enforcing-type-coverage).
+
+</Since>
+
+</Since>
 
 ## Generating a JSON report
 

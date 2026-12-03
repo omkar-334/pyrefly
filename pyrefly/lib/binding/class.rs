@@ -11,12 +11,11 @@ use std::sync::Arc;
 use dupe::Dupe as _;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
-use pyrefly_python::docstring::Docstring;
+use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::keywords::is_valid_identifier;
 use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_util::prelude::SliceExt;
-use pyrefly_util::visit::Visit;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprDict;
 use ruff_python_ast::ExprList;
@@ -45,6 +44,7 @@ use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::BindingClass;
 use crate::binding::binding::BindingClassBaseType;
 use crate::binding::binding::BindingClassChecks;
+use crate::binding::binding::BindingClassDeprecation;
 use crate::binding::binding::BindingClassDisjointBase;
 use crate::binding::binding::BindingClassField;
 use crate::binding::binding::BindingClassMetadata;
@@ -64,6 +64,7 @@ use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyClassBaseType;
 use crate::binding::binding::KeyClassChecks;
+use crate::binding::binding::KeyClassDeprecation;
 use crate::binding::binding::KeyClassDisjointBase;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyClassMetadata;
@@ -73,10 +74,16 @@ use crate::binding::binding::KeyClassSynthesizedFields;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyTParams;
 use crate::binding::binding::KeyVariance;
+use crate::binding::binding::MethodSelfKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
+use crate::binding::bindings::InitializedInClass;
 use crate::binding::bindings::LegacyTParamCollector;
+use crate::binding::django::collect_django_queryset_only;
+use crate::binding::expr::Evaluation;
+use crate::binding::expr::StaticUsage;
 use crate::binding::expr::Usage;
+use crate::binding::metadata::ClassMetadata;
 use crate::binding::pydantic::PydanticConfigDict;
 use crate::binding::scope::ClassIndices;
 use crate::binding::scope::FlowStyle;
@@ -84,10 +91,15 @@ use crate::binding::scope::Scope;
 use crate::binding::shape_type::ShapeDeclarationOwner;
 use crate::config::error_kind::ErrorKind;
 use crate::export::deprecation::parse_deprecation;
+use crate::export::doc_ranges::class_doc_ranges;
+use crate::export::doc_ranges::function_doc_ranges;
+use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
+use crate::types::class::ClassDef;
 use crate::types::class::ClassDefIndex;
 use crate::types::class::ClassFieldProperties;
 use crate::types::class::ClassFields;
+use crate::types::quantified::QuantifiedAnchor;
 use crate::types::types::AnyStyle;
 
 enum IllegalIdentifierHandling {
@@ -237,35 +249,32 @@ impl<'a> BindingsBuilder<'a> {
         if x.name.id.is_empty() {
             self.ensure_and_bind_decorators(
                 mem::take(&mut x.decorator_list),
-                &mut Usage::NonPinningValue(None),
+                &mut Usage::Unchecked,
             );
             return;
         }
-        let synthesized_base_classes = self.prescan_synthesized_bases(&mut x, parent);
-        self.class_def_inner(x, parent, synthesized_base_classes);
+        self.class_def_inner(x, parent);
     }
 
-    fn class_def_inner(
-        &mut self,
-        mut x: StmtClassDef,
-        parent: &NestingContext,
-        synthesized_base_classes: Vec<(TextRange, Idx<KeyClass>)>,
-    ) {
+    fn class_def_inner(&mut self, mut x: StmtClassDef, parent: &NestingContext) {
         let (mut class_object, class_indices) = self.class_object_and_indices(&x.name);
         let deprecation = x
             .decorator_list
             .iter()
-            .find_map(|decorator| parse_deprecation(&decorator.expression))
+            .find_map(|decorator| {
+                parse_deprecation(&decorator.expression, |func| {
+                    self.as_special_export(func) == Some(SpecialExport::Deprecated)
+                        || SpecialExport::from_syntax(func) == Some(SpecialExport::Deprecated)
+                })
+            })
             .map(Box::new);
         let mut pydantic_config_dict = PydanticConfigDict::default();
-        let docstring_range = Docstring::range_from_stmts(x.body.as_slice());
+        let doc_ranges = class_doc_ranges(&x);
         let body = mem::take(&mut x.body);
-        let field_docstrings = self.extract_field_docstrings(&body);
+        let field_docstrings = Self::extract_field_docstrings(&body);
         let pydantic_before_validator_fields = self.extract_field_validator_fields(&body);
         let mut attrs_decorators = AttrsDecoratorMethods::default();
         collect_attrs_decorator_methods(&body, &mut attrs_decorators);
-        let capture_init = self.extract_capture_init(&body);
-        let shaped_array_metadata = self.extract_shaped_array_metadata(&x.decorator_list);
         // This uses the full statement range; see `ShapeDeclarations::enclosing_class`.
         self.shape_declarations
             .push_class(x.range, class_indices.class_idx);
@@ -274,7 +283,14 @@ impl<'a> BindingsBuilder<'a> {
             &x.name,
             x.range().end(),
             ShapeDeclarationOwner::Class(class_indices.class_idx),
+            QuantifiedAnchor::Class(class_indices.def_index),
         );
+        // Shape declaration decorators are consumed above, so they don't replace the class.
+        let is_shape_declaration = x
+            .decorator_list
+            .iter()
+            .map(|decorator| self.is_shape_declaration_decorator(decorator))
+            .collect::<Vec<_>>();
         let decorators =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), class_object.usage());
 
@@ -285,30 +301,36 @@ impl<'a> BindingsBuilder<'a> {
             .as_mut()
             .map(|tp| {
                 let owner = parent.owner_path(&self.module_info, x.name.id.as_str());
-                self.type_params_with_owner(tp, owner)
+                self.type_params(tp, QuantifiedAnchor::Class(class_indices.def_index), owner)
             })
             .unwrap_or_default();
-        let shaped_array_metadata = match shaped_array_metadata {
-            Some(metadata) if x.type_params.is_none() => {
-                // TODO(stroxler): This restriction seems 100% fine with experiments, I see no reason
-                // to support legacy-style class tparams right now. We may eventually need to, at which point
-                // we'd have to move this check to solve time.
-                self.error(
-                    metadata.range,
-                    ErrorKind::InvalidAnnotation,
-                    format!(
-                        "Shape parameter `{}` must be a scoped (PEP-695-style) type parameter of class `{}`",
-                        metadata.shape_name, x.name.id
-                    ),
-                );
-                None
-            }
-            metadata => metadata,
-        };
-
-        let mut legacy = LegacyTParamCollector::new(x.type_params.is_some());
+        // The bases are evaluated in the annotation scope, where the type parameters are bound.
+        let synthesized_base_classes = self.prescan_synthesized_bases(&mut x, parent);
+        let mut legacy = LegacyTParamCollector::new(
+            x.type_params.is_some(),
+            QuantifiedAnchor::Class(class_indices.def_index),
+        );
         let bases = x.bases().map(|base| {
             let mut base = base.clone();
+            if self.shape_comments.annotations.contains_key(&base.range())
+                && !matches!(
+                    self.base_class_of(base.clone(), BaseClassSite::ClassStatement),
+                    BaseClass::BaseClassExpr(_)
+                )
+            {
+                let comments = self
+                    .shape_comments
+                    .annotations
+                    .shift_remove(&base.range())
+                    .expect("the base has shape comments");
+                for comment in comments {
+                    self.error(
+                        comment.range,
+                        ErrorKind::InvalidAnnotation,
+                        "Shape comments cannot specialize this base class form".to_owned(),
+                    );
+                }
+            }
             // If this base was pre-synthesized as a namedtuple, return the synthesized base
             // directly, skipping ensure_type and base_class_of (already processed during synthesis).
             if let Expr::Call(call) = &base
@@ -333,8 +355,16 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 _ => {}
             }
+            let base_comment_range = self
+                .shape_comments
+                .annotations
+                .get(&base.range())
+                .and_then(|comments| comments.first())
+                .map(|comment| comment.range);
             // If it's really obvious this can't be a legacy type var then don't even record it.
             let legacy = match &base {
+                // A comment can introduce type variables even when its written base is bare.
+                _ if base_comment_range.is_some() => Some(&mut legacy),
                 Expr::Subscript(ExprSubscript { value, slice, .. }) => {
                     // Syntactically, this may be a legacy type var.
                     if matches!(&**slice, Expr::Name(x) if scoped_type_param_names.contains(&x.id))
@@ -356,11 +386,14 @@ impl<'a> BindingsBuilder<'a> {
             self.ensure_type_with_usage(
                 &mut base,
                 legacy,
-                &mut Usage::StaticTypeInformation {
-                    is_annotation: false,
-                },
+                &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
             );
 
+            if let Some(comment_range) = base_comment_range {
+                self.shape_declarations
+                    .commented_bases
+                    .insert(base.range(), comment_range);
+            }
             let base_class = self.base_class_of(base.clone(), BaseClassSite::ClassStatement);
             if matches!(base_class, BaseClass::Call(..)) {
                 self.call_base_classes
@@ -416,7 +449,7 @@ impl<'a> BindingsBuilder<'a> {
                     .is_some_and(|name| name.id == "extra_items")
                 {
                     // TypedDict's `extra_items` keyword is a type expression.
-                    self.ensure_type(&mut keyword.value, Some(&mut legacy));
+                    self.ensure_type(&mut keyword.value, Some(&mut legacy), Evaluation::Eager);
                 } else {
                     self.ensure_expr(&mut keyword.value, class_object.usage());
                 }
@@ -452,25 +485,38 @@ impl<'a> BindingsBuilder<'a> {
             class_indices.clone(),
             x.name.clone(),
             has_protocol_base,
+            doc_ranges.docstring(),
         ));
         let previous_tracking = self.begin_classmethod_receivers(&body);
         // Record the class body range for solve-time `typing.Self` resolution.
         // We use the body extent (first..last stmt) — not `x.range` — so
         // bases, decorators, and type params (which are evaluated in the
-        // enclosing scope) fall outside this entry.
+        // enclosing scope) fall outside this entry. Self in class parameter defaults
+        // therefore uses an enclosing class context, not the class being declared.
         if let (Some(first), Some(last)) = (body.first(), body.last()) {
             let body_range = first.range().cover(last.range());
             self.class_scopes
                 .push((body_range, class_indices.class_idx));
         }
+        let django_queryset_only = collect_django_queryset_only(&body);
         self.init_static_scope(&body, false);
         self.stmts(
             body,
             &NestingContext::class(ShortIdentifier::new(&x.name), parent.dupe()),
         );
         self.finish_classmethod_receivers();
-        let (field_definitions, nn_module_registrations, uninitialized_fields) =
+        let (field_definitions, nn_module_registrations, redefinitions) =
             self.scopes.finish_class_and_get_field_definitions();
+        for (name, new, existing) in redefinitions {
+            self.insert_binding(
+                KeyExpect::Redefinition(self.idx_to_key(new).range()),
+                BindingExpect::Redefinition {
+                    new,
+                    existing,
+                    name,
+                },
+            );
+        }
         self.track_classmethod_uses = previous_tracking;
         self.insert_binding_idx(
             class_indices.synthesized_fields_idx,
@@ -484,7 +530,8 @@ impl<'a> BindingsBuilder<'a> {
         let django_field_info = self.extract_django_fields_from_class_body(&field_definitions);
         let mut fields = SmallMap::with_capacity(field_definitions.len());
         let mut django_relation_fields = Vec::new();
-        for (name, (definition, range)) in field_definitions.into_iter_hashed() {
+
+        for (name, (definition, range, initialized)) in field_definitions.into_iter_hashed() {
             if let ClassFieldDefinition::AssignedInBody { value, .. } = &definition
                 && let ExprOrBinding::Expr(e) = value.as_ref()
             {
@@ -497,42 +544,85 @@ impl<'a> BindingsBuilder<'a> {
                         (false, annotation.is_some(), false)
                     }
                     ClassFieldDefinition::DeclaredByAnnotation { .. } => (false, true, true),
-                    ClassFieldDefinition::AssignedInBody { annotation, .. } => {
+                    ClassFieldDefinition::AssignedInBody { annotation, .. }
+                    | ClassFieldDefinition::DefinedWithoutAssign { annotation, .. } => {
                         (true, annotation.is_some(), true)
                     }
                     _ => (true, false, true),
                 };
+            let may_be_abstract = match &definition {
+                ClassFieldDefinition::MethodLike {
+                    may_be_abstract, ..
+                } => *may_be_abstract,
+                ClassFieldDefinition::DefinedInMethod { .. }
+                | ClassFieldDefinition::NestedClass { .. } => false,
+                ClassFieldDefinition::DeclaredByAnnotation { .. }
+                | ClassFieldDefinition::DeclaredWithoutAnnotation
+                | ClassFieldDefinition::AssignedInBody { .. }
+                | ClassFieldDefinition::DefinedWithoutAssign { .. } => true,
+            };
 
-            let docstring_range = field_docstrings.get(&range).copied();
+            let doc_ranges = field_docstrings.get(&range).cloned().unwrap_or_default();
 
             let attrs_field_specifier =
                 self.attrs_field_specifier(&definition, name.key(), range, &attrs_decorators);
 
+            let defined_in_helper = matches!(
+                &definition,
+                ClassFieldDefinition::DefinedInMethod { method, .. }
+                    if !method.recognized_attribute_defining_method
+            );
             // Stub files declare attributes without runtime initialization.
             if !self.module_info.path().is_interface()
-                && let Some(termination_keys) = uninitialized_fields.get(name.key())
+                && !defined_in_helper
+                && let InitializedInClass::IfAny(initializations) = initialized
             {
+                let declared_annotation = match &definition {
+                    ClassFieldDefinition::DeclaredByAnnotation { annotation, .. } => {
+                        Some(*annotation)
+                    }
+                    _ => None,
+                };
+                let is_instance = declared_annotation.is_some()
+                    || matches!(
+                        &definition,
+                        ClassFieldDefinition::DefinedInMethod {
+                            receiver_kind: MethodSelfKind::Instance,
+                            ..
+                        }
+                    );
                 self.insert_binding(
                     KeyExpect::UninitializedAttributeCheck(range),
                     BindingExpect::UninitializedAttributeCheck {
                         name: name.key().clone(),
                         range,
                         class: class_indices.class_idx,
-                        termination_keys: termination_keys.clone(),
+                        is_instance,
+                        declared_annotation,
+                        initializations,
                     },
                 );
             }
 
+            if matches!(definition, ClassFieldDefinition::DefinedInMethod { .. }) {
+                self.attribute_declarations.insert(range);
+            }
             fields.insert_hashed(
                 name.clone(),
                 ClassFieldProperties::new(
                     is_annotated,
                     is_initialized_on_class,
                     is_defined_in_class_body,
+                    may_be_abstract,
                     attrs_field_specifier,
                     range,
-                    docstring_range,
-                ),
+                    doc_ranges,
+                )
+                .with_is_def(matches!(
+                    definition,
+                    ClassFieldDefinition::MethodLike { .. }
+                ))
+                .with_django_queryset_only(django_queryset_only.get(name.key()).copied()),
             );
             let key_field = KeyClassField(class_indices.def_index, name.clone().into_key());
             let binding = BindingClassField {
@@ -553,7 +643,12 @@ impl<'a> BindingsBuilder<'a> {
             class_object,
             Binding::ClassDef(
                 class_indices.class_idx,
-                decorators.clone().into_boxed_slice(),
+                decorators
+                    .iter()
+                    .zip(is_shape_declaration)
+                    .filter(|(_, is_shape_declaration)| !is_shape_declaration)
+                    .map(|(decorator, _)| *decorator)
+                    .collect(),
             ),
             FlowStyle::ClassDef {
                 class_idx: class_indices.class_object_idx,
@@ -561,17 +656,21 @@ impl<'a> BindingsBuilder<'a> {
             },
         );
 
-        // Insert a `KeyTParams` / `BindingTParams` pair, but only if there is at least
-        // one generic base class - otherwise, it is not possible that legacy tparams are used.
+        // Whether a class declares type parameters is decided from syntax: it writes a scoped type
+        // parameter list, it has a shape declaration, or it names a possible legacy type variable
+        // in a generic base. The type parameters themselves are always computed by its
+        // `KeyTParams`, so that solving the class needs none of them.
         let legacy_tparams = legacy.lookup_keys();
-        let tparams_require_binding = !legacy_tparams.is_empty();
-        if tparams_require_binding {
-            let scoped_type_params = mem::take(&mut x.type_params);
+        let has_tparams = !legacy_tparams.is_empty()
+            || x.type_params.is_some()
+            || self.shape_declarations.declared_by(x.name.range).is_some();
+        if has_tparams {
             self.insert_binding(
                 KeyTParams(class_indices.def_index),
                 BindingTParams {
+                    class_idx: class_indices.class_idx,
                     name: x.name.clone(),
-                    scoped_type_params,
+                    scoped_type_params: mem::take(&mut x.type_params),
                     generic_bases: bases
                         .iter()
                         .filter_map(|base| match base {
@@ -586,18 +685,32 @@ impl<'a> BindingsBuilder<'a> {
         }
 
         fields.reserve(0); // Attempt to shrink to capacity
-        let metadata = self.metadata.get_class_mut(class_indices.def_index);
-        metadata.fields = ClassFields::new(fields);
+        self.insert_binding(
+            KeyClassDeprecation(class_indices.def_index),
+            BindingClassDeprecation {
+                class_metadata_idx: class_indices.metadata_idx,
+            },
+        );
+        *self.metadata.get_class_mut(class_indices.def_index) = ClassMetadata {
+            def: ClassDef::new(
+                x.name.clone(),
+                parent.dupe(),
+                self.module_info.dupe(),
+                has_tparams,
+                has_protocol_base,
+                deprecation,
+                !decorators.is_empty(),
+            ),
+            fields: ClassFields::new(fields),
+        };
         self.insert_binding_idx(
             class_indices.class_idx,
             BindingClass::ClassDef(ClassBinding {
                 def_index: class_indices.def_index,
                 def: ClassDefData::new(x),
                 parent: parent.dupe(),
-                is_protocol: has_protocol_base,
-                deprecation,
-                tparams_require_binding,
-                docstring_range,
+                has_tparams,
+                doc_ranges,
             }),
         );
 
@@ -625,8 +738,6 @@ impl<'a> BindingsBuilder<'a> {
                 pydantic_before_validator_fields: pydantic_before_validator_fields
                     .into_boxed_slice(),
                 django_field_info: Box::new(django_field_info),
-                capture_init: capture_init.map(|v| v.into_boxed_slice()),
-                shaped_array_metadata,
             },
         );
         self.insert_binding_idx(
@@ -643,75 +754,36 @@ impl<'a> BindingsBuilder<'a> {
         );
     }
 
-    /// Extracts docstrings for each field, mapping the field's range to the docstring's range.
-    fn extract_field_docstrings(
-        &self,
-        body: &[ruff_python_ast::Stmt],
-    ) -> SmallMap<TextRange, TextRange> {
-        use ruff_python_ast::Expr;
-        use ruff_python_ast::Stmt;
-
+    /// Extracts the documentation of each field, keyed by the field's range.
+    pub fn extract_field_docstrings(body: &[Stmt]) -> SmallMap<TextRange, DocRanges> {
         let mut field_docstrings = SmallMap::new();
         let mut first_function_ranges = SmallMap::new();
-        let mut i = 0;
 
-        while i < body.len() {
-            let stmt = &body[i];
-
-            let is_field = matches!(stmt, Stmt::AnnAssign(_) | Stmt::Assign(_));
-
+        for (i, stmt) in body.iter().enumerate() {
             if let Stmt::FunctionDef(func_def) = stmt {
                 let first_range = *first_function_ranges
                     .entry(func_def.name.id.clone())
                     .or_insert(func_def.name.range);
-                if let Some(docstring_range) = Docstring::range_from_stmts(&func_def.body) {
-                    field_docstrings.insert(func_def.name.range, docstring_range);
+                let doc_ranges = function_doc_ranges(func_def);
+                if !doc_ranges.is_empty() {
+                    field_docstrings.insert(func_def.name.range, doc_ranges.clone());
                     // Class field metadata points at the first declaration in an overload chain,
                     // while its documentation belongs to the implementation.
-                    field_docstrings.insert(first_range, docstring_range);
+                    field_docstrings.insert(first_range, doc_ranges);
                 }
             } else if let Stmt::ClassDef(class_def) = stmt {
-                if let Some(docstring_range) = Docstring::range_from_stmts(&class_def.body) {
-                    field_docstrings.insert(class_def.name.range, docstring_range);
+                let doc_ranges = class_doc_ranges(class_def);
+                if !doc_ranges.is_empty() {
+                    field_docstrings.insert(class_def.name.range, doc_ranges);
                 }
-            } else if is_field
-                && let Some(next_stmt) = body.get(i + 1)
-                && let Stmt::Expr(expr_stmt) = next_stmt
-                && matches!(&*expr_stmt.value, Expr::StringLiteral(_))
-            {
-                let docstring_range = next_stmt.range();
-                let mut target_ranges = Vec::new();
-                Self::collect_field_docstring_target_ranges(stmt, &mut target_ranges);
-                for range in target_ranges {
-                    field_docstrings.insert(range, docstring_range);
-                }
+            } else if matches!(stmt, Stmt::Assign(_) | Stmt::AnnAssign(_)) {
+                visit_trailing_docstring(stmt, &body[i + 1..], |name, docstring| {
+                    field_docstrings.insert(name.range, DocRanges::of_docstring(Some(docstring)));
+                });
             }
-
-            i += 1;
         }
 
         field_docstrings
-    }
-
-    fn collect_field_docstring_target_ranges(stmt: &Stmt, ranges: &mut Vec<TextRange>) {
-        match stmt {
-            Stmt::Assign(assign) => {
-                for target in &assign.targets {
-                    Self::collect_ranges_from_expr(target, ranges);
-                }
-            }
-            Stmt::AnnAssign(ann_assign) => {
-                Self::collect_ranges_from_expr(&ann_assign.target, ranges);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_ranges_from_expr(expr: &Expr, ranges: &mut Vec<TextRange>) {
-        if let Expr::Name(name) = expr {
-            ranges.push(name.range);
-        }
-        expr.recurse(&mut |e| Self::collect_ranges_from_expr(e, ranges));
     }
 
     /// Parse fields for `collections.namedtuple`: string splitting, list/tuple of strings.
@@ -918,7 +990,7 @@ impl<'a> BindingsBuilder<'a> {
                 Expr::Tuple(ExprTuple { elts, .. }) => match elts.as_mut_slice() {
                     [Expr::StringLiteral(k), v] => {
                         if ensure_unmatched {
-                            self.ensure_type(v, None);
+                            self.ensure_type(v, None, Evaluation::Eager);
                         }
                         fields.push((k.value.to_string(), k.range(), Some(v.clone())));
                         None
@@ -931,7 +1003,7 @@ impl<'a> BindingsBuilder<'a> {
                         match value {
                             Some(value) => {
                                 if ensure_unmatched {
-                                    self.ensure_type(v, None);
+                                    self.ensure_type(v, None, Evaluation::Eager);
                                 }
                                 fields.push((value, n.range(), Some(v.clone())));
                                 None
@@ -968,7 +1040,7 @@ impl<'a> BindingsBuilder<'a> {
     /// source, so anything an unread argument defines — a walrus target, say —
     /// is declared with no binding, and looking it up later panics.
     pub(crate) fn bind_unread_argument(&mut self, x: &mut Expr) {
-        self.ensure_expr(x, &mut Usage::NonPinningValue(None));
+        self.ensure_expr(x, &mut Usage::Unchecked);
     }
 
     /// Like `bind_unread_argument`, for the keyword arguments of a functional
@@ -1041,10 +1113,11 @@ impl<'a> BindingsBuilder<'a> {
                 ClassFieldProperties::new(
                     member_annotation.is_some() || class_kind == SynthesizedClassKind::NamedTuple,
                     member_value.is_some(),
-                    true, // Synthesized fields are class body fields
-                    None, // Synthesized fields are never attrs field specifiers
+                    true,  // Synthesized fields are class body fields
+                    false, // Synthesized fields are never abstract methods
+                    None,  // Synthesized fields are never attrs field specifiers
                     range,
-                    None, // Synthesized fields don't have docstrings
+                    DocRanges::default(), // Synthesized fields don't have docstrings
                 ),
             );
             let annotation = member_annotation.map(|annotation_expr| {
@@ -1056,6 +1129,7 @@ impl<'a> BindingsBuilder<'a> {
                     BindingAnnotation::AnnotateExpr(
                         AnnotationTarget::ClassMember(member_name.clone()),
                         annotation_expr,
+                        None,
                         None,
                     ),
                 )
@@ -1075,6 +1149,7 @@ impl<'a> BindingsBuilder<'a> {
                     Some(annotation) => ClassFieldDefinition::DeclaredByAnnotation {
                         annotation,
                         initialized_in_recognized_method: false,
+                        initialized_in_method: false,
                         initialized_on_new_instance: false,
                     },
                     None => ClassFieldDefinition::DeclaredWithoutAnnotation,
@@ -1134,8 +1209,6 @@ impl<'a> BindingsBuilder<'a> {
                 pydantic_config_dict: PydanticConfigDict::default(),
                 pydantic_before_validator_fields: Box::default(),
                 django_field_info: Box::default(),
-                capture_init: None,
-                shaped_array_metadata: None,
             },
         );
         self.insert_binding_idx(
@@ -1167,7 +1240,24 @@ impl<'a> BindingsBuilder<'a> {
             force_class_initialization,
             class_kind,
         );
-        self.metadata.get_class_mut(class_indices.def_index).fields = ClassFields::new(fields);
+        self.insert_binding(
+            KeyClassDeprecation(class_indices.def_index),
+            BindingClassDeprecation {
+                class_metadata_idx: class_indices.metadata_idx,
+            },
+        );
+        *self.metadata.get_class_mut(class_indices.def_index) = ClassMetadata {
+            def: ClassDef::new(
+                class_name.clone(),
+                parent.dupe(),
+                self.module_info.dupe(),
+                false,
+                false,
+                None,
+                false,
+            ),
+            fields: ClassFields::new(fields),
+        };
         if bind_to_name {
             self.bind_current_as(
                 &class_name,
@@ -1186,7 +1276,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.insert_binding_idx(
             class_indices.class_idx,
-            BindingClass::FunctionalClassDef(class_indices.def_index, class_name, parent.dupe()),
+            BindingClass::FunctionalClassDef(class_indices.def_index, class_name),
         );
 
         self.insert_binding_idx(
@@ -1515,8 +1605,21 @@ impl<'a> BindingsBuilder<'a> {
         self.ensure_expr(func, class_object.usage());
         self.ensure_expr(new_type_name, class_object.usage());
         self.check_functional_definition_name(&name.id, new_type_name, ErrorKind::InvalidArgument);
-        self.ensure_type(base, None);
-        self.bind_unread_keywords(keywords);
+        self.ensure_type(base, None, Evaluation::Eager);
+        // NewType accepts exactly two positional arguments and no keywords.
+        for kw in keywords {
+            self.ensure_expr(&mut kw.value, class_object.usage());
+            let msg = if let Some(name) = &kw.arg {
+                format!("Unrecognized keyword argument `{name}`")
+            } else {
+                "Unpacking is not supported".to_owned()
+            };
+            self.error(
+                kw.range(),
+                ErrorKind::InvalidArgument,
+                format!("{msg} in NewType definition"),
+            );
+        }
         self.synthesize_class_def(
             class_name,
             class_object,
@@ -1556,7 +1659,7 @@ impl<'a> BindingsBuilder<'a> {
                         if let Some(key) = &mut item.key {
                             self.ensure_expr(key, class_object.usage());
                         }
-                        self.ensure_type(&mut item.value, None);
+                        self.ensure_type(&mut item.value, None, Evaluation::Eager);
                         match (&item.key, &item.value) {
                             (Some(Expr::StringLiteral(k)), v) => {
                                 Some((k.value.to_string(), k.range(), Some(v.clone()), None))

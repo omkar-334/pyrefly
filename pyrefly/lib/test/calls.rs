@@ -364,12 +364,12 @@ class B[T](A): ...
 class C[T]: ...
 assert_type(A.__new__(A), A)
 assert_type(A.__new__(B[int]), B[int])
-assert_type(A.__new__(C[int]), C[int]) # E: `C[int]` is not assignable to upper bound `A` of type variable `Self@A`
+assert_type(A.__new__(C[int]), C[int]) # E: While checking parameter `cls`: `C[int]` is not assignable to upper bound `A` of type variable `Self@A`
 
 o = A()
 assert_type(o.__new__(A), A)
 assert_type(o.__new__(B[int]), B[int])
-assert_type(o.__new__(C[int]), C[int]) # E: `C[int]` is not assignable to upper bound `A` of type variable `Self@A`
+assert_type(o.__new__(C[int]), C[int]) # E: While checking parameter `cls`: `C[int]` is not assignable to upper bound `A` of type variable `Self@A`
     "#,
 );
 
@@ -397,7 +397,7 @@ from typing import assert_type, Self
 class A[T]:
     def __new__(cls: type[Self], x: T) -> Self: ...
 # A[int] is a generic alias, which doesn't resolve to custom __new__
-o = A[int].__new__(A[str], "foo") # E: Missing positional argument `args` in function `types.GenericAlias.__new__` # E: `A[str]` is not assignable to upper bound `GenericAlias` of type variable `Self@GenericAlias` # E: Argument `Literal['foo']` is not assignable to parameter `origin` with type `type[Any]` in function `types.GenericAlias.__new__`
+o = A[int].__new__(A[str], "foo") # E: Missing positional argument `args` in function `types.GenericAlias.__new__` # E: While checking parameter `cls`: `A[str]` is not assignable to upper bound `GenericAlias` of type variable `Self@GenericAlias` # E: Argument `Literal['foo']` is not assignable to parameter `origin` with type `type[Any]` in function `types.GenericAlias.__new__`
     "#,
 );
 
@@ -418,6 +418,212 @@ fn test_env_3_12() -> TestEnv {
         micro: 0,
     })
 }
+
+// https://github.com/pyrefly-org/pyrefly/issues/5724
+testcase!(
+    test_deprecated_callable_instance_decorator,
+    r#"
+from collections.abc import Callable
+from typing import assert_type
+from warnings import deprecated
+
+class Wrapper[T]:
+    def __call__(self, *args: object, **kwargs: object) -> T: ...
+    def wrapped(self) -> T: ...
+
+def wrap[**P, T](fn: Callable[P, T]) -> Wrapper[T]: ...
+
+@wrap
+@deprecated("Use another function")
+def old_function() -> None: ...
+
+assert_type(old_function, Wrapper[None])  # E: `old_function` is deprecated
+assert_type(old_function(1), None)  # E: `old_function` is deprecated
+assert_type(old_function.wrapped(), None)  # E: `old_function` is deprecated
+
+@wrap
+def current_function() -> None: ...
+
+assert_type(current_function(1), None)
+    "#,
+);
+
+testcase!(
+    test_deprecated_union_decorator,
+    r#"
+from collections.abc import Callable
+from typing import assert_type
+from warnings import deprecated
+
+def cache[**P, T](fn: Callable[P, T]) -> Callable[P, T] | Callable[[str], T]: ...
+
+@deprecated("Use another function")
+@cache
+def old_function(value: str) -> str: ...
+
+assert_type(old_function(""), str)  # E: `old_function` is deprecated
+_ = old_function  # E: `old_function` is deprecated
+
+@cache
+@deprecated("Use another function")
+def inner_deprecated(value: str) -> str: ...
+
+assert_type(inner_deprecated(""), str)  # E: `inner_deprecated` is deprecated
+_ = inner_deprecated  # E: `inner_deprecated` is deprecated
+
+@cache
+def current_function(value: str) -> str: ...
+
+assert_type(current_function(""), str)
+_ = current_function
+    "#,
+);
+
+testcase!(
+    test_deprecated_union_callback_decorator,
+    r#"
+from collections.abc import Callable
+from typing import Protocol, assert_type
+from warnings import deprecated
+
+class P(Protocol):
+    @deprecated("Use another callback")
+    def __call__(self, x: int) -> int: ...
+
+def dec(fn: Callable[[int], int]) -> P | None: ...
+
+@dec
+def f(x: int) -> int: ...
+
+if f is not None:
+    assert_type(f(1), int)  # E: Use another callback
+
+def direct_dec(fn: Callable[[int], int]) -> P: ...
+
+@direct_dec
+def direct(x: int) -> int: ...
+
+_ = direct
+assert_type(direct(1), int)  # E: Use another callback
+
+@deprecated("Use another function")
+@direct_dec
+def both(x: int) -> int: ...
+
+_ = both  # E: Use another function
+assert_type(both(1), int)  # E: Use another function
+    "#,
+);
+
+testcase!(
+    test_deprecated_union_expression,
+    r#"
+from collections.abc import Callable
+from typing import assert_type
+from warnings import deprecated
+
+@deprecated("Use new instead")
+def old(x: int) -> int: ...
+
+def new(x: int) -> int: ...
+
+def select(flag: bool, cb: Callable[[int], int] | None) -> None:
+    g = old if flag else new  # E: `old` is deprecated
+    h = cb or old  # E: `old` is deprecated
+    _ = flag and old  # E: `old` is deprecated
+    _ = old if flag else old  # E: `old` is deprecated  # E: `old` is deprecated
+    _ = cb or (old if flag else new)  # E: `old` is deprecated
+    assert_type(g(1), int)  # E: `old` is deprecated
+    assert_type(h(1), int)  # E: `old` is deprecated
+    "#,
+);
+
+testcase!(
+    test_union_decorator_method_binding,
+    r#"
+from collections.abc import Awaitable, Callable
+from typing import assert_type
+
+def maybe_async[**P, T](fn: Callable[P, T]) -> Callable[P, T] | Callable[P, Awaitable[T]]: ...
+
+class C:
+    @maybe_async
+    def instance(self, value: int) -> str: ...
+
+    @staticmethod
+    @maybe_async
+    def static(value: int) -> str: ...
+
+    @classmethod
+    @maybe_async
+    def class_method(cls, value: int) -> str: ...
+
+c = C()
+assert_type(c.instance(1), str | Awaitable[str])
+assert_type(C.instance(c, 1), str | Awaitable[str])
+assert_type(c.static(1), str | Awaitable[str])
+assert_type(C.static(1), str | Awaitable[str])
+assert_type(c.class_method(1), str | Awaitable[str])
+assert_type(C.class_method(1), str | Awaitable[str])
+    "#,
+);
+
+testcase!(
+    test_deprecated_aggregate_callee,
+    r#"
+from collections.abc import Callable
+from typing import assert_type
+from warnings import deprecated
+
+@deprecated("Use new instead")
+def old(value: int) -> int: ...
+
+def new(value: int) -> int: ...
+
+def select(flag: bool, cb: Callable[[int], int] | None) -> None:
+    assert_type((old if flag else new)(1), int)  # E: `old` is deprecated
+    assert_type((old or new)(1), int)  # E: `old` is deprecated
+    assert_type((old if flag else old)(1), int)  # E: `old` is deprecated  # E: `old` is deprecated
+    assert_type((cb or old)(1), int)  # E: `old` is deprecated
+    assert_type((cb or (old if flag else new))(1), int)  # E: `old` is deprecated
+    assert_type((chosen := old if flag else new)(1), int)  # E: `old` is deprecated
+    (old if flag else 0)(1)  # E: `old` is deprecated  # E: Expected a callable
+    "#,
+);
+
+testcase!(
+    test_deprecated_aggregate_call_only_metadata,
+    r#"
+from collections.abc import Callable
+from typing import Protocol, assert_type, overload
+from warnings import deprecated
+
+class P(Protocol):
+    @deprecated("Deprecated callback")
+    def __call__(self, value: int) -> int: ...
+
+def dec(fn: Callable[[int], int]) -> P: ...
+
+@dec
+def wrapped(value: int) -> int: ...
+
+@overload
+@deprecated("Deprecated int overload")
+def overloaded(value: int) -> int: ...
+@overload
+def overloaded(value: str) -> str: ...
+def overloaded(value: int | str) -> int | str: ...
+
+def invoke(flag: bool, p: P, q: P) -> None:
+    assert_type((p if flag else q)(1), int)  # E: Deprecated callback
+    assert_type((p or q)(1), int)  # E: Deprecated callback
+    assert_type((wrapped if flag else p)(1), int)  # E: Deprecated callback
+    assert_type((wrapped or p)(1), int)  # E: Deprecated callback
+    assert_type((overloaded if flag else overloaded)(1), int)  # E: Deprecated int overload
+    assert_type((overloaded or overloaded)(1), int)  # E: Deprecated int overload
+    assert_type((overloaded if flag else overloaded)(""), str)
+    "#,
+);
 
 testcase!(
     test_deprecated_call_3_12,
@@ -772,6 +978,11 @@ def identity[T](cls: type[T]) -> type[T]:
 class Old: ...
 
 Old()  # E: `Old` is deprecated
+alias = Old  # E: `Old` is deprecated
+alias()  # E: `Old` is deprecated
+
+def accepts_subclass(cls: type[Old]) -> None:  # E: `Old` is deprecated
+    cls()
     "#,
 );
 
@@ -982,6 +1193,27 @@ f("foo") # No error
 );
 
 testcase!(
+    test_deprecated_overload_selected_by_receiver,
+    r#"
+from typing import overload
+from warnings import deprecated
+
+class C[T]:
+    @deprecated("DEPRECATED")
+    @overload
+    def f(self: "C[int]", x: int) -> int: ...
+    @overload
+    def f(self: "C[str]", x: str) -> str: ...
+    def f(self, x: int | str) -> int | str:
+        return x
+
+def test(ci: C[int], cs: C[str]):
+    ci.f(0)  # E: Call to deprecated overload `C.f`
+    cs.f("foo") # No error
+    "#,
+);
+
+testcase!(
     test_nondeprecated_overload_shutil,
     r#"
 import shutil
@@ -1018,7 +1250,7 @@ reduce(max, [1,2])
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/3265
+// https://github.com/pyrefly-org/pyrefly/issues/3265
 // All of these iterators should have element type int without diagnostics.
 testcase!(
     test_iter_container_literal,
@@ -1140,7 +1372,7 @@ class A[T]:
     def __new__(cls: type[Self], x: T) -> Self: ...
 
 # A[int] is a generic alias, which doesn't resolve to custom __new__
-o = A[int].__new__(A[int], 42) # E: Missing positional argument `args` in function `types.GenericAlias.__new__` # E: `A[int]` is not assignable to upper bound `GenericAlias` of type variable `Self@GenericAlias` # E: Argument `Literal[42]` is not assignable to parameter `origin` with type `type[Any]` in function `types.GenericAlias.__new__`
+o = A[int].__new__(A[int], 42) # E: Missing positional argument `args` in function `types.GenericAlias.__new__` # E: While checking parameter `cls`: `A[int]` is not assignable to upper bound `GenericAlias` of type variable `Self@GenericAlias` # E: Argument `Literal[42]` is not assignable to parameter `origin` with type `type[Any]` in function `types.GenericAlias.__new__`
 assert_type(o, A[int])
 
 # Receiver type binding is preserved
@@ -1256,7 +1488,7 @@ def f(condition: bool):
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2914
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2914
 testcase!(
     test_non_callable_bool_attribute,
     r#"
@@ -1267,7 +1499,7 @@ assert BadBool()  # E: `__bool__` attribute of `BadBool` has type `int`, which i
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/3060
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/3060
 testcase!(
     test_setdefault_then_index,
     r#"
@@ -1290,7 +1522,7 @@ obj()  # E: Expected a callable, got `Uncallable`
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/4590
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/4590
 testcase!(
     test_call_instance_with_self_recursive_dunder_call,
     r#"
@@ -1649,5 +1881,229 @@ schema.update(
         ),
     }
 )
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5747
+testcase!(
+    test_deprecated_reused_functions,
+    r#"
+from typing import LiteralString, assert_type
+from warnings import deprecated
+
+mark = deprecated("Use new instead", category=None)
+alias = mark
+assert_type(mark, deprecated)
+assert_type(type(mark), type[deprecated])
+assert_type(mark.message, LiteralString)
+deprecated(1)  # E: Argument `Literal[1]` is not assignable to parameter `message`
+
+def original(x: int) -> int: ...
+known_message = mark(original)  # E: Use new instead
+assert_type(known_message(1), int)  # E: Use new instead
+
+@mark
+def first(x: int) -> int: ...
+
+@alias
+def second(x: str) -> str: ...
+
+assert_type(first(1), int)  # E: Use new instead
+assert_type(second("x"), str)  # E: Use new instead
+first("x")  # E: Use new instead # E: Argument `Literal['x']` is not assignable to parameter `x` with type `int`
+
+def current(x: int) -> int: ...
+assert_type(current(1), int)
+"#,
+);
+
+testcase!(
+    test_deprecated_reused_classes_and_methods,
+    r#"
+from typing import assert_type
+from warnings import deprecated as configure
+
+mark = configure("Use new instead")
+
+@mark
+class Old:
+    def method(self, x: int) -> int: ...
+    def self_reference(self) -> "Old": ...
+
+class Child(Old): ...  # E: Use new instead
+
+class Current:
+    @mark
+    def instance(self, x: int) -> int: ...
+
+    @classmethod
+    @mark
+    def class_method(cls, x: int) -> int: ...
+
+    @staticmethod
+    @mark
+    def static_method(x: int) -> int: ...
+
+old = Old()  # E: Use new instead
+assert_type(old.method(1), int)
+current = Current()
+assert_type(current.instance(1), int)  # E: Use new instead
+assert_type(Current.class_method(1), int)  # E: Use new instead
+assert_type(Current.static_method(1), int)  # E: Use new instead
+"#,
+);
+
+testcase!(
+    test_deprecated_reused_imported_decorator,
+    TestEnv::one(
+        "decorators",
+        r#"
+import typing_extensions as te
+mark = te.deprecated("Use new instead")
+"#,
+    ),
+    r#"
+from decorators import mark
+from typing import assert_type
+
+@mark
+def old(x: int) -> int: ...
+
+@mark
+class Old: ...
+
+assert_type(old(1), int)  # E: Use new instead
+Old()  # E: Use new instead
+"#,
+);
+
+testcase!(
+    test_deprecated_reused_overload,
+    TestEnv::one(
+        "library",
+        r#"
+from typing import overload
+from warnings import deprecated
+mark = deprecated("Only int is deprecated")
+
+@overload
+@mark
+def choose(x: int) -> int: ...
+
+@overload
+def choose(x: str) -> str: ...
+
+def choose(x: int | str) -> int | str:
+    return x
+"#,
+    ),
+    r#"
+from library import choose
+from typing import assert_type
+assert_type(choose("ok"), str)
+assert_type(choose(1), int)  # E: Only int is deprecated
+"#,
+);
+
+testcase!(
+    test_deprecated_reused_annotation_and_call,
+    r#"
+from typing import LiteralString, assert_type
+from warnings import deprecated
+
+def message() -> LiteralString: ...
+mark: deprecated = deprecated("Use new instead")
+unknown_message = deprecated(message())
+
+@mark
+def old(x: int) -> int: ...
+
+@unknown_message
+def other(x: int) -> int: ...
+
+def original(x: int) -> int: ...
+wrapped = unknown_message(original)  # E: `original` is deprecated
+assert_type(old(1), int)  # E: `old` is deprecated
+assert_type(other(1), int)  # E: `other` is deprecated
+assert_type(wrapped(1), int)  # E: `original` is deprecated
+assert_type(original(1), int)
+
+class Marker:
+    def __call__[T](self, arg: T, /) -> T: ...
+
+unrelated = Marker()
+@unrelated
+def current(x: int) -> int: ...
+assert_type(current(1), int)
+"#,
+);
+
+testcase!(
+    test_deprecated_decorator_class_metadata_cycle,
+    r#"
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import assert_type
+
+@dataclass
+class A:
+    b: B | None = None
+
+@dataclass
+class B(A): ...
+
+assert_type(B().b, B | None)
+"#,
+);
+
+testcase!(
+    test_deprecated_call_with_alias,
+    r#"
+from warnings import deprecated as _deprecated
+
+@_deprecated("Use new_func instead")
+def old_func() -> None:
+    pass
+
+old_func()  # E: `old_func` is deprecated
+    "#,
+);
+
+testcase!(
+    test_deprecated_call_with_module_alias,
+    r#"
+import warnings as w
+
+@w.deprecated("Use new_func instead")
+def old_func() -> None:
+    pass
+
+old_func()  # E: `old_func` is deprecated
+    "#,
+);
+
+testcase!(
+    test_deprecated_overload_import_alias,
+    TestEnv::one(
+        "library",
+        r#"
+import typing
+from warnings import deprecated as mark
+
+@typing.overload
+@mark("Only int is deprecated")
+def choose(x: int) -> int: ...
+
+@typing.overload
+def choose(x: str) -> str: ...
+
+def choose(x: int | str) -> int | str:
+    return x
+"#,
+    ),
+    r#"
+from library import choose
+choose("ok")
+choose(1)  # E: Only int is deprecated
 "#,
 );

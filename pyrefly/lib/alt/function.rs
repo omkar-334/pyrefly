@@ -5,8 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::iter::once;
+use std::iter::successors;
 use std::sync::Arc;
 
 use dupe::Dupe;
@@ -24,14 +25,13 @@ use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::function::FuncDefId;
-use pyrefly_types::identity::IdentityIgnored;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::LitStyle;
-use pyrefly_types::meta_shape_dsl::ShapeDslFunction;
-use pyrefly_types::meta_shape_dsl::ShapeTransform;
-use pyrefly_types::meta_shape_dsl::validate_shape_dsl_functions;
 use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedAnchor;
 use pyrefly_types::quantified::QuantifiedIdentity;
+use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::type_level_dsl::ParsedTypeShapeDslFunction;
 use pyrefly_types::type_var::PreInferenceVariance;
@@ -41,9 +41,11 @@ use pyrefly_types::types::BoundMethod;
 use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::TParamsSource;
+use pyrefly_types::types::UnpackKind;
 use pyrefly_util::display::pluralize;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::prelude::SliceExt;
+use pyrefly_util::prelude::VecExt;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Expr;
 use ruff_python_ast::Identifier;
@@ -65,7 +67,9 @@ use crate::alt::types::decorated_function::Decorator;
 use crate::alt::types::decorated_function::SpecialDecorator;
 use crate::alt::types::decorated_function::UndecoratedFunction;
 use crate::alt::unwrap::HintRef;
+use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::Binding;
+use crate::binding::binding::BindingUndecoratedFunction;
 use crate::binding::binding::FunctionDefData;
 use crate::binding::binding::FunctionParameter;
 use crate::binding::binding::Key;
@@ -73,12 +77,16 @@ use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyDecoratedFunction;
 use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyUndecoratedFunction;
 use crate::binding::classmethod::MethodReceiverKind;
+use crate::config::base::ClassDecoratorBehavior;
 use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
+use crate::error::style::ErrorStyle;
 use crate::solver::solver::QuantifiedHandle;
+use crate::solver::solver::SubsetError;
 use crate::types::callable::Callable;
 use crate::types::callable::DefaultValue;
 use crate::types::callable::Param;
@@ -87,6 +95,7 @@ use crate::types::callable::PrefixParam;
 use crate::types::callable::Required;
 use crate::types::callable::params_are_gradual_variadic;
 use crate::types::class::ClassKind;
+use crate::types::env::TypeEnv;
 use crate::types::function::FuncDefIndex;
 use crate::types::function::FuncFlags;
 use crate::types::function::FuncMetadata;
@@ -94,6 +103,7 @@ use crate::types::function::Function;
 use crate::types::function::FunctionKind;
 use crate::types::function::PropertyMetadata;
 use crate::types::function::PropertyRole;
+use crate::types::keywords::DataclassFieldDefault;
 use crate::types::keywords::DataclassTransformMetadata;
 use crate::types::types::CalleeKind;
 use crate::types::types::Forall;
@@ -113,17 +123,17 @@ fn default_display_for_expr(expr: &Expr, source: &str) -> Option<String> {
     matches!(inner_expr, Expr::NumberLiteral(_)).then(|| source.to_owned())
 }
 
-fn is_class_property_decorator_class_object(cls: &Class) -> bool {
-    let cls_name = cls.name();
+fn is_class_property_decorator_class_object<E: TypeEnv + ?Sized>(env: &E, cls: &Class) -> bool {
+    let cls_name = cls.name(env);
     // Obviously this is just a very naive heuristic. But it's not a crazy convention
     // either and we have important customers that badly wants support of class properties.
     cls_name == "classproperty" || cls_name == "lazy_classproperty"
 }
 
-fn is_class_property_decorator_type(ty: &Type) -> bool {
+fn is_class_property_decorator_type<E: TypeEnv + ?Sized>(env: &E, ty: &Type) -> bool {
     match ty {
-        Type::ClassDef(cls) => is_class_property_decorator_class_object(cls),
-        Type::ClassType(cls) => is_class_property_decorator_class_object(cls.class_object()),
+        Type::ClassDef(cls) => is_class_property_decorator_class_object(env, cls),
+        Type::ClassType(cls) => is_class_property_decorator_class_object(env, cls.class_object()),
         _ => false,
     }
 }
@@ -153,6 +163,44 @@ struct FunctionParamsResult {
     paramspec: Option<Quantified>,
     /// Maps parameter names to their resolved types for unannotated parameters.
     resolved_param_types: SmallMap<Name, Type>,
+}
+
+/// Annotation positions in the override's written signature. Positional indices
+/// include its receiver; matching normalizes that slot separately on each side.
+enum OverrideCorrespondence {
+    PositionalOnly(usize),
+    PositionalOrKeyword { index: usize, name: Name },
+    KeywordOnly(Name),
+    Return,
+    Varargs,
+    Kwargs,
+}
+
+impl OverrideCorrespondence {
+    fn for_target(def: &FunctionDefData, target: &AnnotationTarget) -> Option<Self> {
+        match target {
+            AnnotationTarget::Return(_) => Some(Self::Return),
+            AnnotationTarget::ArgsParam(_) => Some(Self::Varargs),
+            AnnotationTarget::KwargsParam(_) => Some(Self::Kwargs),
+            AnnotationTarget::Param(name) => {
+                let params = &def.parameters;
+                if let Some(index) = params.posonlyargs.iter().position(|p| &p.name().id == name) {
+                    return Some(Self::PositionalOnly(index));
+                }
+                if let Some(index) = params.args.iter().position(|p| &p.name().id == name) {
+                    return Some(Self::PositionalOrKeyword {
+                        index: params.posonlyargs.len() + index,
+                        name: name.clone(),
+                    });
+                }
+                if params.kwonlyargs.iter().any(|p| &p.name().id == name) {
+                    return Some(Self::KeywordOnly(name.clone()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 struct ParentParamHints {
@@ -263,14 +311,23 @@ impl DecoratorParamHints {
     }
 }
 
+/// How a class decorator's result affects the type bound to the class's name.
+enum ClassDecoratorResult {
+    /// The result replaces the class.
+    Applied(Type),
+    /// The decorator explicitly returns `type[Any]`, which erases the class interface.
+    Erased,
+    /// The result is unknown, so the class is kept and the decorator is reported as untyped.
+    Untyped,
+    /// The class is kept without a report.
+    Kept,
+}
+
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
-    fn decorator_param_hints(
-        &self,
-        decorators: &[(Type, TextRange)],
-    ) -> Option<DecoratorParamHints> {
+    fn decorator_param_hints(&self, decorators: &[(Type, usize)]) -> Option<DecoratorParamHints> {
         decorators.iter().rev().find_map(|(decorator_ty, _)| {
             decorator_ty
-                .callable_first_param(self.heap)
+                .callable_first_param(self.heap, self)
                 .and_then(|param_ty| {
                     param_ty
                         .toplevel_callable_signatures()
@@ -281,6 +338,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
+    /// The range of the name in the `def` statement of an undecorated function.
+    fn function_name_range(&self, idx: Idx<KeyUndecoratedFunction>) -> TextRange {
+        self.bindings().get(idx).def.name.range()
+    }
+
     pub fn solve_function_binding(
         &self,
         idx: Idx<KeyDecoratedFunction>,
@@ -289,11 +351,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         let function_binding = self.bindings().get(idx);
         let undecorated = self.get_idx(function_binding.undecorated_idx);
-        let def_ty = self.get_idx(idx);
+        let undecorated_range = self.function_name_range(function_binding.undecorated_idx);
         if !function_binding.is_contiguous {
             self.error(
                 errors,
-                undecorated.id_range(),
+                undecorated_range,
                 ErrorKind::InvalidOverload,
                 "@overload signatures must be immediately followed by another @overload or the implementation".to_owned(),
             );
@@ -303,23 +365,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if function_binding.successor.is_none() {
                 // This is the last definition in the chain. We should produce an overload type.
                 let mut acc = Vec1::new((
-                    undecorated.id_range(),
-                    (*def_ty).clone(),
+                    undecorated_range,
+                    (*self.get_idx(idx)).clone(),
                     undecorated.metadata.clone(),
                 ));
                 let mut impl_before_overload_range = None;
                 while let Some(predecessor_idx) = self.step_pred(predecessor) {
                     let predecessor_binding = self.bindings().get(predecessor_idx);
                     let predecessor_undecorated = self.get_idx(predecessor_binding.undecorated_idx);
+                    let predecessor_range =
+                        self.function_name_range(predecessor_binding.undecorated_idx);
                     if predecessor_undecorated.metadata.flags.is_overload {
                         let predecessor_ty = self.get_idx(predecessor_idx);
                         acc.push((
-                            predecessor_undecorated.id_range(),
+                            predecessor_range,
                             (*predecessor_ty).clone(),
                             predecessor_undecorated.metadata.clone(),
                         ));
                     } else {
-                        impl_before_overload_range = Some(predecessor_undecorated.id_range());
+                        impl_before_overload_range = Some(predecessor_range);
                         break;
                     }
                 }
@@ -389,25 +453,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     })
                 }
             } else {
-                (*def_ty).clone()
+                (*self.get_idx(idx)).clone()
             }
         } else {
-            let mut acc = Vec::new();
-            while let Some(predecessor_idx) = self.step_pred(predecessor) {
-                let predecessor_binding = self.bindings().get(predecessor_idx);
-                let predecessor_undecorated = self.get_idx(predecessor_binding.undecorated_idx);
-                if !predecessor_undecorated.metadata.flags.is_overload {
-                    break;
-                }
-                let predecessor_ty = self.get_idx(predecessor_idx);
-                acc.push((
-                    predecessor_undecorated.id_range(),
-                    (*predecessor_ty).clone(),
-                    predecessor_undecorated.metadata.clone(),
-                ));
-            }
-            acc.reverse();
-            self.check_decorator_consistency_with_implementation(&acc, undecorated, errors);
+            let acc = self.preceding_overloads(predecessor);
+            self.check_decorator_consistency_with_implementation(
+                &acc,
+                undecorated,
+                undecorated_range,
+                errors,
+            );
             if let Ok(defs) = Vec1::try_from_vec(acc) {
                 if defs.len() == 1 {
                     self.error(
@@ -427,14 +482,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         defs,
                         errors,
                     );
-                    self.check_signature_consistency(&sigs, def_ty, undecorated, errors);
+                    // The implementation's signature is checked by
+                    // `BindingExpect::OverloadImplementation`.
                     Type::Overload(Overload {
                         signatures: sigs.mapped(|(_, sig)| sig),
                         metadata: Box::new(metadata),
                     })
                 }
             } else {
-                (*def_ty).clone()
+                (*self.get_idx(idx)).clone()
             }
         };
 
@@ -496,9 +552,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         decorators: &[Idx<KeyDecorator>],
         legacy_tparams: &[Idx<KeyLegacyTypeParam>],
         parent: &NestingContext,
-        shape_dsl_def: Option<Arc<ShapeDslFunction>>,
         type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
-        uses_shape_dsl_ir_name: Option<ShortIdentifier>,
         errors: &ErrorCollector,
     ) -> UndecoratedFunction {
         let defining_cls = class_key.and_then(|k| self.get_idx(*k).0.dupe());
@@ -523,55 +577,47 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             calls_super_method,
             ..Default::default()
         };
+        let pytest_param_hints = self.pytest_parametrize_parameter_types(decorators, errors);
         let mut found_class_property = false;
-        let decorators = Box::from_iter(decorators.iter().filter_map(|k| {
-            let decorator = self.get_idx(*k);
-            let range = self.bindings().idx_to_key(*k).range();
-            let keep = match self.get_special_decorator(decorator) {
-                // Filter `@disjoint_base` out before generic decorator application,
-                // otherwise it would produce a misleading bad-specialization error.
-                Some(SpecialDecorator::DisjointBase) => {
-                    self.error(
-                        errors,
-                        range,
-                        ErrorKind::BadFunctionDefinition,
-                        "`@disjoint_base` cannot be applied to a function".to_owned(),
-                    );
-                    false
-                }
-                Some(special_decorator) => {
-                    if is_top_level_function {
-                        self.check_top_level_function_decorator(&special_decorator, range, errors);
-                    }
-                    !self.set_flag_from_special_decorator(&mut flags, &special_decorator)
-                }
-                None => {
-                    if is_class_property_decorator_type(&decorator.ty) {
-                        found_class_property = true;
-                    }
-                    if matches!(
-                        &decorator.ty,
-                        Type::Any(AnyStyle::Implicit | AnyStyle::Explicit)
-                    ) {
+        let decorators =
+            Box::from_iter(decorators.iter().enumerate().filter_map(|(position, k)| {
+                let decorator = self.get_idx(*k);
+                let range = self.bindings().idx_to_key(*k).range();
+                let keep = match self.get_special_decorator(decorator) {
+                    // Filter `@disjoint_base` out before generic decorator application,
+                    // otherwise it would produce a misleading bad-specialization error.
+                    Some(SpecialDecorator::DisjointBase) => {
                         self.error(
                             errors,
                             range,
-                            ErrorKind::UntypedFunctionDecorator,
-                            format!(
-                                "Untyped function decorator obscures the type of function `{}`",
-                                def.name
-                            ),
+                            ErrorKind::BadFunctionDefinition,
+                            "`@disjoint_base` cannot be applied to a function".to_owned(),
                         );
+                        false
                     }
-                    true
+                    Some(special_decorator) => {
+                        if is_top_level_function {
+                            self.check_top_level_function_decorator(
+                                &special_decorator,
+                                range,
+                                errors,
+                            );
+                        }
+                        !self.set_flag_from_special_decorator(&mut flags, &special_decorator)
+                    }
+                    None => {
+                        if is_class_property_decorator_type(self, &decorator.ty) {
+                            found_class_property = true;
+                        }
+                        true
+                    }
+                };
+                if keep {
+                    Some((decorator.ty.clone(), position))
+                } else {
+                    None
                 }
-            };
-            if keep {
-                Some((decorator.ty.clone(), range))
-            } else {
-                None
-            }
-        }));
+            }));
 
         let mut decorator_param_hints = self.decorator_param_hints(&decorators);
         let mut parent_param_hints = if flags.is_override {
@@ -625,7 +671,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Name::new_static("Receiver"),
                     QuantifiedIdentity::new(
                         self.module().name(),
-                        AnchorIndex::first(def.name.range),
+                        AnchorIndex::first(QuantifiedAnchor::Function(def_index)),
                         QuantifiedOrigin::MethodReceiver,
                     ),
                     None,
@@ -645,23 +691,42 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self_type = None;
         }
 
-        if defining_cls.is_some()
-            && flags.is_classmethod
-            && !flags.is_staticmethod
-            && flags.property_metadata.is_none()
+        // Methods with an implicit receiver need a positional parameter (or `*args`)
+        // for it. Covers classmethods, instance methods, and `__new__` (an implicit
+        // staticmethod that still takes `cls`). Skip `@no_type_check` for ordinary
+        // instance methods, properties/staticmethods other than `__new__`, and
+        // unresolved custom decorators that may reshape the signature.
+        // See https://github.com/pyrefly-org/pyrefly/issues/5295 and #5294.
+        let missing_receiver_param = defining_cls.is_some()
             && decorators.is_empty()
             && def.parameters.posonlyargs.is_empty()
             && def.parameters.args.is_empty()
             && def.parameters.vararg.is_none()
-        {
+            && (is_dunder_new
+                || (flags.is_classmethod
+                    && !flags.is_staticmethod
+                    && flags.property_metadata.is_none())
+                || (self_type.is_some()
+                    && !flags.is_classmethod
+                    && !flags.is_staticmethod
+                    && !flags.has_no_type_check));
+        if missing_receiver_param {
+            let message = if flags.is_classmethod || is_dunder_new {
+                format!(
+                    "Class method `{}` must accept the class as its first positional parameter",
+                    def.name
+                )
+            } else {
+                format!(
+                    "Instance method `{}` must accept the instance as its first positional parameter",
+                    def.name
+                )
+            };
             self.error(
                 errors,
                 def.name.range(),
                 ErrorKind::BadFunctionDefinition,
-                format!(
-                    "Class method `{}` must accept the class as its first positional parameter",
-                    def.name
-                ),
+                message,
             );
         }
 
@@ -671,7 +736,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // classmethods including `__init_subclass__`/`__class_getitem__`, properties, and
         // `__new__`); it is `None` for staticmethods and top-level functions. A variadic-only
         // receiver lands in `vararg`, so `.first()` here correctly yields `None`.
-        // See https://github.com/facebook/pyrefly/issues/3729.
+        // See https://github.com/pyrefly-org/pyrefly/issues/3729.
         if self_type.is_some()
             && let Some(first) = def
                 .parameters
@@ -695,7 +760,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // and the assigned value, so any further required parameter is unreachable at
         // runtime. The decorator path attaches property metadata without checking the
         // signature against `property.__init__`, so validate it here.
-        // See https://github.com/facebook/pyrefly/issues/4918.
+        // See https://github.com/pyrefly-org/pyrefly/issues/4918.
         // Skip when custom (non-special) decorators remain between `@property` and
         // the function, since they may reshape the signature before `@property`
         // sees it (e.g. homeassistant Spotify's `@ensure_item` turns
@@ -749,6 +814,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             flags.facts().is_stub(),
             &mut self_type,
             &mut decorator_param_hints,
+            &pytest_param_hints,
             &mut parent_param_hints,
             errors,
         );
@@ -766,62 +832,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let tparams = Arc::new(tparams);
         let func_id = Arc::new(FuncDefId {
             qname: QName::new(def.name.clone(), parent.dupe(), self.module().dupe()),
-            cls: defining_cls.clone(),
+            cls: defining_cls,
             def_index,
         });
 
-        let kind = if let Some(dsl_fn) = shape_dsl_def {
-            // Build the transitive closure of helper functions this DSL function calls,
-            // then validate cross-function call signatures.
-            let module_dsl_fns = self.bindings().metadata().shape_dsl_functions();
-            let fn_closure = compute_transitive_helpers(&dsl_fn, module_dsl_fns);
-            if let Err(type_errors) = validate_shape_dsl_functions(&fn_closure) {
-                for err in &type_errors {
-                    self.error(
-                        errors,
-                        err.range,
-                        ErrorKind::InvalidArgument,
-                        format!("@shape_dsl_function type error: {}", err.message),
-                    );
-                }
-                // Fall back to a normal function — the DSL evaluator must
-                // never run on a program that failed type checking.
-                FunctionKind::from_definition(func_id)
-            } else {
-                FunctionKind::ShapeDsl(func_id, dsl_fn, IdentityIgnored(fn_closure))
-            }
-        } else {
-            FunctionKind::from_definition(func_id)
-        };
-
-        // Resolve the IR function reference from @uses_shape_dsl(ir_fn) and
-        // populate `flags.shape_transform` with the DSL function it points to.
-        if let Some(ir_identifier) = uses_shape_dsl_ir_name {
-            let ir_type = self.get(&Key::BoundName(ir_identifier)).ty().clone();
-            if let Type::Function(func) = &ir_type
-                && let FunctionKind::ShapeDsl(_, dsl_fn, fn_closure) = &func.metadata.kind
-            {
-                flags.shape_transform = Some(Arc::new(ShapeTransform {
-                    dsl_fn: dsl_fn.clone(),
-                    fn_closure: fn_closure.clone(),
-                }));
-            } else {
-                self.error(
-                    errors,
-                    ir_identifier.range(),
-                    ErrorKind::InvalidArgument,
-                    "`@uses_shape_dsl` argument does not resolve to a `@shape_dsl_function`"
-                        .to_owned(),
-                );
-            }
-        }
+        let kind = FunctionKind::from_definition(func_id);
 
         flags.has_gradual_variadic_params = params_are_gradual_variadic(&params);
         let metadata = FuncMetadata { kind, flags };
 
         UndecoratedFunction {
             def_index,
-            identifier: ShortIdentifier::new(&def.name),
             metadata,
             decorators,
             tparams,
@@ -836,9 +857,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub fn decorated_function_type(
         &self,
         def: &UndecoratedFunction,
-        stmt: &FunctionDefData,
+        binding: &BindingUndecoratedFunction,
         errors: &ErrorCollector,
     ) -> Type {
+        let stmt = &binding.def;
         let ret = self
             .get(&Key::ReturnType(ShortIdentifier::new(&stmt.name)))
             .ty()
@@ -850,10 +872,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // don't report the error for `__init__` methods
             && (stmt.name.id != dunder::INIT || def.defining_cls.is_none())
         {
+            let is_public_name = |name: &str| !name.starts_with('_') || name.ends_with("__");
+            let is_public = is_public_name(stmt.name.as_str())
+                && successors(Some(&binding.parent), |context| context.parent()).all(|context| {
+                    !context.is_function()
+                        && context
+                            .identifier()
+                            .is_none_or(|id| is_public_name(self.module().code_at(id.range())))
+                });
             self.error(
                 errors,
                 stmt.name.range(),
-                ErrorKind::UnannotatedReturn,
+                if is_public {
+                    ErrorKind::UnannotatedPublicReturn
+                } else {
+                    ErrorKind::UnannotatedReturn
+                },
                 format!("`{}` is missing a return annotation", stmt.name),
             );
         }
@@ -876,6 +910,66 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ErrorKind::EmptyBody,
                 "Function body cannot consist only of `...` when the return type is not `None`"
                     .to_owned(),
+            );
+        }
+        if def.defining_cls.is_some()
+            && def.metadata.flags.is_abstract_method
+            && def.metadata.flags.body_kind == BodyKind::Other
+            && !def.metadata.flags.has_no_type_check
+        {
+            self.error(
+                errors,
+                stmt.name.range(),
+                ErrorKind::AbstractMethodWithImplementation,
+                format!(
+                    "`{}` is decorated with `@abstractmethod` but has an implementation",
+                    def.metadata.kind.format(self, self.module().name())
+                ),
+            );
+        }
+        // Compare only types the user wrote: an inferred getter return (e.g. `None` from a
+        // `pass` body) or an unannotated value parameter is not evidence of a mismatch.
+        // Overload signatures are skipped because the implementation states the full
+        // accepted type, and custom decorators may reshape the setter's parameters.
+        if def.decorators.is_empty()
+            && !def.metadata.flags.is_overload
+            && let Some(property) = &def.metadata.flags.property_metadata
+            && matches!(property.role, PropertyRole::Setter)
+            && property
+                .getter
+                .toplevel_func_metadata()
+                .is_some_and(|getter| !getter.flags.is_return_inferred)
+            && let Some(getter_ty) = property.getter.callable_return_type(self.heap, self)
+            && let Some(Param::Pos(_, value_ty, _) | Param::PosOnly(_, value_ty, _)) =
+                def.params.get(1)
+            && let Some(annotation) = stmt.parameters.iter().nth(1).and_then(|p| p.annotation())
+            && self.is_provably_disjoint(value_ty, &getter_ty)
+        {
+            self.error(
+                errors,
+                annotation.range(),
+                ErrorKind::PropertyTypeMismatch,
+                format!(
+                    "Setter for property `{}` accepts `{}`, which cannot overlap the getter type `{}`",
+                    stmt.name,
+                    self.display(value_ty.clone()),
+                    self.display(getter_ty),
+                ),
+            );
+        }
+        if def.defining_cls.is_some()
+            && def.metadata.flags.is_abstract_method
+            && def.metadata.flags.has_final_decoration
+            && !def.metadata.flags.has_no_type_check
+        {
+            self.error(
+                errors,
+                stmt.name.range(),
+                ErrorKind::BadFunctionDefinition,
+                format!(
+                    "`{}` cannot be both `@abstractmethod` and `@final`",
+                    def.metadata.kind.format(self, self.module().name())
+                ),
             );
         }
         // The first parameter of a non-static method is the implicit self/cls
@@ -913,7 +1007,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if matches!(&ret, Type::TypeGuard(_) | Type::TypeIs(_)) {
                 self.validate_type_guard_positional_argument_count(
                     &def.params,
-                    def.id_range(),
+                    stmt.name.range(),
                     &def.defining_cls,
                     def.metadata.flags.is_staticmethod,
                     errors,
@@ -985,6 +1079,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
 
+        self.check_type_var_use(def, &ret, &stmt.name, errors);
+
         let callable = if let Some(q) = &def.paramspec {
             Callable::concatenate(
                 def.params
@@ -1021,7 +1117,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         cls,
                         &stmt.name.id,
                         &callable,
-                        def.id_range(),
+                        stmt.name.range(),
                         allow_subclass_receiver,
                         errors,
                     );
@@ -1030,7 +1126,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         cls,
                         &stmt.name.id,
                         &callable,
-                        def.id_range(),
+                        stmt.name.range(),
                         allow_subclass_receiver,
                         errors,
                     );
@@ -1053,6 +1149,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.validate_shape_extension_function_parameters(stmt, &def.params, &tparams, errors);
 
         let mut metadata = def.metadata.clone();
+        metadata.flags.unresolved_imports =
+            Some(callable.classify_unresolved_imports(Some(tparams.as_ref())));
         self.record_shape_flag_constructor_sources(
             stmt,
             &def.params,
@@ -1078,43 +1176,170 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
         .forall(tparams);
         ty = self.move_return_tparams_of_type(ty);
-        for (decorator, range) in def.decorators.iter().rev() {
-            // Blame only the decorator that turns a known type into an unknown one. A decorator
-            // whose own type is `Any` is reported where the decorators are collected, and a
-            // decorator applied to an already-unknown type did not cause it.
-            let was_known = !ty.is_any() && !ty.has_top_level_implicit_any();
-            ty =
-                self.apply_function_decorator(decorator.clone(), ty, &def.metadata, *range, errors);
-            if was_known && !decorator.is_any() && ty.has_top_level_implicit_any() {
-                self.error(
-                    errors,
-                    *range,
-                    ErrorKind::UntypedFunctionDecorator,
-                    format!(
-                        "Untyped function decorator obscures the type of function `{}`",
-                        stmt.name
-                    ),
-                );
+        for (decorator, position) in def.decorators.iter().rev() {
+            let range = self
+                .bindings()
+                .idx_to_key(binding.decorators[*position])
+                .range();
+            // Blame only the decorator that introduces top-level `Any`. An outer decorator
+            // applied to an already-erased type did not cause the loss.
+            let was_known = !ty.as_unions().iter().any(Type::is_any);
+            ty = self.apply_function_decorator(decorator.clone(), ty, &def.metadata, range, errors);
+            if was_known {
+                let diagnostic = if ty.has_top_level_implicit_any() {
+                    Some((
+                        ErrorKind::UntypedFunctionDecorator,
+                        "Untyped function decorator",
+                    ))
+                } else if ty
+                    .as_unions()
+                    .iter()
+                    .any(|member| matches!(member, Type::Any(AnyStyle::Explicit)))
+                {
+                    Some((
+                        ErrorKind::AnyFunctionDecorator,
+                        "Function decorator with explicit `Any`",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((kind, description)) = diagnostic {
+                    self.error(
+                        errors,
+                        range,
+                        kind,
+                        format!(
+                            "{description} obscures the type of function `{}`",
+                            stmt.name
+                        ),
+                    );
+                }
             }
         }
         if def.metadata.flags.is_cached_property && def.metadata.flags.is_return_inferred {
             // Inner decorators see the original return type. The completed getter describes
             // the writable cached value, so inferred literals must be widened.
             ty.transform_toplevel_callable_signatures(|callable, _| {
-                callable.ret = callable.ret.clone().promote_implicit_literals(self.stdlib);
+                callable.ret = callable.ret.clone().promote(self.stdlib);
             });
         }
         self.validate_singledispatch_dispatcher_signature(
             &ty,
             DispatcherDef {
                 params: &def.params,
-                id_range: def.id_range(),
+                id_range: stmt.name.range(),
                 defining_cls: def.defining_cls.as_ref(),
                 is_staticmethod: def.metadata.flags.is_staticmethod,
             },
             errors,
         );
         ty
+    }
+
+    /// Exempt a repeated whole-annotation `Any` when the effective inherited
+    /// position has explicit-style `Any`. This includes inference, inherited
+    /// hints, and generic substitution, but not an unannotated implicit `Any`.
+    pub(crate) fn override_base_dictates_any(
+        &self,
+        override_func: Idx<KeyUndecoratedFunction>,
+        target: &AnnotationTarget,
+    ) -> bool {
+        let func = self.bindings().get(override_func);
+        let class_key = func
+            .class_key
+            .expect("an override annotation belongs to a method");
+        let class = self.get_idx(class_key);
+        let Some(cls) = &class.0 else {
+            return false;
+        };
+        let Some(correspondence) = OverrideCorrespondence::for_target(&func.def, target) else {
+            return false;
+        };
+        // Read decorators without solving the function itself: its signature
+        // depends on the annotation whose diagnostic is being filtered.
+        let mut child_has_receiver = true;
+        let mut accessor = None;
+        for idx in &func.decorators {
+            match self.get_special_decorator(self.get_idx(*idx)) {
+                Some(SpecialDecorator::StaticMethod(_)) => child_has_receiver = false,
+                Some(SpecialDecorator::Property(..) | SpecialDecorator::CachedProperty(..)) => {
+                    accessor = Some(PropertyRole::Getter);
+                }
+                Some(SpecialDecorator::PropertySetter(_)) => accessor = Some(PropertyRole::Setter),
+                Some(SpecialDecorator::PropertyDeleter(_)) => {
+                    accessor = Some(PropertyRole::DeleterDecorator);
+                }
+                _ => {}
+            }
+        }
+        // __new__ receives cls even though it is represented as a staticmethod.
+        let is_new = func.def.name.id == dunder::NEW;
+        child_has_receiver |= is_new;
+        let Some(base) = self.inherited_callable_for_override(cls, &func.def.name.id, accessor)
+        else {
+            return false;
+        };
+        let base_has_receiver = is_new || matches!(&base, Type::BoundMethod(_));
+        // Only async declarations introduce an implicit coroutine wrapper.
+        let unwrap_base_coroutine = func.def.is_async
+            && base
+                .toplevel_func_metadata()
+                .is_some_and(|meta| meta.flags.is_async);
+        let is_explicit_any = |ty: &Type| matches!(ty, Type::Any(AnyStyle::Explicit));
+        base.toplevel_callable_signatures().any(|(sig, _)| {
+            let items: &[Param] = match &sig.params {
+                Params::List(params) | Params::Partial(params) => params.items(),
+                _ => &[],
+            };
+            // Stored signatures include the receiver consumed by binding (or by
+            // __new__). A variadic receiver shares its slot with caller arguments.
+            let base_receiver = base_has_receiver
+                && matches!(items.first(), Some(Param::Pos(..) | Param::PosOnly(..)));
+            let caller_items = &items[usize::from(base_receiver)..];
+            let positional_dictates = |index: usize| {
+                if child_has_receiver && index == 0 {
+                    return base_receiver && is_explicit_any(items[0].as_type());
+                }
+                let index = index - usize::from(child_has_receiver);
+                caller_items
+                    .iter()
+                    .filter_map(|p| match p {
+                        Param::Pos(_, ty, _) | Param::PosOnly(_, ty, _) => Some(ty),
+                        _ => None,
+                    })
+                    .nth(index)
+                    .is_some_and(is_explicit_any)
+            };
+            let keyword_dictates = |name: &Name| {
+                caller_items.iter().any(|p| match p {
+                    Param::Pos(param_name, ty, _) | Param::KwOnly(param_name, ty, _) => {
+                        param_name == name && is_explicit_any(ty)
+                    }
+                    _ => false,
+                })
+            };
+            match &correspondence {
+                OverrideCorrespondence::Return => {
+                    is_explicit_any(&sig.ret)
+                        || (unwrap_base_coroutine
+                            && self
+                                .unwrap_coroutine(&sig.ret)
+                                .is_some_and(|(_, _, ret)| is_explicit_any(&ret)))
+                }
+                OverrideCorrespondence::PositionalOnly(index) => positional_dictates(*index),
+                OverrideCorrespondence::PositionalOrKeyword { index, name } => {
+                    positional_dictates(*index)
+                        || (!(child_has_receiver && *index == 0) && keyword_dictates(name))
+                }
+                OverrideCorrespondence::KeywordOnly(name) => keyword_dictates(name),
+                OverrideCorrespondence::Varargs => caller_items
+                    .iter()
+                    .any(|p| matches!(p, Param::Varargs(_, ty) if is_explicit_any(ty))),
+                OverrideCorrespondence::Kwargs => caller_items
+                    .iter()
+                    .any(|p| matches!(p, Param::Kwargs(_, ty) if is_explicit_any(ty))),
+            }
+        })
     }
 
     pub fn get_special_decorator<'a>(
@@ -1128,7 +1353,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             return Some(SpecialDecorator::PropertyDeleter(&decorator.ty));
         }
-        match decorator.ty.callee_kind() {
+        match decorator.ty.callee_kind(self) {
             Some(CalleeKind::Function(FunctionKind::Overload)) => Some(SpecialDecorator::Overload),
             Some(CalleeKind::Class(ClassKind::StaticMethod(name))) => {
                 Some(SpecialDecorator::StaticMethod(name))
@@ -1137,10 +1362,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(SpecialDecorator::ClassMethod(name))
             }
             Some(CalleeKind::Class(ClassKind::Property(name))) => {
-                Some(SpecialDecorator::Property(name))
+                Some(SpecialDecorator::Property(name, None))
+            }
+            Some(CalleeKind::Class(ClassKind::Class))
+                if let Some(cls) = self.property_subclass(&decorator.ty) =>
+            {
+                Some(SpecialDecorator::Property(
+                    cls.name(self).clone(),
+                    Some(cls),
+                ))
             }
             Some(CalleeKind::Class(ClassKind::CachedProperty(name))) => {
-                Some(SpecialDecorator::CachedProperty(name))
+                let descriptor_class = match &decorator.ty {
+                    Type::ClassDef(cls) => {
+                        Some(self.promote_nontypeddict_silently_to_classtype(cls))
+                    }
+                    Type::SpecializedClassDef(cls) => Some(cls.clone()),
+                    _ => None,
+                };
+                Some(SpecialDecorator::CachedProperty(name, descriptor_class))
             }
             Some(CalleeKind::Class(ClassKind::EnumMember)) => Some(SpecialDecorator::EnumMember),
             Some(CalleeKind::Function(FunctionKind::Override)) => Some(SpecialDecorator::Override),
@@ -1155,15 +1395,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 Some(SpecialDecorator::PropertySetter(&decorator.ty))
             }
-            _ if let Type::KwCall(call) = &decorator.ty
+            _ if let Some(call) = decorator.ty.kw_call()
                 && call.has_function_kind(FunctionKind::DataclassTransform) =>
             {
                 Some(SpecialDecorator::DataclassTransformCall(&call.keywords))
-            }
-            _ if let Type::KwCall(call) = &decorator.ty
-                && call.has_function_kind(FunctionKind::UsesShapeDsl) =>
-            {
-                Some(SpecialDecorator::UsesShapeDsl)
             }
             Some(CalleeKind::Function(FunctionKind::DefinesAssertShape)) => {
                 Some(SpecialDecorator::DefinesAssertShape)
@@ -1203,21 +1438,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 flags.is_classmethod = true;
                 true
             }
-            SpecialDecorator::Property(_) => {
+            SpecialDecorator::Property(_, descriptor_class) => {
                 flags.property_metadata = Some(PropertyMetadata {
                     role: PropertyRole::Getter,
                     getter: self.heap.mk_any_error(),
                     setter: None,
                     has_deleter: false,
+                    descriptor_class: descriptor_class.clone().map(Box::new),
                 });
                 true
             }
-            SpecialDecorator::CachedProperty(_) => {
+            SpecialDecorator::CachedProperty(_, descriptor_class) => {
                 flags.property_metadata = Some(PropertyMetadata {
                     role: PropertyRole::Getter,
                     getter: self.heap.mk_any_error(),
                     setter: None,
                     has_deleter: false,
+                    descriptor_class: descriptor_class.clone().map(Box::new),
                 });
                 flags.is_cached_property = true;
                 true
@@ -1245,6 +1482,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         getter: metadata.getter.clone(),
                         setter: metadata.setter.clone(),
                         has_deleter: metadata.has_deleter,
+                        descriptor_class: metadata.descriptor_class.clone(),
                     });
                 }
                 true
@@ -1255,7 +1493,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             SpecialDecorator::DataclassTransformCall(kws) => {
                 flags.dataclass_transform_metadata =
-                    Some(DataclassTransformMetadata::from_type_map(kws));
+                    Some(DataclassTransformMetadata::from_type_map(kws, self));
                 true
             }
             SpecialDecorator::AbstractMethod => {
@@ -1264,13 +1502,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             SpecialDecorator::NoTypeCheck => {
                 flags.has_no_type_check = true;
-                true
-            }
-            SpecialDecorator::UsesShapeDsl => {
-                // The actual shape_transform flag is populated after the decorator
-                // loop in undecorated_function, where uses_shape_dsl_ir_name is
-                // available. Returning true here just filters the decorator out of
-                // the list so it doesn't go through the generic decorator pipeline.
                 true
             }
             SpecialDecorator::DefinesAssertShape => {
@@ -1298,49 +1529,76 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(default) => {
                 let display =
                     default_display_for_expr(default, self.module().code_at(default.range()));
-                let ty = match check {
-                    Some((expected_ty, tcc)) => {
-                        let mut qs = SmallSet::new();
-                        expected_ty.collect_quantifieds(&mut qs);
-                        if qs.is_empty() {
-                            self.expr_check(default, check, errors)
-                        } else {
-                            let owner = Owner::new();
-                            let upper_mp = qs
-                                .iter()
-                                .map(|q| (*q, owner.push(q.upper_bound(self.stdlib, self.heap))))
-                                .collect();
-                            let upper_ty = expected_ty.clone().subst(&upper_mp);
-                            // Check if the default is compatible with the parameter type.
-                            let default_errors = self.error_collector();
-                            self.expr_check(default, Some((&upper_ty, tcc)), &default_errors);
-                            if !default_errors.has_hard() {
-                                // The default is compatible; re-infer using the original expected
-                                // type so that Quantifieds (which will be freshened on each call)
-                                // end up in the default.
-                                self.expr_infer_with_hint(
-                                    default,
-                                    Some(HintRef::soft(expected_ty)),
-                                    errors,
-                                )
-                            } else {
-                                errors.extend(default_errors);
-                                // The default is not compatible; use the parameter type to avoid
-                                // cascading errors on calls.
-                                expected_ty.clone()
-                            }
-                        }
-                    }
-                    None => self.expr_check(default, None, errors),
-                };
-                // Mark literals as explicit so we don't promote them.
-                let ty = ty.with_literal_style(LitStyle::Explicit);
+                let ty = self.infer_checked_default(default, check, errors);
                 Required::Optional(Some(match display {
                     Some(d) => DefaultValue::with_display(ty, d),
                     None => DefaultValue::new(ty),
                 }))
             }
             None => Required::Required,
+        }
+    }
+
+    /// Infer a default expression against an optional expected type.
+    ///
+    /// When the expected type contains a type variable, the default is checked
+    /// against that variable's upper bound. A compatible default is inferred again
+    /// with the original type as a hint, so the variable can appear in the result.
+    /// An incompatible default is reported and replaced with the expected type, so
+    /// later calls do not repeat the error. Literals stay explicit.
+    fn infer_checked_default(
+        &self,
+        default: &Expr,
+        check: Option<(&Type, &dyn Fn() -> TypeCheckContext)>,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let ty = match check {
+            Some((expected_ty, tcc)) => {
+                let mut qs = SmallSet::new();
+                expected_ty.collect_quantifieds(&mut qs);
+                if qs.is_empty() {
+                    self.expr_check(default, check, errors)
+                } else {
+                    let owner = Owner::new();
+                    let upper_mp = qs
+                        .iter()
+                        .map(|q| (*q, owner.push(q.upper_bound(self, self.heap))))
+                        .collect();
+                    let upper_ty = expected_ty.clone().subst(&upper_mp);
+                    let default_errors = self.error_collector();
+                    self.expr_check(default, Some((&upper_ty, tcc)), &default_errors);
+                    if !default_errors.has_hard() {
+                        self.expr_infer_with_hint(default, Some(HintRef::soft(expected_ty)), errors)
+                    } else {
+                        errors.extend(default_errors);
+                        expected_ty.clone()
+                    }
+                }
+            }
+            None => self.expr_check(default, None, errors),
+        };
+        ty.with_literal_style(LitStyle::Explicit)
+    }
+
+    /// Infer a dataclass field default the same way as a parameter default.
+    pub fn field_default_for_expr(
+        &self,
+        value: &Expr,
+        annotated: Option<&Type>,
+        errors: &ErrorCollector,
+    ) -> DataclassFieldDefault {
+        let tcc = || {
+            TypeCheckContext::of_kind(TypeCheckKind::FunctionParameterDefault(Name::new_static(
+                "default",
+            )))
+        };
+        // A default that cannot solve a type variable only needs its inferred type.
+        let check = annotated
+            .filter(|ty| ty.contains_type_variable())
+            .map(|ty| (ty, &tcc as _));
+        DataclassFieldDefault::Value {
+            ty: self.infer_checked_default(value, check, errors),
+            display: default_display_for_expr(value, self.module().code_at(value.range())),
         }
     }
 
@@ -1387,7 +1645,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let required = self.get_requiredness(default, check, is_stub, errors);
                 (param_ty, required, false)
             }
-            FunctionParameter::Unannotated(_, _, _) => {
+            FunctionParameter::Unannotated(_, _, _, docstring_annotation) => {
                 let required = self.get_requiredness(default, None, is_stub, errors);
                 // If this is the first parameter and there is a self type, resolve to `Self`.
                 // We only try to resolve the first param for now. Other unannotated params
@@ -1397,14 +1655,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ty.clone()
                 } else if let Some(hint) = hint {
                     hint.clone()
-                } else if let Required::Optional(Some(default_val)) = &required {
+                } else if let Some(ty) =
+                    docstring_annotation.and_then(|idx| self.get_idx(idx).annotation.ty.clone())
+                {
+                    // Docstrings rarely say that a parameter defaulting to `None` is optional.
+                    match &required {
+                        Required::Optional(Some(default_val))
+                            if default_val.ty.as_ref().is_some_and(Type::is_none) =>
+                        {
+                            self.union(ty, self.heap.mk_none())
+                        }
+                        _ => ty,
+                    }
+                } else if let Required::Optional(Some(default_val)) = &required
+                    && let Some(default_ty) = &default_val.ty
+                {
                     self.union(
                         self.heap.mk_any_implicit(),
-                        default_val
-                            .ty
+                        default_ty
                             .clone()
                             .with_literal_style(LitStyle::Implicit)
-                            .promote_implicit_literals(self.stdlib),
+                            .promote(self.stdlib),
                     )
                 } else {
                     self.heap.mk_any_implicit()
@@ -1428,6 +1699,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         is_stub: bool,
         self_type: &mut Option<Type>,
         decorator_param_hints: &mut Option<DecoratorParamHints>,
+        pytest_param_hints: &SmallMap<Name, Type>,
         parent_param_hints: &mut Option<ParentParamHints>,
         errors: &ErrorCollector,
     ) -> FunctionParamsResult {
@@ -1455,7 +1727,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 x.default.as_deref(),
                 is_stub,
                 self_type,
-                decorator_hint.or(parent_hint),
+                pytest_param_hints
+                    .get(&x.parameter.name.id)
+                    .cloned()
+                    .or(decorator_hint)
+                    .or(parent_hint),
                 errors,
             );
             if is_unannotated {
@@ -1489,7 +1765,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 x.default.as_deref(),
                 is_stub,
                 self_type,
-                decorator_hint.or(parent_hint),
+                pytest_param_hints
+                    .get(&x.parameter.name.id)
+                    .cloned()
+                    .or(decorator_hint)
+                    .or(parent_hint),
                 errors,
             );
             if is_unannotated {
@@ -1570,7 +1850,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 x.default.as_deref(),
                 is_stub,
                 self_type,
-                parent_hint,
+                pytest_param_hints
+                    .get(&x.parameter.name.id)
+                    .cloned()
+                    .or(parent_hint),
                 errors,
             );
             if is_unannotated {
@@ -1599,8 +1882,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 paramspec_kwargs = Some(q.clone());
             }
 
-            if let Type::Unpack(unpack) = &ty
-                && let Type::TypedDict(typed_dict) = &**unpack
+            if let Type::Unpack(unpack, UnpackKind::Kwargs) = &ty
+                && let Type::ClassType(typed_dict) = &**unpack
             {
                 for (name, _) in self.typed_dict_fields(typed_dict) {
                     if params.iter().any(|param| {
@@ -1703,8 +1986,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let name = match decorator {
             SpecialDecorator::StaticMethod(name) => name.as_str(),
             SpecialDecorator::ClassMethod(name) => name.as_str(),
-            SpecialDecorator::Property(name) => name.as_str(),
-            SpecialDecorator::CachedProperty(name) => name.as_str(),
+            SpecialDecorator::Property(name, _) => name.as_str(),
+            SpecialDecorator::CachedProperty(name, _) => name.as_str(),
             SpecialDecorator::EnumMember => "member",
             SpecialDecorator::Override => "override",
             SpecialDecorator::Final => "final",
@@ -1848,6 +2131,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if matches!(
                     q.identity().origin,
                     QuantifiedOrigin::Synthetic { is_self: true }
+                        | QuantifiedOrigin::UnboundMethodSelf
                 ) && let Restriction::Bound(bound) = q.restriction() =>
             {
                 Some(bound.clone())
@@ -1957,9 +2241,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             Type::ClassType(cls)
-                if cls.has_qname("functools", "_Wrapped")
+                if cls.is(KnownClass::FunctoolsWrapped)
                     || (original_decoratee.property_metadata().is_some()
-                        && cls.has_qname("functools", "_lru_cache_wrapper")) =>
+                        && cls.is(KnownClass::FunctoolsLruCacheWrapper)) =>
             {
                 original_decoratee.clone()
             }
@@ -1976,7 +2260,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if u.members.iter().any(|m| match m {
                     Type::Function(f) => f.signature.is_args_kwargs_wrapper(),
                     Type::Callable(c) => c.is_args_kwargs_wrapper(),
-                    Type::ClassType(cls) => cls.has_qname("functools", "_Wrapped"),
+                    Type::ClassType(cls) => cls.is(KnownClass::FunctoolsWrapped),
                     _ => false,
                 }) =>
             {
@@ -1997,6 +2281,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 original_decoratee.clone()
             }
+            Type::Union(u) => self.unions(u.members.into_map(|member| {
+                self.decorate_returned_callable(member, metadata, original_decoratee)
+            })),
             returned_ty => returned_ty,
         }
     }
@@ -2066,12 +2353,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return decoratee;
         }
         // Check if this is a decorator that's special-cased to preserve the decorated function's signature
-        if let Type::KwCall(call) = &decorator
+        if let Some(call) = decorator.kw_call()
             && call.func_metadata.kind.is_signature_preserving_decorator()
         {
             return decoratee;
         }
-        let wrapped = if let Type::KwCall(call) = &decorator
+        let wrapped = if let Some(call) = decorator.kw_call()
             && call.has_function_kind(FunctionKind::FunctoolsWraps)
         {
             call.keywords
@@ -2137,6 +2424,284 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.restore_decoratee_generics(decorated_value, application.decoratee_tparams);
         let widened = self.widen_singledispatch_never(decorated);
         self.singledispatch_dispatcher_as_callback(widened, &application.original_decoratee)
+    }
+
+    /// Report misused type variables that a function declares.
+    ///
+    /// A type variable that occurs exactly once, as a whole parameter or return type or as a
+    /// member of a union there, relates no types and can be replaced by its bound. A nested
+    /// occurrence such as `list[T]` is exempt because invariance can make it differ from
+    /// `list[object]`. Constrained type variables are exempt, matching pyright.
+    ///
+    /// A type variable in the return type that only parameters without a known default value
+    /// mention (a `...` default in a function whose body is `...`) is left unsolved by a call
+    /// that omits those arguments.
+    ///
+    /// Type variables with defaults are exempt from both checks: an unsolved one falls back to
+    /// its default.
+    fn check_type_var_use(
+        &self,
+        def: &UndecoratedFunction,
+        ret: &Type,
+        name: &Identifier,
+        errors: &ErrorCollector,
+    ) {
+        let signature_types = || def.params.iter().map(Param::as_type).chain(once(ret));
+        for q in def.tparams.iter() {
+            if q.default.is_some()
+                || !matches!(
+                    q.identity().origin,
+                    QuantifiedOrigin::Pep695 | QuantifiedOrigin::ScopedLegacy
+                )
+            {
+                continue;
+            }
+            let occurrences = |ty: &Type| {
+                let mut n = 0;
+                ty.for_each_quantified(&mut |x| {
+                    if x == q {
+                        n += 1;
+                    }
+                });
+                n
+            };
+
+            let is_q = |ty: &Type| matches!(ty, Type::Quantified(x) if **x == *q);
+            if q.kind() == QuantifiedKind::TypeVar
+                && !matches!(q.restriction, Restriction::Constraints(_))
+                && signature_types().map(&occurrences).sum::<usize>() == 1
+                && signature_types().any(|ty| match ty {
+                    Type::Union(union) => union.members.iter().any(is_q),
+                    _ => is_q(ty),
+                })
+            {
+                self.error(
+                    errors,
+                    name.range(),
+                    ErrorKind::UnnecessaryTypeVar,
+                    format!(
+                        "Type variable `{}` appears only once in the signature of `{name}`",
+                        q.name
+                    ),
+                );
+            }
+
+            let mut mentioning_params = def
+                .params
+                .iter()
+                .filter(|p| occurrences(p.as_type()) > 0)
+                .peekable();
+            if occurrences(ret) > 0
+                && let Some(first) = mentioning_params.peek().copied()
+                && mentioning_params.all(|p| {
+                    matches!(
+                        p,
+                        Param::PosOnly(_, _, Required::Optional(None))
+                            | Param::Pos(_, _, Required::Optional(None))
+                            | Param::KwOnly(_, _, Required::Optional(None))
+                    )
+                })
+            {
+                self.error(
+                    errors,
+                    name.range(),
+                    ErrorKind::PossiblyUnsolvedTypeVar,
+                    format!(
+                        "Type variable `{}` may go unsolved if a call to `{name}` omits argument `{}`",
+                        q.name,
+                        first
+                            .name()
+                            .expect("parameters of a function definition are named"),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether a return annotation explicitly opts out of tracking the class interface.
+    fn class_decorator_erases_class(&self, decorator: &Type) -> bool {
+        decorator.clone().into_unions().iter().any(|member| {
+            let inferred = member
+                .toplevel_func_metadata()
+                .is_some_and(|meta| meta.flags.is_return_inferred);
+            !inferred
+                && member.toplevel_callable_signatures().any(|(signature, _)| {
+                    signature.ret.clone().into_unions().iter().any(|ret| {
+                        matches!(ret, Type::Type(inner) if matches!(&**inner, Type::Any(AnyStyle::Explicit)))
+                    })
+                })
+        })
+    }
+
+    /// The type bound to a class's name after its decorators are applied, in application order,
+    /// according to `class-decorator-behavior`.
+    pub(crate) fn decorate_class(
+        &self,
+        cls: &Class,
+        decorators: &[Idx<KeyDecorator>],
+        errors: &ErrorCollector,
+    ) -> Type {
+        let mut ty = self.heap.mk_class_def(cls.dupe());
+        let behavior = self.solver().config.class_decorator_behavior;
+        // Like for functions, only the first decorator (in application order) that makes the
+        // result unknown is reported, unless the decorator itself is `Any`.
+        let mut obscured = false;
+        for decorator_key in decorators.iter().rev() {
+            let decorator = &self.get_idx(*decorator_key).ty;
+            let metadata = decorator
+                .kw_call()
+                .map(|call| &call.func_metadata)
+                .or_else(|| decorator.toplevel_func_metadata());
+            // Pyrefly models dataclass decorators directly rather than through their return types.
+            // Calling `final` would depend on the standard library classes it is used to define.
+            if decorator.is_error()
+                || metadata.is_some_and(|meta| {
+                    meta.flags.dataclass_transform_metadata.is_some()
+                        || matches!(
+                            meta.kind,
+                            FunctionKind::Dataclass
+                                | FunctionKind::DataclassTransform
+                                | FunctionKind::Final
+                        )
+                })
+            {
+                continue;
+            }
+            let decorator = match decorator {
+                Type::CallWithMetadata(call) => &call.return_ty,
+                _ => decorator,
+            };
+            let range = self.bindings().idx_to_key(*decorator_key).range();
+            let constructor = match decorator {
+                Type::ClassDef(cls) => Some(cls),
+                Type::Type(inner) if let Type::ClassType(cls) = &**inner => {
+                    Some(cls.class_object())
+                }
+                _ => None,
+            };
+            // A class whose `__new__` has no return annotation may return anything.
+            let callable = if constructor.is_some_and(|cls| {
+                self.get_class_member_with_defining_class(cls, &dunder::NEW)
+                    .is_some_and(|new| new.value.is_function_without_return_annotation())
+            }) {
+                self.heap.mk_any_implicit()
+            } else if let Type::ClassType(instance) = decorator
+                && let Some(call) = self.instance_as_dunder_call(instance)
+            {
+                // An instance decorator is checked through its `__call__` method.
+                call
+            } else {
+                decorator.clone()
+            };
+            let decorator_is_any = matches!(
+                decorator,
+                Type::Any(AnyStyle::Implicit | AnyStyle::Explicit)
+            );
+            let result = match behavior {
+                ClassDecoratorBehavior::Ignore => {
+                    // Decorators are not called in this mode, so whether a decorator returns an
+                    // unknown type is read from its signatures.
+                    let returns_unknown = |callable: &Type| {
+                        let mut signatures = callable.toplevel_callable_signatures().peekable();
+                        signatures.peek().is_some()
+                            && signatures.all(|(sig, _)| sig.ret.has_top_level_implicit_any())
+                    };
+                    if self.class_decorator_erases_class(&callable) {
+                        ClassDecoratorResult::Erased
+                    } else if decorator_is_any
+                        || match decorator {
+                            Type::ClassType(instance) => self
+                                .instance_as_dunder_call(instance)
+                                .is_some_and(|call| returns_unknown(&call)),
+                            _ => returns_unknown(decorator),
+                        }
+                    {
+                        ClassDecoratorResult::Untyped
+                    } else {
+                        ClassDecoratorResult::Kept
+                    }
+                }
+                ClassDecoratorBehavior::TypedOnly => {
+                    let decorated =
+                        self.apply_class_decorator(callable.clone(), ty.clone(), range, errors);
+                    let members = decorated.clone().into_unions();
+                    if decorated == ty {
+                        ClassDecoratorResult::Applied(decorated)
+                    } else if decorator_is_any
+                        || decorated.contains_implicit_any()
+                        || (members.iter().any(|member| {
+                            matches!(member, Type::Type(inner) if matches!(&**inner, Type::Any(AnyStyle::Explicit)))
+                        }) && !self.class_decorator_erases_class(&callable))
+                    {
+                        // An unknown result, or a `type[Any]` that the decorator doesn't
+                        // explicitly declare.
+                        ClassDecoratorResult::Untyped
+                    } else if members.iter().any(|member| match member {
+                        Type::Any(_) => true,
+                        Type::Type(inner) => inner.is_error(),
+                        _ => false,
+                    }) {
+                        // An explicit `Any` return, or the result of a failed call.
+                        ClassDecoratorResult::Kept
+                    } else {
+                        ClassDecoratorResult::Applied(decorated)
+                    }
+                }
+            };
+            match result {
+                ClassDecoratorResult::Applied(decorated) => ty = decorated,
+                ClassDecoratorResult::Erased => {
+                    ty = self.heap.mk_type_of(self.heap.mk_any_explicit());
+                }
+                ClassDecoratorResult::Untyped => {
+                    if !obscured || decorator_is_any {
+                        self.error(
+                            errors,
+                            range,
+                            ErrorKind::UntypedClassDecorator,
+                            format!(
+                                "Untyped class decorator may modify `{}` in unexpected ways",
+                                cls.name(self)
+                            ),
+                        );
+                    }
+                    obscured = true;
+                }
+                ClassDecoratorResult::Kept => {}
+            }
+        }
+        ty
+    }
+
+    /// Calls a class decorator with the class it decorates. A decorator that returns the class
+    /// it is given keeps the class definition itself.
+    fn apply_class_decorator(
+        &self,
+        decorator: Type,
+        decoratee: Type,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let call_target =
+            self.as_call_target_or_error(decorator, CallStyle::FreeForm, range, errors, None);
+        // Keep the class's type parameters concrete during inference, just as for generic
+        // function decorators. Promoting a class definition here would replace them with defaults.
+        let (decoratee_tparams, decoratee_arg) = match &decoratee {
+            Type::ClassDef(cls) => (
+                self.get_class_tparams(cls).cloned(),
+                self.heap.mk_type_of(self.instantiate(cls)),
+            ),
+            _ => (None, decoratee.clone()),
+        };
+        let arg = CallArg::ty(&decoratee_arg, range);
+        let decorated = self
+            .call_infer(call_target, &[arg], &[], range, errors, None, None, None)
+            .ty;
+        if decorated == decoratee_arg {
+            decoratee
+        } else {
+            self.restore_decoratee_generics(decorated, decoratee_tparams)
+        }
     }
 
     /// For a type guard function, validate whether it has at least one
@@ -2208,11 +2773,66 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ErrorKind::BadFunctionDefinition,
                 format!(
                     "Return type `{}` must be assignable to the first argument type `{}`",
-                    self.for_display(ty_narrow.clone()),
-                    self.for_display(ty_arg.as_type().clone())
+                    self.display(ty_narrow.clone()),
+                    self.display(ty_arg.as_type().clone())
                 ),
             );
         }
+    }
+
+    /// The `@overload` definitions immediately preceding a function, in source order, with the
+    /// range of each name.
+    fn preceding_overloads(
+        &self,
+        predecessor: &mut Option<Idx<Key>>,
+    ) -> Vec<(TextRange, Type, FuncMetadata)> {
+        let mut acc = Vec::new();
+        while let Some(predecessor_idx) = self.step_pred(predecessor) {
+            let predecessor_binding = self.bindings().get(predecessor_idx);
+            let predecessor_undecorated = self.get_idx(predecessor_binding.undecorated_idx);
+            if !predecessor_undecorated.metadata.flags.is_overload {
+                break;
+            }
+            let predecessor_ty = self.get_idx(predecessor_idx);
+            acc.push((
+                self.function_name_range(predecessor_binding.undecorated_idx),
+                (*predecessor_ty).clone(),
+                predecessor_undecorated.metadata.clone(),
+            ));
+        }
+        acc.reverse();
+        acc
+    }
+
+    /// If `implementation` implements the `@overload` definitions before it, check that its
+    /// signature is consistent with theirs.
+    pub fn check_overload_implementation(
+        &self,
+        implementation: Idx<KeyDecoratedFunction>,
+        predecessor: Idx<Key>,
+        errors: &ErrorCollector,
+    ) {
+        let undecorated = self.get_idx(self.bindings().get(implementation).undecorated_idx);
+        if undecorated.metadata.flags.is_overload {
+            return;
+        }
+        // With a single overload, there is no overloaded type to check against, and building the
+        // function's type reports that.
+        let Ok(overloads) = Vec1::try_from_vec(self.preceding_overloads(&mut Some(predecessor)))
+        else {
+            return;
+        };
+        if overloads.len() == 1 {
+            return;
+        }
+        // Building the overloaded type reports the errors from extracting the signatures.
+        let silent = ErrorCollector::new(errors.module().clone(), ErrorStyle::Never);
+        let sigs = self.extract_signatures(
+            undecorated.metadata.kind.function_name().as_ref(),
+            overloads,
+            &silent,
+        );
+        self.check_signature_consistency(&sigs, self.get_idx(implementation), undecorated, errors);
     }
 
     // Given the index to a function binding, return the previous function binding, if any.
@@ -2295,7 +2915,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     format!(
                         "`{}` has type `{}` after decorator application, which is not callable",
                         func,
-                        self.for_display(t)
+                        self.display(t)
                     ),
                 );
                         OverloadType::Function(Function {
@@ -2349,7 +2969,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn subst_function(&self, tparams: &TParams, func: Function) -> Function {
         let mp = tparams
             .as_vec()
-            .map(|p| (p, p.upper_bound(self.stdlib, self.heap)));
+            .map(|p| (p, p.upper_bound(self, self.heap)));
         match self
             .heap
             .mk_function(func)
@@ -2415,7 +3035,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Param::PosOnly(Some(name), _, Required::Optional(Some(default)))
                     | Param::Pos(name, _, Required::Optional(Some(default)))
                     | Param::KwOnly(name, _, Required::Optional(Some(default))) => {
-                        Some((name, &default.ty))
+                        default.ty.as_ref().map(|ty| (name, ty))
                     }
                     _ => None,
                 })
@@ -2472,11 +3092,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ErrorKind::InconsistentOverload,
                     format!(
                         "Overload signature `{}` is not consistent with implementation signature `{}`",
-                        self.for_display(
+                        self.display(
                             self.heap
                                 .mk_callable_from(original_overload_func.signature.clone())
                         ),
-                        self.for_display(self.heap.mk_callable_from(impl_sig.clone())),
+                        self.display(self.heap.mk_callable_from(impl_sig.clone())),
                     ),
                 );
                 for e in specialization_errors {
@@ -2487,7 +3107,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let impl_ret = impl_func.signature.ret.clone();
             self.check_type(
                 &overload_func.signature.ret,
-                &impl_ret.promote_implicit_literals(self.stdlib),
+                &impl_ret.promote(self.stdlib),
                 *range,
                 errors,
                 &|| {
@@ -2579,6 +3199,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         overloads: &[(TextRange, Type, FuncMetadata)],
         def: &UndecoratedFunction,
+        def_range: TextRange,
         errors: &ErrorCollector,
     ) {
         let is_static_method = def.metadata.flags.is_staticmethod
@@ -2622,7 +3243,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if def.metadata.flags.is_staticmethod != is_static_method {
             self.error(
                     errors,
-                    def.id_range(),
+                    def_range,
                     ErrorKind::InvalidOverload,
                     "If `@staticmethod` is present on any overload or the implementation, it should be on every overload and the implementation.".to_owned(),
                 );
@@ -2630,7 +3251,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if def.metadata.flags.is_classmethod != is_class_method {
             self.error(
                     errors,
-                    def.id_range(),
+                    def_range,
                     ErrorKind::InvalidOverload,
                     "If `@classmethod` is present on any overload or the implementation, it should be on every overload and the implementation.".to_owned(),
                 );
@@ -2671,13 +3292,55 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.bind_bound_method_type(&m.func, &m.obj, skip_instantiation, is_subset)
     }
 
+    /// Whether the first parameter of `function` can accept `receiver`. Type parameters on both
+    /// sides are replaced with `Any`, so this is false only if no specialization of `function`
+    /// could accept the receiver. As with the receiver of a non-overloaded call, a protocol class
+    /// may bind its classmethods even though it cannot be passed explicitly where `type[P]` is
+    /// expected.
+    pub fn accepts_receiver(&self, function: &Function, receiver: &Type) -> bool {
+        let any = self.heap.mk_any_implicit();
+        let erase_tparams = |ty: &Type| {
+            let mut ty = ty.clone();
+            ty.subst_mut_fn(&mut |_| Some(any.clone()));
+            ty
+        };
+        function.signature.get_first_param().is_none_or(|param| {
+            matches!(
+                self.is_subset_eq_with_reason(&erase_tparams(receiver), &erase_tparams(param)),
+                Ok(()) | Err(SubsetError::TypeOfProtocolNeedsConcreteClass(_))
+            )
+        })
+    }
+
+    /// Drop overloads whose first parameter cannot accept `receiver`, as decided by
+    /// `accepts_receiver`. If every overload would be dropped, `func` is returned unchanged so
+    /// that the callable stays usable.
+    fn filter_overloads_by_receiver(&self, func: Type, receiver: &Type) -> Type {
+        let Type::Overload(overload) = &func else {
+            return func;
+        };
+        let signatures = overload.signatures.iter().filter(|sig| {
+            let (OverloadType::Function(f) | OverloadType::Forall(Forall { body: f, .. })) = sig;
+            self.accepts_receiver(f, receiver)
+        });
+        match Vec1::try_from_vec(signatures.cloned().collect()) {
+            Ok(signatures) => self.heap.mk_overload(Overload {
+                signatures,
+                metadata: overload.metadata.clone(),
+            }),
+            Err(_) => func,
+        }
+    }
+
+    /// Bind `__new__` to `cls`, dropping overloads whose `cls` parameter cannot accept the
+    /// class object.
     pub fn bind_dunder_new(&self, t: &Type, cls: ClassType) -> Option<Type> {
-        self.bind_function(
-            t,
-            &self.heap.mk_type_of(self.heap.mk_class_type(cls)),
-            false,
-            &mut |a, b| self.is_subset_eq(a, b),
-        )
+        let cls_type = self.heap.mk_type_of(self.heap.mk_class_type(cls));
+        let t = self.filter_overloads_by_receiver(t.clone(), &cls_type);
+        let mut bound =
+            self.bind_function(&t, &cls_type, false, &mut |a, b| self.is_subset_eq(a, b))?;
+        self.expand_mut(&mut bound);
+        Some(bound)
     }
 
     /// Bind a `__init__` method for constructor callable conversion.
@@ -2685,7 +3348,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Does not instantiate type variables (they should be inferred at the call site).
     pub fn bind_dunder_init(&self, mut t: Type, cls: &ClassType) -> Type {
         let bound = if let Type::BoundMethod(m) = &t {
-            let mut func_type = m.func.clone().as_type();
+            let mut func_type = self.filter_overloads_by_receiver(m.func.clone().as_type(), &m.obj);
             // For each callable, set its return type to its first param's type (i.e. `self`).
             func_type.transform_toplevel_callable_signatures(|c: &mut Callable, _| {
                 if let Some(self_type) = c.get_first_param() {
@@ -2700,7 +3363,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Turn a `__init__` that could not be bound into a constructor callable by setting its return
             // type, without stripping the `self` parameter.
             let ret_type = t
-                .callable_first_param(self.heap)
+                .callable_first_param(self.heap, self)
                 .unwrap_or_else(|| self.heap.mk_class_type(cls.clone()));
             t.transform_toplevel_callable_signatures(|c: &mut Callable, _| {
                 c.ret = ret_type.clone()
@@ -2867,6 +3530,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             callable,
             self.uniques,
             is_subset,
+            self,
         )
     }
 
@@ -2888,7 +3552,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && let Some(Param::PosOnly(_, self_ty, _) | Param::Pos(_, self_ty, _)) =
                 param_list.items().first()
         {
-            let cls_name = cls.name();
+            let cls_name = cls.name(self);
             match self_ty {
                 Type::ClassType(cls_ty) => {
                     // The self type must be the defining class itself or a superclass of it.
@@ -2905,7 +3569,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 ErrorKind::InvalidAnnotation,
                                 format!(
                                     "`{method_name}` method self type `{}` is not a superclass of class `{cls_name}`",
-                                    self.for_display(self_ty.clone()),
+                                    self.display(self_ty.clone()),
                                 ),
                             )
                             .emit();
@@ -2957,8 +3621,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 ErrorKind::InvalidAnnotation,
                                 format!(
                                     "`{method_name}` method self type `{}` refers to class `{}`, which is not a superclass of class `{cls_name}`",
-                                    self.for_display(self_ty.clone()),
-                                    self.for_display((**inner).clone()),
+                                    self.display(self_ty.clone()),
+                                    self.display((**inner).clone()),
                                 ),
                             )
                             .emit();
@@ -2985,12 +3649,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && let Some(Param::PosOnly(_, cls_ty, _) | Param::Pos(_, cls_ty, _)) =
                 param_list.items().first()
         {
-            let cls_name = cls.name();
+            let cls_name = cls.name(self);
             match cls_ty {
                 Type::Type(f) if let Type::ClassType(inner_cls) = &**f => {
                     // Skipping validation for protocols is on par with Pyright's behavior.
                     // TODO: we could consider checking structural subtyping here.
-                    if inner_cls.name() != cls_name
+                    if inner_cls.name(self) != cls_name
                         && !self
                             .type_order()
                             .has_superclass(cls, inner_cls.class_object())
@@ -3006,8 +3670,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 ErrorKind::InvalidAnnotation,
                                 format!(
                                     "`{method_name}` method cls type `{}` refers to class `{}`, which is not a superclass of class `{cls_name}`",
-                                    self.for_display(cls_ty.clone()),
-                                    self.for_display((**f).clone()),
+                                    self.display(cls_ty.clone()),
+                                    self.display((**f).clone()),
                                 ),
                             )
                             .emit();
@@ -3026,7 +3690,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             ErrorKind::InvalidAnnotation,
                             format!(
                                 "`{method_name}` method cls type `{}` is not a valid `type[...]` annotation",
-                                self.for_display(cls_ty.clone()),
+                                self.display(cls_ty.clone()),
                             ),
                         )
                         .emit();
@@ -3034,35 +3698,4 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
     }
-}
-
-/// Compute the transitive closure of DSL helper functions called by `root`.
-///
-/// Starting from `root`, follows `call_targets()` through `module_dsl_fns`
-/// to collect every user-defined function reachable from `root`. The result
-/// always includes `root` itself as the first element.
-fn compute_transitive_helpers(
-    root: &Arc<ShapeDslFunction>,
-    module_dsl_fns: &[(Name, Arc<ShapeDslFunction>)],
-) -> Arc<Vec<Arc<ShapeDslFunction>>> {
-    let mut closure: Vec<Arc<ShapeDslFunction>> = vec![Arc::clone(root)];
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(root.name().to_owned());
-
-    let mut queue: Vec<String> = root.call_targets().into_iter().collect();
-    while let Some(name) = queue.pop() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        if let Some((_, dsl_fn)) = module_dsl_fns.iter().find(|(n, _)| n.as_str() == name) {
-            closure.push(Arc::clone(dsl_fn));
-            for target in dsl_fn.call_targets() {
-                if !visited.contains(&target) {
-                    queue.push(target);
-                }
-            }
-        }
-    }
-
-    Arc::new(closure)
 }

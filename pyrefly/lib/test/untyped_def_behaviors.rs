@@ -14,7 +14,8 @@ testcase!(
     test_function_check_and_inference_with_mode_infer_return_type,
     TestEnv::new_with_untyped_def_behavior(UntypedDefBehavior::CheckAndInferReturnType),
     r#"
-from typing import assert_type, Any, Callable, Coroutine, Generator, AsyncGenerator
+from types import CoroutineType
+from typing import assert_type, Any, Callable, Generator, AsyncGenerator
 
 x: int = ...  # E:
 
@@ -26,23 +27,23 @@ assert_type(f, Callable[[], int])
 async def async_f():
     oops: int = "oops"  # E:
     return x
-assert_type(async_f, Callable[[], Coroutine[Any, Any, int]])
+assert_type(async_f, Callable[[], CoroutineType[Any, Any, int]])
 
 def gen():
     oops: int = "oops"  # E:
     yield x
-assert_type(gen, Callable[[], Generator[int, Any, None]])
+assert_type(gen, Callable[[], Generator[int, object, None]])
 
 def gen_w_return():
     oops: int = "oops"  # E:
     yield x
     return x
-assert_type(gen_w_return, Callable[[], Generator[int, Any, int]])
+assert_type(gen_w_return, Callable[[], Generator[int, object, int]])
 
 async def async_gen():
     oops: int = "oops"  # E:
     yield x
-assert_type(async_gen, Callable[[], AsyncGenerator[int, Any]])
+assert_type(async_gen, Callable[[], AsyncGenerator[int, object]])
 "#,
 );
 
@@ -50,7 +51,8 @@ testcase!(
     test_function_check_and_inference_with_mode_infer_return_any,
     TestEnv::new_with_untyped_def_behavior(UntypedDefBehavior::CheckAndInferReturnAny),
     r#"
-from typing import assert_type, Any, Callable, Coroutine, Generator, AsyncGenerator
+from types import CoroutineType
+from typing import assert_type, Any, Callable, Generator, AsyncGenerator
 
 x: int = ...  # E:
 
@@ -62,7 +64,7 @@ assert_type(f, Callable[[], Any])
 async def async_f():
     oops: int = "oops"  # E:
     return x
-assert_type(async_f, Callable[[], Coroutine[Any, Any, Any]])
+assert_type(async_f, Callable[[], CoroutineType[Any, Any, Any]])
 
 def gen():
     oops: int = "oops"  # E:
@@ -86,7 +88,8 @@ testcase!(
     test_function_check_and_inference_with_mode_skip_and_infer_return_any,
     TestEnv::new_with_untyped_def_behavior(UntypedDefBehavior::SkipAndInferReturnAny),
     r#"
-from typing import assert_type, Any, Callable, Coroutine, Generator, AsyncGenerator
+from types import CoroutineType
+from typing import assert_type, Any, Callable, Generator, AsyncGenerator
 
 x: int = ...  # E:
 
@@ -98,7 +101,7 @@ assert_type(f, Callable[[], Any])
 async def async_f():
     oops: int = "oops"  # E:
     return x
-assert_type(async_f, Callable[[], Coroutine[Any, Any, Any]])
+assert_type(async_f, Callable[[], CoroutineType[Any, Any, Any]])
 
 def gen():
     oops: int = "oops"  # E:
@@ -255,7 +258,8 @@ testcase!(
     test_annotated_defs_check_and_transform_with_mode_infer_return_any,
     TestEnv::new_with_untyped_def_behavior(UntypedDefBehavior::CheckAndInferReturnAny),
     r#"
-from typing import assert_type, Any, Callable, Coroutine, Generator, AsyncGenerator
+from types import CoroutineType
+from typing import assert_type, Any, Callable, Generator, AsyncGenerator
 
 x: int = ...  # E:
 
@@ -267,7 +271,7 @@ assert_type(f, Callable[[], str])
 async def async_f() -> str:
     oops: int = "oops"  # E:
     return x  # E:
-assert_type(async_f, Callable[[], Coroutine[Any, Any, str]])
+assert_type(async_f, Callable[[], CoroutineType[Any, Any, str]])
 
 def gen() -> Generator[str, Any, None]:
     oops: int = "oops"  # E:
@@ -333,17 +337,18 @@ def missing_return(x: int) -> int:  # E: missing an explicit `return`
 );
 
 // State 1b: async/generators with check-unannotated-defs=false, infer-return-types=never.
-// Return types must always be Any (wrapped in Coroutine for async).
+// Return types must always be Any (wrapped in CoroutineType for async).
 testcase!(
     test_skip_check_no_infer_async_and_generators,
     TestEnv::new_skip_check_no_infer(),
     r#"
-from typing import assert_type, Any, Callable, Coroutine
+from types import CoroutineType
+from typing import assert_type, Any, Callable
 
-# Unannotated async: body analyzed for IDE, return type is Coroutine[Any, Any, Any]
+# Unannotated async: body analyzed for IDE, return type is CoroutineType[Any, Any, Any]
 async def async_f():
     return 42
-assert_type(async_f, Callable[[], Coroutine[Any, Any, Any]])
+assert_type(async_f, Callable[[], CoroutineType[Any, Any, Any]])
 
 # Unannotated generator: body analyzed for IDE, return type is Any
 def gen():
@@ -355,10 +360,10 @@ async def async_gen():
     yield 42
 assert_type(async_gen, Callable[[], Any])
 
-# Annotated async: return type is NOT inferred (still Any), wrapped in Coroutine
+# Annotated async: return type is NOT inferred (still Any), wrapped in CoroutineType
 async def annotated_async(x: int):
     return x + 1
-assert_type(annotated_async(0), Coroutine[Any, Any, Any])
+assert_type(annotated_async(0), CoroutineType[Any, Any, Any])
 
 # Annotated generator: return type is NOT inferred (still Any)
 def annotated_gen(x: int):
@@ -393,12 +398,13 @@ testcase!(
     test_skip_check_infer_annotated_async_and_generators,
     TestEnv::new_skip_check_infer_return_types(),
     r#"
-from typing import assert_type, Any, Callable, Coroutine, Generator, AsyncGenerator
+from types import CoroutineType
+from typing import assert_type, Any, Callable, Generator, AsyncGenerator
 
-# Unannotated async: body analyzed for IDE, return type is Coroutine[Any, Any, Any]
+# Unannotated async: body analyzed for IDE, return type is CoroutineType[Any, Any, Any]
 async def unannotated_async():
     return 42
-assert_type(unannotated_async, Callable[[], Coroutine[Any, Any, Any]])
+assert_type(unannotated_async, Callable[[], CoroutineType[Any, Any, Any]])
 
 # Unannotated generator: body analyzed for IDE, return type is Any
 def unannotated_gen():
@@ -408,17 +414,17 @@ assert_type(unannotated_gen, Callable[[], Any])
 # Annotated async: return type IS inferred
 async def annotated_async(x: int):
     return x + 1
-assert_type(annotated_async(0), Coroutine[Any, Any, int])
+assert_type(annotated_async(0), CoroutineType[Any, Any, int])
 
 # Annotated generator: return type IS inferred
 def annotated_gen(x: int):
     yield x
-assert_type(annotated_gen(0), Generator[int, Any, None])
+assert_type(annotated_gen(0), Generator[int, object, None])
 
 # Annotated async generator: return type IS inferred
 async def annotated_async_gen(x: int):
     yield x
-assert_type(annotated_async_gen(0), AsyncGenerator[int, Any])
+assert_type(annotated_async_gen(0), AsyncGenerator[int, object])
 "#,
 );
 
@@ -454,13 +460,14 @@ testcase!(
     test_check_all_no_infer_async_and_generators,
     TestEnv::new_check_all_no_infer(),
     r#"
-from typing import assert_type, Any, Callable, Coroutine
+from types import CoroutineType
+from typing import assert_type, Any, Callable
 
-# Unannotated async: body IS checked, return type is Coroutine[Any, Any, Any]
+# Unannotated async: body IS checked, return type is CoroutineType[Any, Any, Any]
 async def unannotated_async():
     oops: int = "oops"  # E:
     return 42
-assert_type(unannotated_async, Callable[[], Coroutine[Any, Any, Any]])
+assert_type(unannotated_async, Callable[[], CoroutineType[Any, Any, Any]])
 
 # Unannotated generator: body IS checked, return type is Any
 def unannotated_gen():
@@ -471,7 +478,7 @@ assert_type(unannotated_gen, Callable[[], Any])
 # Annotated async: body IS checked, return type is NOT inferred
 async def annotated_async(x: int):
     return x + 1
-assert_type(annotated_async(0), Coroutine[Any, Any, Any])
+assert_type(annotated_async(0), CoroutineType[Any, Any, Any])
 
 # Annotated generator: body IS checked, return type is NOT inferred
 def annotated_gen(x: int):
@@ -556,7 +563,7 @@ assert_type(C.__new__(D), D)
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/3561
+// https://github.com/pyrefly-org/pyrefly/issues/3561
 testcase!(
     test_no_type_check_suppresses_unannotated_return,
     TestEnv::new().enable_unannotated_return_error(),
@@ -576,7 +583,7 @@ def h():  # E: `h` is missing a return annotation
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/3561 — typing_extensions alias
+// https://github.com/pyrefly-org/pyrefly/issues/3561 — typing_extensions alias
 testcase!(
     test_no_type_check_typing_extensions_suppresses_unannotated_return,
     TestEnv::new().enable_unannotated_return_error(),
@@ -592,7 +599,7 @@ def g():  # E: `g` is missing a return annotation
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5133
+// https://github.com/pyrefly-org/pyrefly/issues/5133
 testcase!(
     test_init_method_unannotated_return,
     TestEnv::new().enable_unannotated_return_error(),
@@ -609,6 +616,109 @@ testcase!(
     r#"
 def __init__():  # E: `__init__` is missing a return annotation
     ...
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5132
+testcase!(
+    test_unannotated_public_return,
+    TestEnv::new().enable_unannotated_public_return_error(),
+    r#"
+from typing import Literal, assert_type, no_type_check
+
+def foo() -> int:
+    return _bar()
+
+def _bar():
+    return 1
+
+class _Baz:
+    def fn(self):
+        return 1
+
+    class Nested:
+        def method(self):
+            return 1
+
+def public():  # E: `public` is missing a return annotation
+    def local():
+        return 1
+    class Local:
+        def method(self):
+            return 1
+    return local()
+
+class Public:
+    def __init__(self):
+        pass
+
+    def method(self):  # E: `method` is missing a return annotation
+        return 1
+
+    def _private(self):
+        return 1
+
+    def __mangled(self):
+        return 1
+
+    def __str__(self):  # E: `__str__` is missing a return annotation
+        return "public"
+
+    @staticmethod
+    def static():  # E: `static` is missing a return annotation
+        return 1
+
+    @classmethod
+    def class_method(cls):  # E: `class_method` is missing a return annotation
+        return 1
+
+    @property
+    def prop(self):  # E: `prop` is missing a return annotation
+        return 1
+
+    class Nested:
+        def method(self):  # E: `method` is missing a return annotation
+            return 1
+
+    class _Private:
+        def method(self):
+            return 1
+
+async def async_public():  # E: `async_public` is missing a return annotation
+    return 1
+
+async def _async_private():
+    return 1
+
+@no_type_check
+def unchecked():
+    return 1
+
+def suppressed():  # pyrefly: ignore[unannotated-return]
+    return 1
+
+assert_type(foo(), int)
+assert_type(_bar(), Literal[1])
+assert_type(_Baz().fn(), Literal[1])
+assert_type(public(), Literal[1])
+"#,
+);
+
+testcase!(
+    test_unannotated_return_includes_private_functions,
+    TestEnv::new().enable_unannotated_return_error(),
+    r#"
+def public():  # E: `public` is missing a return annotation
+    def local():  # E: `local` is missing a return annotation
+        return 1
+    return local()
+
+def _private():  # E: `_private` is missing a return annotation
+    return 1
+
+class _Private:
+    def method(self):  # E: `method` is missing a return annotation
+        return 1
 "#,
 );
 
@@ -646,4 +756,30 @@ def unannotated():
         !ide_errors.collect_errors().ordinary.is_empty(),
         "Expected errors in IDE mode (Require::Everything)"
     );
+}
+
+#[test]
+fn test_unannotated_staticmethod_batch_skipped_body() {
+    use crate::state::errors::Errors;
+    use crate::state::require::Require;
+    use crate::test::util::TestEnv;
+
+    let code = r#"
+class C:
+    @staticmethod
+    def f(self):
+        self.phantom = 1
+
+c = C()
+_ = c.phantom
+"#;
+    let mut batch_env = TestEnv::new_skip_check_no_infer().with_run_require(Require::Errors);
+    batch_env.add("main", code);
+    let (batch_state, batch_handle) = batch_env.to_state();
+    let batch_errors: Errors = batch_state
+        .transaction()
+        .get_errors([&batch_handle("main")]);
+    let errs = batch_errors.collect_errors().ordinary;
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].msg().contains("has no attribute `phantom`"));
 }

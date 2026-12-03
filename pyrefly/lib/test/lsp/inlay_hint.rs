@@ -6,6 +6,8 @@
  */
 
 use pretty_assertions::assert_eq;
+use ruff_text_size::TextRange;
+use ruff_text_size::TextSize;
 
 use crate::state::lsp::AllOffPartial;
 use crate::state::lsp::InlayHintConfig;
@@ -67,6 +69,48 @@ def f(xs: list[int]) -> None:
         head_hint.edits.is_none(),
         "capture inlay hints must not be insertable"
     );
+}
+
+#[test]
+fn walrus_hint_insertability() {
+    for expression in [
+        "if (assigned := make()):\n    print(assigned)\n",
+        "print(assigned := make())\n",
+        "while (assigned := make()):\n    break\n",
+        "[assigned for _ in range(1) if (assigned := make())]\n",
+    ] {
+        let code = format!("def make() -> int:\n    return 1\n\nregular = make()\n{expression}");
+        let files = [("main", code.as_str())];
+        let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+        let handle = handles.get("main").unwrap();
+        let hints = state
+            .transaction()
+            .inlay_hints(handle, Default::default(), Default::default())
+            .unwrap();
+        let assigned_position =
+            TextSize::try_from(code.find("assigned :=").unwrap() + "assigned".len()).unwrap();
+        let assigned_hint = hints
+            .iter()
+            .find(|hint| hint.position == assigned_position)
+            .expect("the walrus target has a display hint");
+        assert_eq!(
+            assigned_hint
+                .label_parts
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            ": int"
+        );
+        assert!(assigned_hint.edits.is_none());
+
+        let regular_position =
+            TextSize::try_from(code.find("regular").unwrap() + "regular".len()).unwrap();
+        let regular_hint = hints
+            .iter()
+            .find(|hint| hint.position == regular_position)
+            .expect("the regular assignment has a display hint");
+        assert_eq!(regular_hint.edits.as_ref().unwrap().annotation, ": int");
+    }
 }
 
 #[test]
@@ -1414,7 +1458,7 @@ value = make()
 
 #[test]
 fn test_insertable_hint_module_name_bound_at_module_scope() {
-    let (annotation, imports) = insertable_hint(&[
+    let files = [
         LIB,
         (
             "main",
@@ -1426,10 +1470,14 @@ lib = 1
 value = make()
 "#,
         ),
-    ]);
-    // BUG: `lib = 1` rebinds the imported module before the annotation is evaluated.
-    assert_eq!(annotation, ": lib.Value");
-    assert_eq!(imports, "import lib\n");
+    ];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let hints = state
+        .transaction()
+        .inlay_hints(&handles["main"], Default::default(), Default::default())
+        .unwrap();
+    // `lib = 1` would shadow a generated `import lib`, and `Value` is bound locally.
+    assert!(hints.iter().all(|hint| hint.edits.is_none()));
 }
 
 #[test]
@@ -1449,9 +1497,8 @@ def f(x: int | str) -> int | str:
 g = f
 "#,
     )]);
-    // BUG: the annotation keeps only the first overload.
-    assert_eq!(annotation, ": Callable[[int], int]");
-    assert_eq!(imports, "from typing import Callable\n");
+    assert_eq!(annotation, ": Callable[..., Any]");
+    assert_eq!(imports, "from typing import Any, Callable\n");
 }
 
 #[test]
@@ -1465,9 +1512,8 @@ def identity[T](x: T) -> T:
 g = identity
 "#,
     )]);
-    // BUG: the annotation cannot declare `T`, so it is undefined where the hint is inserted.
-    assert_eq!(annotation, ": Callable[[T], T]");
-    assert_eq!(imports, "from typing import Callable\n");
+    assert_eq!(annotation, ": Callable[[Any], Any]");
+    assert_eq!(imports, "from typing import Any, Callable\n");
 }
 
 #[test]
@@ -1481,9 +1527,8 @@ def identity[T = int](x: T) -> T:
 g = identity
 "#,
     )]);
-    // BUG: the annotation cannot declare `T`, so it is undefined where the hint is inserted.
-    assert_eq!(annotation, ": Callable[[T], T]");
-    assert_eq!(imports, "from typing import Callable\n");
+    assert_eq!(annotation, ": Callable[[Any], Any]");
+    assert_eq!(imports, "from typing import Any, Callable\n");
 }
 
 #[test]
@@ -1497,9 +1542,8 @@ def f[**P](x: int = 0, *args: P.args, **kwargs: P.kwargs) -> int:
 g = f
 "#,
     )]);
-    // BUG: `P` is undefined where the hint is inserted, and `x` becomes required.
-    assert_eq!(annotation, ": Callable[Concatenate[int, P], int]");
-    assert_eq!(imports, "from typing import Callable, Concatenate\n");
+    assert_eq!(annotation, ": Callable[..., int]");
+    assert_eq!(imports, "from typing import Callable\n");
 }
 
 #[test]
@@ -1513,8 +1557,7 @@ def f(x: int = 0) -> int:
 g = f
 "#,
     )]);
-    // BUG: the annotation requires `x`, so calling `g()` becomes an error.
-    assert_eq!(annotation, ": Callable[[int], int]");
+    assert_eq!(annotation, ": Callable[..., int]");
     assert_eq!(imports, "from typing import Callable\n");
 }
 
@@ -1703,4 +1746,38 @@ class MyClass:
     assert_eq!(hints.len(), 1);
     // NewType is a callable alias, so `type[N]` is not a valid annotation to insert.
     assert!(hints[0].edits.is_none());
+}
+
+#[test]
+fn test_inlay_hints_in_range_limits_to_the_selection() {
+    let code = "\
+def f() -> int:
+    return 1
+
+yyy = f()
+zzz = f()
+";
+    let files = [("main", code)];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let all = transaction
+        .inlay_hints(handle, Default::default(), Default::default())
+        .unwrap();
+    let start = code.find("zzz").unwrap();
+    let zzz = TextRange::new(
+        TextSize::try_from(start).unwrap(),
+        TextSize::try_from(start + 3).unwrap(),
+    );
+    let limited = transaction
+        .inlay_hints_in_range(handle, Default::default(), Default::default(), zzz)
+        .unwrap();
+    assert!(all.len() > limited.len());
+    assert_eq!(limited.len(), 1);
+    let label: String = limited[0]
+        .label_parts
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect();
+    assert_eq!(label, ": int");
 }

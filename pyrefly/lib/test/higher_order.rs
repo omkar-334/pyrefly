@@ -12,7 +12,7 @@
 use crate::test::util::TestEnv;
 use crate::testcase;
 
-// Regression test for https://github.com/facebook/pyrefly/issues/5021.
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5021.
 testcase!(
     test_factory_callable_erases_return_only_type_parameter,
     r#"
@@ -29,7 +29,7 @@ reveal_type(make(tuple))  # E: revealed type: tuple[Unknown, ...]
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/5021.
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5021.
 testcase!(
     test_defaultdict_tuple_factory_erases_return_only_type_parameter,
     r#"
@@ -55,7 +55,7 @@ from typing import reveal_type
 def identity[S](f: Callable[[S], S]) -> Callable[[S], S]:
     return f
 
-def generic[T](x: T = ...) -> T:
+def generic[T](x: T = ...) -> T:  # E: Type variable `T` may go unsolved if a call to `generic` omits argument `x`
     ...
 
 result = identity(generic)
@@ -71,7 +71,7 @@ from typing import reveal_type
 
 def deco[**P, R](f: Callable[P, R]) -> Callable[P, R]: ...
 
-def generic[T](x: T = ...) -> T: ...
+def generic[T](x: T = ...) -> T: ...  # E: Type variable `T` may go unsolved if a call to `generic` omits argument `x`
 
 reveal_type(deco(generic))  # E: revealed type: [R](x: R = ...) -> R
 "#,
@@ -751,7 +751,7 @@ def f(x: int) -> float: ...  # E: Overload return type `float` is not assignable
 def f(x: str) -> str: ...  # E: Overload return type `str` is not assignable to implementation return type `None`
 def f(x): ...
 
-result = project(f, 1)  # E: Overload type was not compatible with solved type variables: S = int
+result = project(f, 1)  # E: While checking parameter `f`: Overload type was not compatible with solved type variables: S = int
 reveal_type(result)  # E: revealed type: (Never) -> int
 "#,
 );
@@ -769,7 +769,7 @@ def f(x: int) -> tuple[int, str]: ...  # E: Overload return type `tuple[int, str
 def f(x: str) -> tuple[str, int]: ...  # E: Overload return type `tuple[str, int]` is not assignable to implementation return type `None`
 def f(x): ...
 
-result = project(f, 1, 1)  # E: Overload type was not compatible with solved type variables: S = int, T = int
+result = project(f, 1, 1)  # E: While checking parameter `f`: Overload type was not compatible with solved type variables: S = int, T = int
 # We keep solved type-variable substitutions in the result even when overload pruning
 # later rejects all captured branches.
 reveal_type(result)  # E: revealed type: () -> tuple[int, int]
@@ -793,7 +793,7 @@ def good(x: int) -> str: ...
 @overload
 def good(x: str) -> int: ...
 def good(x: int | str) -> str | int: ...
-result = combine(bad, 1.0, good)  # E: Overload type was not compatible with solved type variables: A = float
+result = combine(bad, 1.0, good)  # E: While checking parameter `f`: Overload type was not compatible with solved type variables: A = float
 reveal_type(result)  # E: revealed type: tuple[Never, Unknown]
     "#,
 );
@@ -811,7 +811,7 @@ def f(x: float) -> float: ...  # E: Overload return type `float` is not assignab
 def f(x: bytes) -> bytes: ...  # E: Overload return type `bytes` is not assignable to implementation return type `None`
 def f(x): ...
 
-result = project(f, 1)  # E: Overload type was not compatible with solved type variables: unknown = int
+result = project(f, 1)  # E: While checking parameter `f`: Overload type was not compatible with solved type variables: unknown = int
 reveal_type(result)  # E: revealed type: (int) -> int
 "#,
 );
@@ -1093,7 +1093,7 @@ async def test(iterator: Iterator[str]) -> None:
 "#,
 );
 
-// Regression tests for https://github.com/facebook/pyrefly/issues/2105
+// Regression tests for https://github.com/pyrefly-org/pyrefly/issues/2105
 // Overloaded callable protocol passed to higher-order function with ParamSpec.
 // The solver commits to one overload branch too early and rejects valid calls.
 
@@ -1265,7 +1265,7 @@ testcase!(
 from functools import reduce
 from operator import add
 xs: list[int | str] = [1, "x"]
-reduce(add, xs)  # E: Overload type was not compatible with solved type variables: _T = int | str
+reduce(add, xs)  # E: While checking parameter `function`: Overload type was not compatible with solved type variables: _T = int | str
     "#,
 );
 
@@ -1381,7 +1381,7 @@ def normalize[N: int](value: N) -> N: ...
 @overload
 def normalize(value: bytes) -> bytes: ...
 def normalize(value: int | bytes) -> int | bytes: ...
-transform_all(["hello"], normalize)  # E: Overload type was not compatible with solved type variables: T = str
+transform_all(["hello"], normalize)  # E: While checking parameter `transform`: Overload type was not compatible with solved type variables: T = str
 assert_type(transform_all([1], normalize), list[int])
     "#,
 );
@@ -1501,7 +1501,7 @@ async def consume() -> None:
         assert_type(v, int | str)
 def delegate():
     yield from make_gen(h)
-reveal_type(delegate)  # E: revealed type: () -> Generator[int | str, Unknown]
+reveal_type(delegate)  # E: revealed type: () -> Generator[int | str, object]
     "#,
 );
 
@@ -2047,7 +2047,7 @@ reveal_type(seven(f, f, f, f, f, f, f))  # E: revealed type: tuple[Unknown, Unkn
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5236
+// https://github.com/pyrefly-org/pyrefly/issues/5236
 testcase!(
     test_lone_overloaded_constructor_with_gradual_argument,
     r#"
@@ -2069,7 +2069,7 @@ def go(v: Any) -> None:
 );
 
 testcase!(
-    bug = "A constructor with several matching overloads leaks its type parameter",
+    bug = "Several matching constructor overloads leak a type parameter for a gradual input",
     test_several_overloaded_constructors_with_gradual_argument,
     r#"
 from typing import Any, Callable, Iterable, assert_type, overload
@@ -2088,11 +2088,209 @@ class B[T]:
     def __init__(self, x: Any) -> None: ...
 def go(v: Any) -> None:
     assert_type(apply(A, v), A[Any])  # E: assert_type(A[T], A[Any]) failed
-    assert_type(apply(A, 1), A[int])  # E: assert_type(A[T], A[int]) failed
+    assert_type(apply(A, 1), A[int])
     assert_type(apply(A, [1]), A[int])
     assert_type(apply(B, v), B[Any])  # E: assert_type(B[T], B[Any]) failed
-    assert_type(apply(B, 1), B[int])  # E: assert_type(B[T], B[int]) failed
-    assert_type(apply(B, [1]), B[list[int]])  # E: assert_type(B[T], B[list[int]]) failed
+    assert_type(apply(B, 1), B[int])
+    assert_type(apply(B, [1]), B[list[int]])
+    "#,
+);
+
+testcase!(
+    test_generic_overload_preserves_parameter_relation,
+    r#"
+from collections.abc import Callable, Iterable
+from typing import Any, assert_type, overload
+
+def apply[A, R](f: Callable[[A], R], value: A) -> R:
+    return f(value)
+
+@overload
+def make[T](value: Iterable[T], /) -> list[T]: ...
+@overload
+def make[T](value: T, /, *more: T) -> list[T]: ...
+def make(value: Any, /, *more: Any) -> list[Any]: ...
+
+@overload
+def make_item_first[T](value: T, /, *more: T) -> list[T]: ...
+@overload
+def make_item_first[T](value: Iterable[T], /) -> list[T]: ...
+def make_item_first(value: Any, /, *more: Any) -> list[Any]: ...
+
+def check(xs: list[int]) -> None:
+    assert_type(apply(make, xs), list[int])
+    assert_type(apply(make, 1), list[int])
+    assert_type(apply(make_item_first, xs), list[list[int]])
+    "#,
+);
+
+testcase!(
+    test_generic_overload_matches_paramspec_tail,
+    TestEnv::new_with_infer_with_first_use(false),
+    r#"
+from collections.abc import Callable, Iterable
+from operator import call
+from typing import Any, Self, assert_type, overload
+
+class Bag[T]:
+    value: T
+
+    @overload
+    def __new__(cls, data: Iterable[T], /) -> Self: ...
+    @overload
+    def __new__(cls, data: T, /, *more: T) -> Self: ...
+    def __new__(cls, data: object, /, *more: object) -> Self:
+        return super().__new__(cls)
+
+@overload
+def make[T](data: Iterable[T], /) -> list[T]: ...
+@overload
+def make[T](data: T, /, *more: T) -> list[T]: ...
+def make(data: Any, /, *more: Any) -> list[Any]: ...
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+def check(xs: list[int]) -> None:
+    assert_type(call(Bag, xs), Bag[int])
+    assert_type(forward(0, make, xs), list[int])
+    assert_type(forward(0, make, 1, 2), list[int])
+    "#,
+);
+
+testcase!(
+    test_paramspec_skips_overload_with_unsatisfied_typevar_restriction,
+    r#"
+from collections.abc import Callable
+from typing import Any, overload
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+@overload
+def choose[T: int](data: T, /) -> list[T]: ...
+@overload
+def choose(data: str, /) -> list[str]: ...
+def choose(data: Any, /) -> list[Any]: ...
+
+@overload
+def keyword[T: (int, bytes)](*, data: T) -> list[T]: ...
+@overload
+def keyword(*, data: str) -> list[str]: ...
+def keyword(*, data: Any) -> list[Any]: ...
+
+forward(0, choose, 'x')
+forward(0, keyword, data='x')
+    "#,
+);
+
+testcase!(
+    test_overloaded_paramspec_contextual_key,
+    r#"
+from asyncio import to_thread
+from collections.abc import Callable, Iterable
+from heapq import nsmallest
+from typing import assert_type
+
+def ranked() -> Iterable[tuple[bool, str]]:
+    yield True, "x"
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+async def check(limit: int) -> None:
+    standard = await to_thread(nsmallest, limit, ranked(), key=lambda item: (not item[0], item[1]))
+    prefixed = forward(0, nsmallest, limit, ranked(), key=lambda item: (not item[0], item[1]))
+    assert_type(standard, list[tuple[bool, str]])
+    assert_type(prefixed, list[tuple[bool, str]])
+    assert_type(tuple(v for _, v in standard), tuple[str, ...])
+    assert_type(tuple(v for _, v in prefixed), tuple[str, ...])
+    "#,
+);
+
+testcase!(
+    test_overloaded_paramspec_discards_rejected_lambda_hint,
+    r#"
+from collections.abc import Callable, Iterable
+from typing import Any, assert_type, overload
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+@overload
+def choose(*, key: Callable[[int], str]) -> int: ...
+@overload
+def choose(*, key: Callable[[str], str]) -> str: ...
+def choose(*, key: Any) -> int | str: ...
+
+@overload
+def choose_from[T](*, key: Callable[[T], str], values: Iterable[T]) -> list[T]: ...
+@overload
+def choose_from(*, key: None, values: Iterable[int]) -> list[int]: ...
+def choose_from(*, key: Any, values: Any) -> Any: ...
+
+def check(values: Iterable[str]) -> None:
+    assert_type(forward(0, choose, key=lambda item: assert_type(item, str).upper()), str)
+    result = forward(0, choose_from, key=lambda item: assert_type(item, str).upper(), values=values)
+    assert_type(result, list[str])
+    "#,
+);
+
+testcase!(
+    test_overloaded_paramspec_contextual_command_list,
+    r#"
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from subprocess import CompletedProcess, run
+from typing import assert_type
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+def check(args: list[str]) -> None:
+    assert_type(forward(0, run, ["echo", "ok"], check=True), CompletedProcess[bytes])
+    assert_type(forward(0, run, args, check=True), CompletedProcess[bytes])
+    assert_type(forward(0, run, ["echo", "ok"], text=True), CompletedProcess[str])
+    with ThreadPoolExecutor() as executor:
+        assert_type(executor.submit(run, ["echo", "ok"], check=True).result(), CompletedProcess[bytes])
+        assert_type(executor.submit(run, args, check=True).result(), CompletedProcess[bytes])
+    "#,
+);
+
+testcase!(
+    test_overloaded_paramspec_preserves_correlated_prefix,
+    r#"
+from collections.abc import Callable
+from typing import Concatenate, assert_type, overload
+
+@overload
+def echo(value: int, /) -> int: ...
+@overload
+def echo(value: str, /) -> str: ...
+def echo(value: int | str, /) -> int | str:
+    return value
+
+def forward[T, **P, R](f: Callable[Concatenate[T, P], R], head: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(head, *args, **kwargs)
+
+assert_type(forward(echo, "x"), str)
+assert_type(forward(echo, 1), int)
+    "#,
+);
+
+testcase!(
+    test_overloaded_paramspec_matches_union_argument,
+    r#"
+from collections.abc import Callable
+from subprocess import CompletedProcess, run
+from typing import assert_type
+
+def forward[**P, R](tag: int, f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+def check(args: list[str], cwd: str | None) -> None:
+    assert_type(forward(0, run, args, cwd=cwd), CompletedProcess[bytes])
+    assert_type(forward(0, run, args, cwd=cwd, text=True), CompletedProcess[str])
     "#,
 );
 

@@ -23,7 +23,9 @@ use crate::module::module_info::ModuleInfo;
 use crate::state::ide::import_regular_import_edit;
 use crate::state::ide::insert_from_import_edit;
 use crate::state::ide::insert_import_edit;
+use crate::state::lsp::AllOffPartial;
 use crate::state::lsp::ImportFormat;
+use crate::state::lsp::InlayHintConfig;
 use crate::state::lsp::LocalRefactorCodeAction;
 use crate::state::require::Require;
 use crate::state::state::State;
@@ -54,6 +56,7 @@ fn get_test_report(state: &State, handle: &Handle, position: TextSize) -> String
             handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default()
@@ -658,40 +661,20 @@ fn compute_extract_superclass_actions(
 
 fn compute_implement_abstract_actions(
     code: &str,
+    assert_zero_errors: bool,
 ) -> (
     ModuleInfo,
     Vec<Vec<(Module, TextRange, String)>>,
     Vec<String>,
 ) {
     let (handles, state) =
-        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+        mk_multi_file_state(&[("main", code)], Require::Everything, assert_zero_errors);
     let handle = handles.get("main").unwrap();
     let transaction = state.transaction();
     let module_info = transaction.get_module_info(handle).unwrap();
     let selection = find_marked_range_with(code, "# ACTION-START", "# ACTION-END");
     let actions = transaction
-        .implement_abstract_members_code_actions(handle, selection)
-        .unwrap_or_default();
-    let edit_sets: Vec<Vec<(Module, TextRange, String)>> =
-        actions.iter().map(|action| action.edits.clone()).collect();
-    let titles = actions.iter().map(|action| action.title.clone()).collect();
-    (module_info, edit_sets, titles)
-}
-
-fn compute_implement_abstract_actions_allow_errors(
-    code: &str,
-) -> (
-    ModuleInfo,
-    Vec<Vec<(Module, TextRange, String)>>,
-    Vec<String>,
-) {
-    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Everything, false);
-    let handle = handles.get("main").unwrap();
-    let transaction = state.transaction();
-    let module_info = transaction.get_module_info(handle).unwrap();
-    let selection = find_marked_range_with(code, "# ACTION-START", "# ACTION-END");
-    let actions = transaction
-        .implement_abstract_members_code_actions(handle, selection)
+        .implement_abstract_members_code_actions(handle, selection, ImportFormat::Absolute)
         .unwrap_or_default();
     let edit_sets: Vec<Vec<(Module, TextRange, String)>> =
         actions.iter().map(|action| action.edits.clone()).collect();
@@ -788,6 +771,80 @@ my_export
 }
 
 #[test]
+fn import_module_and_submodule_prefer_public_package() {
+    let code = "needle\n# ^\n";
+    let mut env = TestEnv::new().with_default_require_level(Require::Exports);
+    env.add("main", code);
+    env.add_with_path("public", "public/__init__.py", "");
+    env.add_with_path("public.needle", "public/needle.py", "");
+    env.add_with_path("_private", "_private/__init__.py", "");
+    env.add_with_path("_private.needle", "_private/needle.py", "");
+    let (state, handle_for) = env.to_state();
+    let handle = handle_for("main");
+    let position = extract_cursors_for_test(code)[0];
+    let report = get_test_report(&state, &handle, position);
+    let titles = report
+        .lines()
+        .filter(|line| line.starts_with("# Title: Insert import:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        titles,
+        [
+            "# Title: Insert import: `from public import needle`",
+            "# Title: Insert import: `import public.needle`",
+            "# Title: Insert import: `from _private import needle`",
+            "# Title: Insert import: `import _private.needle`",
+        ],
+    );
+}
+
+#[test]
+fn import_dunder_all_reexport_suggests_public_package() {
+    let code = "FixtureRequest\n# ^\n";
+    let mut env = TestEnv::new().with_default_require_level(Require::Exports);
+    env.add("main", code);
+    env.add_with_path(
+        "pytest",
+        "pytest/__init__.py",
+        "from _pytest.fixtures import FixtureRequest\n__all__ = ['FixtureRequest']\n",
+    );
+    env.add_with_path(
+        "_pytest.fixtures",
+        "_pytest/fixtures.py",
+        "class FixtureRequest: pass\n",
+    );
+    env.add("consumer", "from _pytest.fixtures import FixtureRequest\n");
+    let (state, handle_for) = env.to_state();
+    let handle = handle_for("main");
+    let position = extract_cursors_for_test(code)[0];
+    let actions = state
+        .transaction()
+        .local_quickfix_code_actions_sorted(
+            &handle,
+            TextRange::empty(position),
+            ImportFormat::Absolute,
+            InlayHintConfig::default(),
+            None,
+        )
+        .unwrap();
+    let imports = actions
+        .iter()
+        .filter(|(title, _)| title.starts_with("Insert import:"))
+        .map(|(_, edits)| {
+            assert_eq!(edits.len(), 1);
+            edits[0].2.as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        imports,
+        [
+            "from pytest import FixtureRequest\n",
+            "from _pytest.fixtures import FixtureRequest\n",
+        ],
+    );
+}
+
+#[test]
 fn prefer_public_stdlib_module_for_reexports() {
     let report = get_batched_lsp_operations_report_allow_error(
         &[
@@ -868,6 +925,38 @@ BytesIO
 "#
         .trim(),
         report.trim(),
+    );
+}
+
+// https://github.com/pyrefly-org/pyrefly/issues/5223
+#[test]
+fn insert_import_skips_module_name_with_non_identifier() {
+    let (handles, state) = mk_multi_file_state(
+        &[
+            ("main", "Migration\n"),
+            ("pkg.migrations.0001_initial", "class Migration: ...\n"),
+            ("pkg.models", "class Migration: ...\n"),
+        ],
+        Require::Exports,
+        false,
+    );
+    let import_titles: Vec<String> = state
+        .transaction()
+        .local_quickfix_code_actions_sorted(
+            &handles["main"],
+            TextRange::empty(TextSize::new(0)),
+            ImportFormat::Absolute,
+            InlayHintConfig::default(),
+            None,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(title, _)| title)
+        .filter(|title| title.starts_with("Insert import:"))
+        .collect();
+    assert_eq!(
+        import_titles,
+        ["Insert import: `from pkg.models import Migration`"]
     );
 }
 
@@ -993,6 +1082,7 @@ fn code_action_imports_with_future_imports() {
                     &handles["main"],
                     TextRange::empty(TextSize::try_from(header.len()).unwrap()),
                     ImportFormat::Absolute,
+                    InlayHintConfig::default(),
                     None,
                 )
                 .unwrap();
@@ -1158,6 +1248,7 @@ fn insertion_test_implicit_import() {
                 handle,
                 TextRange::empty(position),
                 ImportFormat::Absolute,
+                InlayHintConfig::default(),
                 None,
             )
             .unwrap_or_default();
@@ -1199,6 +1290,7 @@ fn insertion_test_implicit_import() {
                 handle,
                 TextRange::empty(TextSize::new(0)),
                 ImportFormat::Absolute,
+                InlayHintConfig::default(),
                 None,
             )
             .unwrap_or_default();
@@ -1246,6 +1338,7 @@ np
             handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default();
@@ -1278,6 +1371,7 @@ fn insert_import_uses_file_line_ending() {
             handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default();
@@ -1639,6 +1733,7 @@ fn apply_contextmanager_fix(code: &str, minor: u32) -> Option<String> {
                 handle,
                 TextRange::empty(position),
                 ImportFormat::Absolute,
+                InlayHintConfig::default(),
                 None,
             )
             .unwrap_or_default();
@@ -2330,6 +2425,7 @@ fn remove_unused_ignore_results(
             &handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default()
@@ -2395,11 +2491,19 @@ fn quickfix_remove_partially_unused_pyrefly_ignore_codes() {
 #[test]
 fn quickfix_remove_partially_unused_unclosed_codes_preserves_next_comment() {
     let code = "x: int = \"bad\"  # pyrefly: ignore [bad-assignment, unknown-name  # noqa\n";
-    let (title, after) = remove_unused_ignore_quickfix(code, "# pyrefly: ignore");
-    assert_eq!(title, "Remove unused suppression codes");
+    let position = TextSize::try_from(code.find("# pyrefly: ignore").unwrap()).unwrap();
+    assert!(remove_unused_ignore_results(TestEnv::new(), code, position).is_empty());
+    let (state, handle) = TestEnv::one("main", code)
+        .enable_unused_ignore_errors()
+        .to_state();
+    let errors = state.transaction().get_errors([&handle("main")]);
+    assert_eq!(errors.collect_errors().suppressed.len(), 1);
+    let display = errors.collect_display_errors_with_unused_ignores();
+    assert_eq!(display.len(), 1);
+    assert_eq!(display[0].error_kind(), ErrorKind::InvalidIgnoreComment);
     assert_eq!(
-        after,
-        "x: int = \"bad\"  # pyrefly: ignore [bad-assignment  # noqa\n"
+        display[0].module().code_at(display[0].range()),
+        "# pyrefly: ignore [bad-assignment, unknown-name  "
     );
 }
 
@@ -2736,7 +2840,16 @@ x = x
 }
 
 fn unused_import_action_after(code: &str, cursor_offset: usize) -> Option<String> {
-    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    unused_import_action_after_with_env(TestEnv::new(), code, cursor_offset)
+}
+
+fn unused_import_action_after_with_env(
+    env: TestEnv,
+    code: &str,
+    cursor_offset: usize,
+) -> Option<String> {
+    let (handles, state) =
+        mk_multi_file_state_with_env(env, &[("main", code)], Require::Exports, false);
     let handle = handles.get("main")?;
     let transaction = state.transaction();
     let module_info = transaction.get_module_info(handle)?;
@@ -2746,6 +2859,7 @@ fn unused_import_action_after(code: &str, cursor_offset: usize) -> Option<String
             handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default();
@@ -2763,6 +2877,27 @@ fn unused_import_action_after(code: &str, cursor_offset: usize) -> Option<String
     }
     let (_before, after) = apply_patch(&module_info, range, patch);
     Some(after)
+}
+
+/// An import used only by a docstring type is not unused when docstring types are inferred, so
+/// the quick fix must not offer to remove it.
+#[test]
+fn remove_unused_import_quickfix_keeps_import_used_by_docstring_type() {
+    let code = "from collections import OrderedDict\n\n\ndef f(x):\n    \"\"\"\n    :type x: OrderedDict\n    \"\"\"\n    return x\n";
+    let cursor_offset = code.find("OrderedDict").unwrap();
+    let env = TestEnv::new().enable_infer_param_types_from_docstring();
+    assert_eq!(
+        None,
+        unused_import_action_after_with_env(env, code, cursor_offset)
+    );
+    // Without the option, the docstring is only text, so the import is unused.
+    assert_eq!(
+        Some(
+            "\n\ndef f(x):\n    \"\"\"\n    :type x: OrderedDict\n    \"\"\"\n    return x\n"
+                .to_owned()
+        ),
+        unused_import_action_after(code, cursor_offset)
+    );
 }
 
 #[test]
@@ -3046,6 +3181,7 @@ fn redundant_cast_action_after(code: &str, cursor_offset: usize) -> Option<Strin
             handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default();
@@ -3058,6 +3194,255 @@ fn redundant_cast_action_after(code: &str, cursor_offset: usize) -> Option<Strin
     }
     let (_before, after) = apply_patch(&module_info, range, patch);
     Some(after)
+}
+
+fn remove_unused_variable_action(code: &str, cursor_offset: usize) -> Option<(String, String)> {
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let handle = handles.get("main")?;
+    let transaction = state.transaction();
+    let module_info = transaction.get_module_info(handle)?;
+    let position = TextSize::try_from(cursor_offset).ok()?;
+    let actions = transaction
+        .local_quickfix_code_actions_sorted(
+            handle,
+            TextRange::new(position, position),
+            ImportFormat::Absolute,
+            InlayHintConfig::default(),
+            None,
+        )
+        .unwrap_or_default();
+    let (title, edits) = actions
+        .into_iter()
+        .find(|(title, _)| title.starts_with("Remove unused variable `"))?;
+    let (module, range, patch) = edits.into_iter().next()?;
+    if module.path() != module_info.path() {
+        return None;
+    }
+    let (_before, after) = apply_patch(&module_info, range, patch);
+    Some((title, after))
+}
+
+#[test]
+fn remove_unused_variable_quickfix() {
+    let code = "def f() -> int:\n    unused = 1\n    return 2\n";
+    let (title, after) = remove_unused_variable_action(code, code.find("unused").unwrap()).unwrap();
+    assert_eq!("Remove unused variable `unused`", title);
+    assert_eq!("def f() -> int:\n    return 2\n", after);
+}
+
+#[test]
+fn remove_unused_variable_inserts_pass_for_empty_body() {
+    let code = "def f() -> None:\n    unused = 1\n";
+    let (_title, after) =
+        remove_unused_variable_action(code, code.find("unused").unwrap()).unwrap();
+    assert_eq!("def f() -> None:\n    pass\n", after);
+}
+
+#[test]
+fn remove_unused_variable_skips_unpacking_assignment() {
+    let code = "def f(pair):\n    unused, used = pair\n    return used\n";
+    assert!(remove_unused_variable_action(code, code.find("unused").unwrap()).is_none());
+}
+
+#[test]
+fn remove_unused_variable_keeps_required_evaluation() {
+    for code in [
+        "def f():\n    unused = print('important')\n",
+        "def f():\n    unused = yield 1\n",
+        "def f():\n    unused = yield from [1]\n",
+        "async def f():\n    unused = await compute()\n",
+        "def f() -> int:\n    unused = (used := 1)\n    return used\n",
+        "def f():\n    unused = 1 / 0\n",
+        "def f():\n    unused = f'{print(1)}'\n",
+        "def f():\n    unused: int = print('important')\n",
+    ] {
+        assert!(
+            remove_unused_variable_action(code, code.find("unused").unwrap()).is_none(),
+            "Unexpected deletion for {code:?}"
+        );
+    }
+}
+
+#[test]
+fn remove_unused_variable_skips_shared_lines() {
+    for code in [
+        "def f() -> int:\n    unused = 1; return 2\n",
+        "def f() -> int:\n    print(1); unused = 1\n    return 2\n",
+        "def f() -> None: unused = 1\n",
+        "def f():\n    unused = 1;\n",
+        "def f():\n    print(1); \\\n        unused = 1\n",
+    ] {
+        assert!(
+            remove_unused_variable_action(code, code.find("unused").unwrap()).is_none(),
+            "Unexpected deletion for {code:?}"
+        );
+    }
+}
+
+#[test]
+fn remove_unused_variable_keeps_referenced_names() {
+    for code in [
+        "def f():\n    def g(): return unused\n    unused = 1\n    return g\n",
+        "def f():\n    for i in range(2):\n        if i:\n            print(unused)\n        unused = 1\n",
+        "def f():\n    g = lambda: unused\n    unused = 1\n    return g\n",
+        "def f():\n    del unused\n    unused = 1\n",
+    ] {
+        let cursor = code.rfind("unused =").unwrap();
+        assert!(
+            remove_unused_variable_action(code, cursor).is_none(),
+            "Unexpected deletion for {code:?}"
+        );
+    }
+}
+
+#[test]
+fn remove_unused_variable_keeps_nonlocal_binding() {
+    for code in [
+        "def f():\n    unused = 1\n    def g():\n        nonlocal unused\n    return g\n",
+        "def f():\n    unused = 1\n    other = 2\n    def g():\n        if True:\n            nonlocal other, unused\n    return g\n",
+    ] {
+        assert!(
+            remove_unused_variable_action(code, code.find("unused").unwrap()).is_none(),
+            "Unexpected deletion for {code:?}"
+        );
+    }
+}
+
+#[test]
+fn remove_unused_variable_allows_unrelated_nonlocal() {
+    let code = "def f():\n    unused = 1\n    other = 2\n    def g():\n        nonlocal other\n    return g\n";
+    let (_, after) = remove_unused_variable_action(code, code.find("unused").unwrap()).unwrap();
+    assert_eq!(
+        "def f():\n    other = 2\n    def g():\n        nonlocal other\n    return g\n",
+        after
+    );
+}
+
+#[test]
+fn remove_unused_variable_skips_intentionally_unused_names() {
+    for name in ["_", "_unused", "__tracebackhide__"] {
+        let code = format!("def f():\n    {name} = 1\n");
+        assert!(remove_unused_variable_action(&code, code.find(name).unwrap()).is_none());
+    }
+}
+
+#[test]
+fn remove_unused_variable_standalone_lines() {
+    for (code, expected) in [
+        ("def f():\n    unused: int = 1\n", "def f():\n    pass\n"),
+        (
+            "def f():\n    unused = (\n        1\n    )\n",
+            "def f():\n    pass\n",
+        ),
+        (
+            "def f():\n    unused = 1 # comment\n",
+            "def f():\n    pass\n",
+        ),
+        ("def f():\n    unused = 1", "def f():\n    pass\n"),
+        ("def f():\r\n    unused = 1\r\n", "def f():\r\n    pass\r\n"),
+    ] {
+        let (_, after) = remove_unused_variable_action(code, code.find("unused").unwrap()).unwrap();
+        assert_eq!(expected, after);
+    }
+}
+
+#[test]
+fn remove_unused_variable_parameter_overwrites() {
+    for parameters in ["unused, /", "unused", "*unused", "*, unused", "**unused"] {
+        let code = format!("def f({parameters}):\n    unused = None\n    yield 'tick'\n");
+        assert!(remove_unused_variable_action(&code, code.find("unused =").unwrap()).is_none());
+    }
+    for code in [
+        "def f(unused):\n    if True:\n        unused = None\n    yield 'tick'\n",
+        "class C:\n    def f(self, unused):\n        unused: object = None\n        yield 'tick'\n",
+        "def outer():\n    def inner(unused):\n        unused = None\n        yield 'tick'\n    return inner\n",
+    ] {
+        assert!(remove_unused_variable_action(code, code.rfind("unused").unwrap()).is_none());
+    }
+}
+
+#[test]
+fn remove_unused_variable_uses_innermost_function_parameters() {
+    let code = "def outer(unused):\n    def inner():\n        unused = 1\n        return 2\n    return inner\n";
+    let (_, after) = remove_unused_variable_action(code, code.find("unused =").unwrap()).unwrap();
+    assert_eq!(
+        "def outer(unused):\n    def inner():\n        return 2\n    return inner\n",
+        after,
+    );
+}
+
+#[test]
+fn remove_unused_variable_docstring_position() {
+    for (code, expected) in [
+        (
+            "def f():\n    unused = 1\n    'not a docstring'\n    return 2\n",
+            "def f():\n    pass\n    'not a docstring'\n    return 2\n",
+        ),
+        (
+            "def f():\r\n    unused = 1\r\n    'not a docstring'\r\n    return 2\r\n",
+            "def f():\r\n    pass\r\n    'not a docstring'\r\n    return 2\r\n",
+        ),
+        (
+            "class C:\n    def f(self):\n        unused = 1\n        'not a docstring'\n        return 2\n",
+            "class C:\n    def f(self):\n        pass\n        'not a docstring'\n        return 2\n",
+        ),
+        (
+            "def outer():\n    def inner():\n        unused = 1\n        'not a docstring'\n        return 2\n    return inner\n",
+            "def outer():\n    def inner():\n        pass\n        'not a docstring'\n        return 2\n    return inner\n",
+        ),
+    ] {
+        let (_, after) =
+            remove_unused_variable_action(code, code.find("unused =").unwrap()).unwrap();
+        assert_eq!(expected, after);
+    }
+}
+
+#[test]
+fn remove_unused_variable_preserves_existing_docstring_and_nested_suites() {
+    for (code, expected) in [
+        (
+            "def f():\n    'existing docstring'\n    unused = 1\n    return 2\n",
+            "def f():\n    'existing docstring'\n    return 2\n",
+        ),
+        (
+            "def f(flag):\n    if flag:\n        unused = 1\n        'ordinary expression'\n        return 2\n",
+            "def f(flag):\n    if flag:\n        'ordinary expression'\n        return 2\n",
+        ),
+        (
+            "def f(flag):\n    if flag:\n        unused = 1\n",
+            "def f(flag):\n    if flag:\n        pass\n",
+        ),
+        (
+            "def f():\n    try:\n        unused = 1\n    finally:\n        pass\n",
+            "def f():\n    try:\n        pass\n    finally:\n        pass\n",
+        ),
+    ] {
+        let (_, after) =
+            remove_unused_variable_action(code, code.find("unused =").unwrap()).unwrap();
+        assert_eq!(expected, after);
+    }
+}
+
+#[test]
+fn remove_unused_variable_unrelated_scopes() {
+    for (code, expected) in [
+        (
+            "def f():\n    unused = 1\n    return 2\ndef g():\n    unused = 2\n    return 3\n",
+            "def f():\n    return 2\ndef g():\n    unused = 2\n    return 3\n",
+        ),
+        (
+            "def outer(unused):\n    def inner():\n        unused = 1\n        return 2\n    print(unused)\n    return inner\n",
+            "def outer(unused):\n    def inner():\n        return 2\n    print(unused)\n    return inner\n",
+        ),
+        (
+            "class C:\n    def f(self):\n        unused = 1\n        return 2\n    def g(self):\n        unused = 2\n        return 3\n",
+            "class C:\n    def f(self):\n        return 2\n    def g(self):\n        unused = 2\n        return 3\n",
+        ),
+    ] {
+        let (_, after) =
+            remove_unused_variable_action(code, code.find("unused =").unwrap()).unwrap();
+        assert_eq!(expected, after);
+    }
 }
 
 #[test]
@@ -3187,6 +3572,7 @@ fn test_import_for_unimported_directives() {
                 handle,
                 TextRange::new(TextSize::new(0), TextSize::new(0)),
                 ImportFormat::Absolute,
+                InlayHintConfig::default(),
                 None,
             )
             .unwrap_or_default();
@@ -4467,9 +4853,29 @@ def foo():
         apply_first_invert_boolean_action(code, selection).expect("expected invert-boolean action");
     let expected = r#"
 def foo():
-    abc = True
+    abc = False
     abc = True
     return (not abc)
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+#[test]
+fn invert_boolean_preserves_self_negation() {
+    let code = r#"
+def f() -> bool:
+    value = True
+    value = not value
+    return value
+"#;
+    let selection = find_nth_range(code, "value", 4);
+    let updated =
+        apply_first_invert_boolean_action(code, selection).expect("expected invert-boolean action");
+    let expected = r#"
+def f() -> bool:
+    value = False
+    value = not (value)
+    return (not value)
 "#;
     assert_eq!(expected.trim(), updated.trim());
 }
@@ -4543,29 +4949,25 @@ class Sub(Super):
 #[test]
 fn push_member_down_basic() {
     let code = r#"
-from abc import ABC
-
 class Base:
     # MOVE-START
     def foo(self):
         pass
     # MOVE-END
 
-class Child(Base, ABC):
+class Child(Base):
     pass
 "#;
     let (module_info, actions, titles) = compute_push_down_actions(code);
     assert_eq!(vec!["Push `foo` down to `Child`"], titles);
     let updated = apply_refactor_edits_for_module(&module_info, &actions[0]);
     let expected = r#"
-from abc import ABC
-
 class Base:
     # MOVE-START
     pass
     # MOVE-END
 
-class Child(Base, ABC):
+class Child(Base):
     def foo(self):
         pass
 "#;
@@ -5189,36 +5591,44 @@ x = foo()
 
 #[test]
 fn implement_abstract_members_preserves_class_body() {
+    let base = "from abc import ABC, abstractmethod\nclass Base(ABC):\n    @abstractmethod\n    def foo(self) -> int: ...\n";
+    // A suite on the header line has no line to insert into.
+    for child in [
+        "class Child(Base): pass",
+        "class Child(Base): pass;",
+        "class Child(Base): \"\"\"Child doc.\"\"\"",
+        "class Child(Base): pass; value = 1",
+        "class Child(\n    Base,\n): pass",
+    ] {
+        let code = format!("{base}{child}\n");
+        let after =
+            implement_abstract_members_at(TestEnv::new(), &[("main", &code)], "class Child");
+        assert_eq!(after, None, "{code}");
+    }
     for (body, expected) in [
-        ("pass", ""),
-        ("pass;", ""),
-        ("\"\"\"Child doc.\"\"\"", "    \"\"\"Child doc.\"\"\"\n"),
         (
-            "\n    \"\"\"Child doc.\"\"\"",
+            "    \"\"\"Child doc.\"\"\"",
+            "    \"\"\"Child doc.\"\"\"\n\n",
+        ),
+        (
+            "    \"\"\"Child doc.\"\"\"\n    pass",
             "    \"\"\"Child doc.\"\"\"\n",
         ),
-        ("pass; value = 1", "    pass; value = 1\n"),
         (
-            "\n    \"\"\"Child doc.\"\"\"; pass",
-            "    \"\"\"Child doc.\"\"\"; pass\n",
+            "    \"\"\"Child doc.\"\"\"; pass",
+            "    \"\"\"Child doc.\"\"\"; pass\n\n",
         ),
     ] {
-        let separator = if body.starts_with('\n') { "" } else { " " };
-        let code = format!(
-            "from abc import ABC, abstractmethod\nclass Base(ABC):\n    @abstractmethod\n    def foo(self) -> int: ...\n# ACTION-START\nclass Child(Base):{separator}{body}"
+        let code = format!("{base}class Child(Base):\n{body}");
+        let after =
+            implement_abstract_members_at(TestEnv::new(), &[("main", &code)], "class Child")
+                .unwrap();
+        assert!(
+            after.ends_with(&format!(
+                "class Child(Base):\n{expected}    def foo(self) -> int:\n        raise NotImplementedError\n"
+            )),
+            "{after}"
         );
-        let (handles, state) = mk_multi_file_state(&[("main", &code)], Require::Everything, false);
-        let handle = &handles["main"];
-        let transaction = state.transaction();
-        let info = transaction.get_module_info(handle).unwrap();
-        let start = TextSize::try_from(code.find("class Child").unwrap()).unwrap();
-        let actions = transaction
-            .implement_abstract_members_code_actions(handle, TextRange::empty(start))
-            .unwrap();
-        let after = apply_refactor_edits_for_module(&info, &actions[0].edits);
-        assert!(after.contains(&format!(
-            "class Child(Base):\n{expected}    def foo(self) -> int:\n        raise NotImplementedError\n"
-        )), "{after}");
         mk_multi_file_state_assert_no_errors(&[("main", &after)], Require::Everything);
     }
 }
@@ -5243,7 +5653,7 @@ class Outer:
 "#
     .replace("    ", "\t")
     .replace('\n', "\r\n");
-    let (info, actions, _) = compute_implement_abstract_actions_allow_errors(&code);
+    let (info, actions, _) = compute_implement_abstract_actions(&code, false);
     let after = apply_refactor_edits_for_module(&info, &actions[0]);
     let normalized = after.replace("\r\n", "\n");
     for expected in [
@@ -5310,6 +5720,7 @@ class Base[T](ABC):
         .implement_abstract_members_code_actions(
             handle,
             find_marked_range_with(code, "# ACTION-START", "# ACTION-END"),
+            ImportFormat::Absolute,
         )
         .unwrap();
     let after = apply_refactor_edits_for_module(&info, &actions[0].edits);
@@ -5373,6 +5784,7 @@ class Base(ABC):
                 .implement_abstract_members_code_actions(
                     handle,
                     find_marked_range_with(&code, "# ACTION-START", "# ACTION-END"),
+                    ImportFormat::Absolute,
                 )
                 .unwrap();
             let edits = &actions[0].edits;
@@ -5425,6 +5837,7 @@ fn implement_abstract_members_resolves_import_aliases_and_collisions() {
             .implement_abstract_members_code_actions(
                 handle,
                 find_marked_range_with(&code, "# ACTION-START", "# ACTION-END"),
+                ImportFormat::Absolute,
             )
             .unwrap();
         let after = apply_refactor_edits_for_module(&info, &actions[0].edits);
@@ -5453,7 +5866,7 @@ class Child(Proto):
     pass
 # ACTION-END
 "#;
-    let (info, actions, _) = compute_implement_abstract_actions_allow_errors(code);
+    let (info, actions, _) = compute_implement_abstract_actions(code, false);
     let after = apply_refactor_edits_for_module(&info, &actions[0]);
     assert!(
         after.contains("class Child(Proto):\n    count: ClassVar[int]\n"),
@@ -5479,12 +5892,12 @@ class Base(ABC):
         """Bar doc."""
         ...
 
+# ACTION-START
 class Child(Base):
-    # ACTION-START
     pass
-    # ACTION-END
+# ACTION-END
 "#;
-    let (module_info, actions, titles) = compute_implement_abstract_actions(code);
+    let (module_info, actions, titles) = compute_implement_abstract_actions(code, true);
     assert_eq!(vec!["Implement abstract members"], titles);
     let edits = actions.first().expect("missing abstract member edits");
     let after = apply_refactor_edits_for_module(&module_info, edits);
@@ -5504,8 +5917,8 @@ class Base(ABC):
         """Bar doc."""
         ...
 
+# ACTION-START
 class Child(Base):
-    # ACTION-START
     @property
     def bar(self) -> int:
         """Bar doc."""
@@ -5514,7 +5927,7 @@ class Child(Base):
     def foo(self, x: int) -> str:
         """Foo doc."""
         raise NotImplementedError
-    # ACTION-END
+# ACTION-END
 "#,
         after
     );
@@ -5535,12 +5948,12 @@ class Proto(Protocol):
         """Bar doc."""
         ...
 
+# ACTION-START
 class Impl(Proto):
-    # ACTION-START
     pass
-    # ACTION-END
+# ACTION-END
 "#;
-    let (module_info, actions, titles) = compute_implement_abstract_actions_allow_errors(code);
+    let (module_info, actions, titles) = compute_implement_abstract_actions(code, false);
     assert_eq!(vec!["Implement abstract members"], titles);
     let edits = actions.first().expect("missing protocol member edits");
     let after = apply_refactor_edits_for_module(&module_info, edits);
@@ -5558,8 +5971,8 @@ class Proto(Protocol):
         """Bar doc."""
         ...
 
+# ACTION-START
 class Impl(Proto):
-    # ACTION-START
     @property
     def bar(self) -> int:
         """Bar doc."""
@@ -5568,7 +5981,7 @@ class Impl(Proto):
     def foo(self, x: int) -> str:
         """Foo doc."""
         raise NotImplementedError
-    # ACTION-END
+# ACTION-END
 "#,
         after
     );
@@ -5587,8 +6000,11 @@ fn implement_abstract_members_at(
     let position = TextSize::try_from(code.find(cursor).unwrap()).unwrap();
     let transaction = state.transaction();
     let info = transaction.get_module_info(handle).unwrap();
-    let actions =
-        transaction.implement_abstract_members_code_actions(handle, TextRange::empty(position))?;
+    let actions = transaction.implement_abstract_members_code_actions(
+        handle,
+        TextRange::empty(position),
+        ImportFormat::Absolute,
+    )?;
     Some(apply_refactor_edits_for_module(&info, &actions[0].edits))
 }
 
@@ -5607,9 +6023,15 @@ class Base(ABC):
 class Child(Base):
     pass
 "#;
-    let after = implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child");
-    // BUG: the `*args: P.args, **kwargs: P.kwargs` signature removes the whole action.
-    assert_eq!(after, None);
+    let after =
+        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child").unwrap();
+    assert!(
+        after.ends_with(
+            "class Child(Base):\n    def named[**P](self, args: int, *args_1: P.args, **kwargs: P.kwargs) -> None:\n        raise NotImplementedError\n\n    def other(self) -> int:\n        raise NotImplementedError\n\n    def run[**P, R](self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:\n        raise NotImplementedError\n"
+        ),
+        "{after}"
+    );
+    mk_multi_file_state_assert_no_errors(&[("main", &after)], Require::Everything);
 }
 
 #[test]
@@ -5630,15 +6052,28 @@ class Child(Base[[int, str]]):
 class Child2(Base[...]):
     pass
 "#;
-    // BUG: a specialized `ParamSpec` signature removes the whole action.
-    assert_eq!(
-        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child("),
-        None
+    let child =
+        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child(").unwrap();
+    assert!(
+        child.contains(
+            "class Child(Base[[int, str]]):\n    def run(self, *args: Any, **kwargs: Any) -> None:\n        raise NotImplementedError\n\n    def wrap(self, fn: Callable[..., None]) -> None:\n"
+        ),
+        "{child}"
     );
-    assert_eq!(
-        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child2"),
-        None
+    assert!(
+        child.contains("    def wrap_named(self, arg2: int, *args: Any, **kwargs: Any) -> None:\n"),
+        "{child}"
     );
+    let child2 =
+        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child2").unwrap();
+    assert!(
+        child2.contains(
+            "class Child2(Base[...]):\n    def run(self, *args: Any, **kwargs: Any) -> None:\n        raise NotImplementedError\n\n    def wrap(self, fn: Callable[Concatenate[int, ...], None]) -> None:\n"
+        ),
+        "{child2}"
+    );
+    mk_multi_file_state_assert_no_errors(&[("main", &child)], Require::Everything);
+    mk_multi_file_state_assert_no_errors(&[("main", &child2)], Require::Everything);
 }
 
 #[test]
@@ -5651,22 +6086,28 @@ class Base[**P](ABC):
 class Child(Base[[str]]):
     pass
 "#;
-    // BUG: a specialized `ParamSpec` signature removes the whole action.
-    assert_eq!(
-        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child"),
-        None
+    let after =
+        implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child").unwrap();
+    // Python cannot write the required `str` parameter after the optional `x`.
+    assert!(
+        after.contains("    def f(self, x: int = 0, *args: Any, **kwargs: Any) -> None:\n"),
+        "{after}"
     );
+    mk_multi_file_state_assert_no_errors(&[("main", &after)], Require::Everything);
 }
 
 #[test]
 fn implement_abstract_members_legacy_type_var_before_python_3_12() {
     let base = r#"
 from abc import ABC, abstractmethod
-from typing import TypeVar
+from typing import Callable, ParamSpec, TypeVar
+P = ParamSpec("P")
 T = TypeVar("T")
 class Base(ABC):
     @abstractmethod
     def f(self, x: T) -> T: ...
+    @abstractmethod
+    def g(self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T: ...
 "#;
     let code = "from base import Base\nclass Child(Base):\n    pass\n";
     let after = implement_abstract_members_at(
@@ -5675,10 +6116,28 @@ class Base(ABC):
         "class Child",
     )
     .unwrap();
-    // BUG: PEP 695 syntax is a syntax error before Python 3.12.
     assert_eq!(
         after,
-        "from base import Base\nclass Child(Base):\n    def f[T](self, x: T) -> T:\n        raise NotImplementedError\n"
+        "from typing import Any\nfrom typing import Callable\nfrom base import Base\nclass Child(Base):\n    def f(self, x: Any) -> Any:\n        raise NotImplementedError\n\n    def g(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:\n        raise NotImplementedError\n"
+    );
+    mk_multi_file_state_with_env(
+        TestEnv::new_with_version(PythonVersion::new(3, 11, 0)),
+        &[("base", base), ("main", &after)],
+        Require::Everything,
+        true,
+    );
+    // Python 3.12 and later can declare the type parameters.
+    let after = implement_abstract_members_at(
+        TestEnv::new_with_version(PythonVersion::new(3, 12, 0)),
+        &[("base", base), ("main", code)],
+        "class Child",
+    )
+    .unwrap();
+    assert!(
+        after.ends_with(
+            "class Child(Base):\n    def f[T](self, x: T) -> T:\n        raise NotImplementedError\n\n    def g[**P, T](self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:\n        raise NotImplementedError\n"
+        ),
+        "{after}"
     );
 }
 
@@ -5696,13 +6155,13 @@ class Child(Base):
 "#;
     let after =
         implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child").unwrap();
-    // BUG: without a `yield`, the generated `async def` is a coroutine, not an async generator.
     assert!(
         after.ends_with(
-            "class Child(Base):\n    async def items(self) -> AsyncIterator[int]:\n        raise NotImplementedError\n"
+            "class Child(Base):\n    def items(self) -> AsyncIterator[int]:\n        raise NotImplementedError\n"
         ),
         "{after}"
     );
+    mk_multi_file_state_assert_no_errors(&[("main", &after)], Require::Everything);
 }
 
 #[test]
@@ -5720,15 +6179,17 @@ class Base(ABC):
 class Child(Base):
     pass
 "#;
+    // A stub cannot declare type parameters that the solver moved onto a returned callable,
+    // so they become `Any`.
     let after =
         implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child").unwrap();
-    // BUG: `T` is no longer declared by the generated methods.
     assert!(
         after.ends_with(
-            "class Child(Base):\n    def factory(self) -> Callable[[T], T]:\n        raise NotImplementedError\n\n    def mixed[U = int](self, value: U) -> Callable[[T], T]:\n        raise NotImplementedError\n\n    def nested(self) -> Callable[[], Callable[[T], T]]:\n        raise NotImplementedError\n"
+            "class Child(Base):\n    def factory(self) -> Callable[[Any], Any]:\n        raise NotImplementedError\n\n    def mixed(self, value: Any) -> Callable[[Any], Any]:\n        raise NotImplementedError\n\n    def nested(self) -> Callable[[], Callable[[Any], Any]]:\n        raise NotImplementedError\n"
         ),
         "{after}"
     );
+    mk_multi_file_state_assert_no_errors(&[("main", &after)], Require::Everything);
 }
 
 #[test]
@@ -5748,13 +6209,9 @@ class Base(ABC):
         TestEnv::new(),
         &[("base", base), ("main", code)],
         "class Child",
-    )
-    .unwrap();
-    // BUG: `base = 42` rebinds the imported module before `base.Payload` is evaluated.
-    assert_eq!(
-        after,
-        "import base\nfrom base import Base\nclass Payload: pass\nbase = 42\nclass Child(Base):\n    def bar(self) -> int:\n        raise NotImplementedError\n\n    def foo(self, value: base.Payload) -> None:\n        raise NotImplementedError\n"
     );
+    // The fallback `import base` would be shadowed by `base = 42`, and `Payload` is bound locally.
+    assert_eq!(after, None);
 }
 
 #[test]
@@ -5784,11 +6241,11 @@ class Child(Base):
     let after =
         implement_abstract_members_at(TestEnv::new(), &[("main", code)], "class Child").unwrap();
     let child = &after[after.find("class Child").unwrap()..];
-    // BUG: the overload implementation follows two blank lines, the setter repeats the
-    // getter's docstring, and no blank line separates the stubs from `existing`.
     assert_eq!(
         child,
         r#"class Child(Base):
+    existing = 1
+
     @overload
     @classmethod
     def make(cls, x: int) -> int:
@@ -5798,7 +6255,6 @@ class Child(Base):
     @classmethod
     def make(cls, x: str) -> str:
         ...
-
 
     @classmethod
     def make(cls, *args, **kwargs) -> Any:
@@ -5811,9 +6267,7 @@ class Child(Base):
 
     @value.setter
     def value(self, value: int) -> None:
-        """Value doc."""
         raise NotImplementedError
-    existing = 1
 "#
     );
 }
@@ -5836,10 +6290,9 @@ class SubProto(Proto, Protocol):
     let offered =
         |cursor| implement_abstract_members_at(TestEnv::new(), &[("main", code)], cursor).is_some();
     assert!(offered("class Child"));
-    // BUG: the action is also offered in the class body, where it runs on every cursor move.
-    assert!(offered("value = 1"));
-    // BUG: implementing members turns a protocol's members into concrete defaults.
-    assert!(offered("class SubProto"));
+    assert!(offered("(Base)"));
+    assert!(!offered("value = 1"));
+    assert!(!offered("class SubProto"));
 }
 
 #[test]
@@ -6244,6 +6697,35 @@ def caller():
 }
 
 #[test]
+fn introduce_parameter_preserves_rebound_function_calls() {
+    let code = r#"
+def f() -> int:
+    return (
+        # EXTRACT-START
+        1
+        # EXTRACT-END
+    )
+original = f()
+f = lambda: 2
+result = f()
+"#;
+    let updated =
+        apply_introduce_parameter_action(code, 0).expect("expected introduce-parameter action");
+    let expected = r#"
+def f(param) -> int:
+    return (
+        # EXTRACT-START
+        param
+        # EXTRACT-END
+    )
+original = f(1)
+f = lambda: 2
+result = f()
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+#[test]
 fn introduce_parameter_parenthesizes_int_before_attribute() {
     let code = r#"
 def f(x):
@@ -6568,6 +7050,107 @@ def greet(name):
 def caller():
     greet(name="Ada")
     greet(name="Bob")
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+#[test]
+fn infer_parameter_annotations_preserves_function_rebinding() {
+    let code = "def f(x):\n    pass\nf(1)\nf = lambda x: x\nf(\"s\")\n";
+    let (handles, state) =
+        mk_multi_file_state_assert_no_errors(&[("main", code)], Require::Everything);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let original_argument = transaction
+        .get_type_trace(handle, find_nth_range(code, "1", 1))
+        .unwrap();
+    let annotations =
+        transaction.infer_parameter_annotations(handle, &mut state.cancellable_transaction());
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].ty, Some(original_argument));
+}
+
+#[test]
+fn change_signature_preserves_nested_call_arguments() {
+    let code = r#"
+def g(value: int) -> int:
+    return value
+
+def f(unused: int):
+#      ^
+    return g
+
+result = f(7)(42)
+"#;
+    let updated = apply_change_signature_action(code, "Remove parameter `unused`")
+        .expect("expected remove-parameter action");
+    let expected = r#"
+def g(value: int) -> int:
+    return value
+
+def f():
+#      ^
+    return g
+
+result = f()(42)
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+#[test]
+fn introduce_parameter_preserves_nested_call_arguments() {
+    let code = r#"
+def g(value: int) -> int:
+    return value
+
+def f():
+    value = (
+        # EXTRACT-START
+        1
+        # EXTRACT-END
+    )
+    return g
+
+result = f()(42)
+"#;
+    let updated =
+        apply_introduce_parameter_action(code, 0).expect("expected introduce-parameter action");
+    let expected = r#"
+def g(value: int) -> int:
+    return value
+
+def f(param):
+    value = (
+        # EXTRACT-START
+        param
+        # EXTRACT-END
+    )
+    return g
+
+result = f(1)(42)
+"#;
+    assert_eq!(expected.trim(), updated.trim());
+}
+
+#[test]
+fn change_signature_preserves_rebound_function_calls() {
+    let code = r#"
+def f(unused: int) -> int:
+#      ^
+    return 0
+original = f(7)
+f = lambda unused: unused
+result = f(42)
+"#;
+    let updated = apply_change_signature_action(code, "Remove parameter `unused`")
+        .expect("expected remove-parameter action");
+    let expected = r#"
+def f() -> int:
+#      ^
+    return 0
+original = f()
+f = lambda unused: unused
+result = f(42)
 "#;
     assert_eq!(expected.trim(), updated.trim());
 }
@@ -6947,6 +7530,26 @@ def sink(values):
     # EXTRACT-END
 "#;
     assert_no_extract_action(code);
+}
+
+#[test]
+fn inline_variable_preserves_exception_rebinding() {
+    let code = "value = 1\nprint(value)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+    let updated =
+        apply_first_inline_variable_action(code).expect("expected inline variable action");
+    let expected =
+        "print(1)\n#     ^\ntry:\n    pass\nexcept ValueError as value:\n    print(value)\n";
+    assert_eq!(expected, updated);
+}
+
+#[test]
+fn inline_variable_preserves_match_rebinding() {
+    let code = "value = 1\nprint(value)\n#     ^\nsubject = 2\nmatch subject:\n    case value:\n        print(value)\n";
+    let updated =
+        apply_first_inline_variable_action(code).expect("expected inline variable action");
+    let expected =
+        "print(1)\n#     ^\nsubject = 2\nmatch subject:\n    case value:\n        print(value)\n";
+    assert_eq!(expected, updated);
 }
 
 #[test]
@@ -7798,6 +8401,7 @@ fn add_override_quickfix_edits(
             &handle,
             TextRange::new(position, position),
             ImportFormat::Absolute,
+            InlayHintConfig::default(),
             None,
         )
         .unwrap_or_default()
@@ -7949,4 +8553,464 @@ class Derived(Base):
         return 2
 ";
     assert_eq!(expected, after);
+}
+
+fn inferred_annotation_actions(
+    files: &[(&'static str, &str)],
+    range: TextRange,
+    config: InlayHintConfig,
+) -> Vec<(String, String)> {
+    let (handles, state) = mk_multi_file_state_assert_no_errors(files, Require::Exports);
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    transaction
+        .local_quickfix_code_actions_sorted(handle, range, ImportFormat::Absolute, config, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(title, edits)| {
+            let info = edits[0].0.clone();
+            let after = apply_refactor_edits_for_module(&info, &edits);
+            (title, after)
+        })
+        .collect()
+}
+
+fn range_of(source: &str, needle: &str) -> TextRange {
+    let start = source.find(needle).expect("needle");
+    TextRange::new(
+        TextSize::try_from(start).unwrap(),
+        TextSize::try_from(start + needle.len()).unwrap(),
+    )
+}
+
+const ANNOTATED_RETURN: &str = "\
+def grow(x: int):
+    return x
+
+yyy = grow(1)
+";
+
+#[test]
+fn insert_inferred_type_on_variable() {
+    let actions = inferred_annotation_actions(
+        &[("main", ANNOTATED_RETURN)],
+        range_of(ANNOTATED_RETURN, "yyy"),
+        Default::default(),
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "Insert inferred type `: int`");
+    assert_eq!(
+        actions[0].1,
+        "\
+def grow(x: int):
+    return x
+
+yyy: int = grow(1)
+"
+    );
+}
+
+#[test]
+fn insert_inferred_type_on_return() {
+    let actions = inferred_annotation_actions(
+        &[("main", ANNOTATED_RETURN)],
+        range_of(ANNOTATED_RETURN, "grow"),
+        Default::default(),
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "Insert inferred type `-> int`");
+    assert_eq!(
+        actions[0].1,
+        "\
+def grow(x: int) -> int:
+    return x
+
+yyy = grow(1)
+"
+    );
+}
+
+#[test]
+fn insert_inferred_type_at_insertion_point() {
+    let start = ANNOTATED_RETURN.find("yyy").unwrap() + "yyy".len();
+    let cursor = TextRange::empty(TextSize::try_from(start).unwrap());
+    let actions =
+        inferred_annotation_actions(&[("main", ANNOTATED_RETURN)], cursor, Default::default());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "Insert inferred type `: int`");
+}
+
+#[test]
+fn insert_inferred_type_on_class_attribute() {
+    let code = "\
+def value() -> int:
+    return 1
+
+class Box:
+    def __init__(self) -> None:
+        self.item = value()
+";
+    let actions = inferred_annotation_actions(
+        &[("main", code)],
+        range_of(code, "item"),
+        Default::default(),
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "Insert inferred type `: int`");
+    assert!(actions[0].1.contains("self.item: int = value()"));
+}
+
+#[test]
+fn insert_inferred_type_adds_import() {
+    let lib = "\
+class Value:
+    pass
+
+def make() -> Value:
+    return Value()
+";
+    let main = "\
+from lib import make
+
+value = make()
+";
+    let actions = inferred_annotation_actions(
+        &[("lib", lib), ("main", main)],
+        range_of(main, "value"),
+        Default::default(),
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, "Insert inferred type `: Value`");
+    assert_eq!(
+        actions[0].1,
+        "\
+from lib import Value
+from lib import make
+
+value: Value = make()
+"
+    );
+}
+
+#[test]
+fn insert_inferred_type_preserves_crlf_imports() {
+    let lib = "class Value:\r\n    pass\r\n\r\ndef make() -> Value:\r\n    return Value()\r\n";
+    let main = "from lib import make\r\n\r\nvalue = make()\r\n";
+    let actions = inferred_annotation_actions(
+        &[("lib", lib), ("main", main)],
+        range_of(main, "value"),
+        Default::default(),
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0].1,
+        "from lib import Value\r\nfrom lib import make\r\n\r\nvalue: Value = make()\r\n"
+    );
+}
+
+#[test]
+fn insert_inferred_type_skips_non_insertable_and_unrelated_cursors() {
+    let unpacked = "\
+def take(pair: tuple[int, int]) -> None:
+    first, second = pair
+";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", unpacked)],
+            range_of(unpacked, "first"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+
+    let capture = "\
+def take(xs: list[int]) -> None:
+    match xs:
+        case [head]:
+            print(head)
+";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", capture)],
+            range_of(capture, "head"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+
+    let annotated = "yyy: int = 1\n";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", annotated)],
+            range_of(annotated, "yyy"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+
+    // A cursor in the body is outside the function header the return hint annotates.
+    assert!(
+        inferred_annotation_actions(
+            &[("main", ANNOTATED_RETURN)],
+            range_of(ANNOTATED_RETURN, "return"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn insert_inferred_type_respects_inlay_hint_config() {
+    let hidden = InlayHintConfig {
+        call_argument_names: AllOffPartial::All,
+        function_return_types: false,
+        pytest_parameters: false,
+        variable_types: false,
+    };
+    assert!(
+        inferred_annotation_actions(
+            &[("main", ANNOTATED_RETURN)],
+            range_of(ANNOTATED_RETURN, "yyy"),
+            hidden
+        )
+        .is_empty()
+    );
+    assert!(
+        inferred_annotation_actions(
+            &[("main", ANNOTATED_RETURN)],
+            range_of(ANNOTATED_RETURN, "grow"),
+            hidden
+        )
+        .is_empty()
+    );
+
+    let mut returns_only = hidden;
+    returns_only.function_return_types = true;
+    assert!(
+        inferred_annotation_actions(
+            &[("main", ANNOTATED_RETURN)],
+            range_of(ANNOTATED_RETURN, "yyy"),
+            returns_only,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        inferred_annotation_actions(
+            &[("main", ANNOTATED_RETURN)],
+            range_of(ANNOTATED_RETURN, "grow"),
+            returns_only,
+        )
+        .len(),
+        1
+    );
+
+    // Argument-name hints stay out of this quick fix even when that inlay hint is enabled.
+    let calls = "\
+def f(value: int) -> None:
+    return None
+
+f(1)
+";
+    let names_on = InlayHintConfig {
+        call_argument_names: AllOffPartial::All,
+        ..InlayHintConfig::default()
+    };
+    assert!(
+        inferred_annotation_actions(&[("main", calls)], range_of(calls, "1"), names_on).is_empty()
+    );
+}
+
+#[test]
+fn insert_inferred_type_for_each_selected_hint() {
+    let code = "\
+def grow(x: int):
+    return x
+
+yyy = grow(1)
+zzz = grow(2)
+";
+    let start = code.find("yyy").unwrap();
+    let end = code.find("zzz").unwrap() + "zzz".len();
+    let selection = TextRange::new(
+        TextSize::try_from(start).unwrap(),
+        TextSize::try_from(end).unwrap(),
+    );
+    let actions = inferred_annotation_actions(&[("main", code)], selection, Default::default());
+    assert_eq!(
+        actions
+            .iter()
+            .map(|(title, _)| title.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Insert inferred type `: int`",
+            "Insert inferred type `: int`"
+        ]
+    );
+    assert!(actions[0].1.contains("yyy: int = grow(1)"));
+    assert!(actions[1].1.contains("zzz: int = grow(2)"));
+    assert!(!actions[0].1.contains("zzz: int"));
+    assert!(!actions[1].1.contains("yyy: int"));
+}
+
+#[test]
+fn insert_inferred_type_ignores_declaration_at_selection_end() {
+    let code = "\
+def grow(x: int):
+    return x
+
+yyy = grow(1)
+zzz = grow(2)
+";
+    let start = code.find("yyy").unwrap();
+    let end = code.find("zzz").unwrap();
+    let selection = TextRange::new(
+        TextSize::try_from(start).unwrap(),
+        TextSize::try_from(end).unwrap(),
+    );
+    let actions = inferred_annotation_actions(&[("main", code)], selection, Default::default());
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].1.contains("yyy: int = grow(1)"));
+    assert!(!actions[0].1.contains("zzz: int"));
+}
+
+#[test]
+fn insert_inferred_type_skips_walrus_and_captured_writes() {
+    let walrus = "\
+def make() -> int:
+    return 1
+
+if (assigned := make()):
+    print(assigned)
+";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", walrus)],
+            range_of(walrus, "assigned :="),
+            Default::default(),
+        )
+        .is_empty()
+    );
+
+    let global = "\
+def make() -> int:
+    return 1
+
+def write() -> None:
+    global item
+    item = make()
+";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", global)],
+            range_of(global, "item = make()"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+
+    let nonlocal_write = "\
+def make() -> int:
+    return 1
+
+def outer() -> None:
+    item = 1
+    def write() -> None:
+        nonlocal item
+        item = make()
+";
+    assert!(
+        inferred_annotation_actions(
+            &[("main", nonlocal_write)],
+            range_of(nonlocal_write, "item = make()"),
+            Default::default(),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn insert_inferred_type_on_conditional_global_write() {
+    let code = "\
+def make() -> int:
+    return 1
+
+def write(flag: bool) -> None:
+    if flag:
+        global item
+    item = make()
+";
+    let actions = inferred_annotation_actions(
+        &[("main", code)],
+        range_of(code, "item = make()"),
+        Default::default(),
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn insert_inferred_type_on_global_write_in_conditional_function() {
+    let code = "\
+def make() -> int:
+    return 1
+
+if True:
+    def write() -> None:
+        global item
+        item = make()
+";
+    let actions = inferred_annotation_actions(
+        &[("main", code)],
+        range_of(code, "item = make()"),
+        Default::default(),
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn insert_inferred_type_on_conditional_nonlocal_write() {
+    let code = "\
+def make() -> int:
+    return 1
+
+def outer() -> None:
+    item = 1
+    def write(flag: bool) -> None:
+        if flag:
+            nonlocal item
+        item = make()
+";
+    let actions = inferred_annotation_actions(
+        &[("main", code)],
+        range_of(code, "item = make()"),
+        Default::default(),
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn insert_inferred_type_on_local_shadow_of_global_capture() {
+    let code = "\
+def make() -> int:
+    return 1
+
+def write() -> None:
+    global item
+    item = 1
+
+def local():
+    item = make()
+    return item
+";
+    let actions = inferred_annotation_actions(
+        &[("main", code)],
+        range_of(code, "item = make()"),
+        Default::default(),
+    );
+    assert_eq!(
+        actions,
+        vec![(
+            "Insert inferred type `: int`".to_owned(),
+            code.replace("item = make()", "item: int = make()"),
+        )]
+    );
 }

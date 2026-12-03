@@ -11,10 +11,20 @@ functions are defined in `torch/_shapes.pyi`.
 """
 
 import builtins
+import math as math
 from collections.abc import Iterator, Sequence
 from math import e as e, nan as nan
 from types import EllipsisType
-from typing import Any, Callable, Literal, overload, Self, TYPE_CHECKING, Unpack
+from typing import (
+    Any,
+    Callable,
+    Literal,
+    overload,
+    Self,
+    SupportsIndex,
+    TYPE_CHECKING,
+    Unpack,
+)
 
 # Torch does not require NumPy, so this import is intentionally not a package
 # dependency.
@@ -54,10 +64,14 @@ from torch._C import (
     AwaitType as AwaitType,
     BenchmarkConfig as BenchmarkConfig,
     BenchmarkExecutionStats as BenchmarkExecutionStats,
+    BFloat16Tensor as BFloat16Tensor,
     Block as Block,
+    BoolTensor as BoolTensor,
     BoolType as BoolType,
     BufferDict as BufferDict,
+    ByteTensor as ByteTensor,
     CallStack as CallStack,
+    CharTensor as CharTensor,
     ClassType as ClassType,
     clear_autocast_cache as clear_autocast_cache,
     CompilationUnit as CompilationUnit,
@@ -73,6 +87,7 @@ from torch._C import (
     DisableTorchFunctionSubclass as DisableTorchFunctionSubclass,
     DispatchKey as DispatchKey,
     DispatchKeySet as DispatchKeySet,
+    DoubleTensor as DoubleTensor,
     dtype as dtype,
     EnumType as EnumType,
     ErrorReport as ErrorReport,
@@ -92,6 +107,7 @@ from torch._C import (
     get_num_interop_threads as get_num_interop_threads,
     Graph as Graph,
     GraphExecutorState as GraphExecutorState,
+    HalfTensor as HalfTensor,
     has_lapack as has_lapack,
     has_mkl as has_mkl,
     has_openmp as has_openmp,
@@ -101,6 +117,7 @@ from torch._C import (
     import_ir_module_from_buffer as import_ir_module_from_buffer,
     InferredType as InferredType,
     InterfaceType as InterfaceType,
+    IntTensor as IntTensor,
     IntType as IntType,
     IODescriptor as IODescriptor,
     is_anomaly_check_nan_enabled as is_anomaly_check_nan_enabled,
@@ -115,6 +132,7 @@ from torch._C import (
     ListType as ListType,
     LiteScriptModule as LiteScriptModule,
     LockingLogger as LockingLogger,
+    LongTensor as LongTensor,
     memory_format as memory_format,
     merge_type_from_type_comment as merge_type_from_type_comment,
     ModuleDict as ModuleDict,
@@ -149,6 +167,7 @@ from torch._C import (
     set_flush_denormal as set_flush_denormal,
     set_num_interop_threads as set_num_interop_threads,
     set_num_threads as set_num_threads,
+    ShortTensor as ShortTensor,
     Size as Size,
     Stream as Stream,
     StreamObjType as StreamObjType,
@@ -401,7 +420,6 @@ from torch._C._VariableFunctions import (
     log2_ as log2_,
     log10_ as log10_,
     log_ as log_,
-    log_softmax as log_softmax,
     logaddexp as logaddexp,
     logaddexp2 as logaddexp2,
     logcumsumexp as logcumsumexp,
@@ -434,7 +452,6 @@ from torch._C._VariableFunctions import (
     msort as msort,
     multiply as multiply,
     mvlgamma as mvlgamma,
-    nan_to_num as nan_to_num,
     nan_to_num_ as nan_to_num_,
     nanmean as nanmean,
     nanmedian as nanmedian,
@@ -589,6 +606,7 @@ from torch._C._VariableFunctions import (
 )
 from torch._higher_order_ops import cond as cond
 from torch._lobpcg import lobpcg as lobpcg
+from torch._prims_common import DeviceLikeType
 from torch._shapes import (
     arange_extent,
     arange_step_extent,
@@ -672,6 +690,8 @@ from torch.random import (
     thread_safe_generator as thread_safe_generator,
 )
 from torch.storage import TypedStorage as TypedStorage, UntypedStorage as UntypedStorage
+from torch.types import Device
+from torch.utils.dlpack import from_dlpack as from_dlpack
 from typing_extensions import TypeIs
 
 if TYPE_CHECKING:
@@ -689,9 +709,17 @@ type _IntegerTensorLike[Shape: _Shape] = Tensor[Shape] | _IntegerScalar
 type _BasicIndex = builtins.int | slice | list[builtins.int] | None | EllipsisType
 type _TensorScalar = builtins.bool | builtins.int | builtins.float | builtins.complex
 type _LegacyTensorScalar = builtins.bool | builtins.int | builtins.float
+# `Tensor` declares a `dtype` attribute, which shadows the class inside its body.
+type _DType = dtype
 
 # Dtype and memory-format constants
 qint8: Any
+qint32: dtype
+per_tensor_affine: qscheme
+per_channel_affine: qscheme
+per_tensor_symmetric: qscheme
+per_channel_symmetric: qscheme
+per_channel_affine_float_qparams: qscheme
 quint8: Any
 float16: Any
 half: Any
@@ -702,10 +730,29 @@ int16: Any
 int32: Any
 int64: Any
 uint8: Any
+uint16: dtype
+uint32: dtype
+uint64: dtype
+float8_e4m3fn: dtype
+float8_e5m2: dtype
+float8_e8m0fnu: dtype
+float4_e2m1fn_x2: dtype
+double: dtype
+cfloat: dtype
+cdouble: dtype
 int: Any
 bool: Any
+contiguous_format: memory_format
 channels_last: memory_format
+channels_last_3d: memory_format
+preserve_format: memory_format
 strided: layout
+sparse_coo: layout
+sparse_csr: layout
+sparse_csc: layout
+sparse_bsr: layout
+sparse_bsc: layout
+jagged: layout
 ops: Any
 
 # ============================================================================
@@ -777,7 +824,76 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     def __iter__(self) -> Iterator[Tensor]: ...
     def __array__(self, dtype: Any = None) -> Any: ...
     def zero_(self) -> Self: ...
-    def add_(self, other: Tensor | builtins.int | builtins.float) -> Self: ...
+    def add_(
+        self,
+        other: Tensor | builtins.int | builtins.float,
+        *,
+        alpha: builtins.int | builtins.float = 1,
+    ) -> Self: ...
+    # The in-place arithmetic methods match the in-place operators, such as `__imul__`.
+    def sub_[OtherShape: _Shape = []](
+        self,
+        other: _TensorLike[OtherShape],
+        *,
+        alpha: builtins.int | builtins.float = 1,
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    # Like Torch, `alpha` is keyword-only for a tensor operand but not for a scalar.
+    @overload
+    def subtract_[OtherShape: _Shape = []](
+        self,
+        other: Tensor[OtherShape],
+        *,
+        alpha: builtins.int | builtins.float = 1,
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    @overload
+    def subtract_(
+        self, other: _Scalar, alpha: builtins.int | builtins.float = 1
+    ) -> Self: ...
+    def mul_[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def multiply_[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def div_[OtherShape: _Shape = []](
+        self,
+        other: _TensorLike[OtherShape],
+        *,
+        rounding_mode: builtins.str | None = None,
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def divide_[OtherShape: _Shape = []](
+        self,
+        other: _TensorLike[OtherShape],
+        *,
+        rounding_mode: builtins.str | None = None,
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def true_divide_[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def floor_divide_[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def remainder_[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def pow_[OtherShape: _Shape = []](
+        self, exponent: _TensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def bitwise_and_[OtherShape: _Shape = []](
+        self, other: _IntegerTensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def bitwise_or_[OtherShape: _Shape = []](
+        self, other: _IntegerTensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def bitwise_xor_[OtherShape: _Shape = []](
+        self, other: _IntegerTensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def bitwise_left_shift_[OtherShape: _Shape = []](
+        self, other: _IntegerTensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
+    def bitwise_right_shift_[OtherShape: _Shape = []](
+        self, other: _IntegerTensorLike[OtherShape]
+    ) -> Tensor[inplace_broadcast_shape(Shape, OtherShape)]: ...
     def pin_memory(self, device: Any = None) -> Self: ...
     def byte(self, memory_format: Any = None) -> Self: ...
     def reshape_as[OtherShape: _Shape](
@@ -804,6 +920,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     def __getitem__(
         self: Tensor,
         index: _BasicIndex
+        | SupportsIndex
         | Sequence[builtins.int]
         | Sequence[Sequence[builtins.int]]
         | Tensor
@@ -818,6 +935,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     def __setitem__(
         self: Tensor,
         index: _BasicIndex
+        | SupportsIndex
         | Sequence[builtins.int]
         | Sequence[Sequence[builtins.int]]
         | Tensor
@@ -902,6 +1020,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     def __int__(self) -> builtins.int: ...
     def __index__(self) -> builtins.int: ...
     def __len__(self) -> builtins.int: ...
+    def __format__(self, format_spec: str) -> str: ...
 
     # ==== Comparison Operations ====
 
@@ -937,6 +1056,12 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     def __rxor__(self, other: bool | int) -> Self: ...
     def __invert__(self) -> Self: ...
 
+    # Torch declares floating-point shift amounts, though integer kernels reject them.
+    def __rshift__[OtherShape: _Shape = []](
+        self, other: _TensorLike[OtherShape]
+    ) -> Tensor[broadcast(Shape, OtherShape)]: ...
+    def __rrshift__(self: Tensor[Shape], other: _Scalar) -> Tensor[Shape]: ...
+
     # ==== Shape Manipulation Operations ====
     # Handled by meta-shape functions - simplified signatures
 
@@ -965,13 +1090,19 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
 
     @overload
     def view[Shape: IntTuple, NewShape: IntTuple](
-        self: Tensor[Shape], shape: NewShape
+        self: Tensor[Shape], size: NewShape
     ) -> Tensor[reshape_shape(Shape, NewShape)]:
         """View tensor. Shape inference via type-level DSL."""
         ...
 
     @overload
-    def view(self, shape: Sequence[builtins.int]) -> Tensor: ...
+    def view(self, size: Sequence[builtins.int]) -> Tensor: ...
+    # Reinterpreting the bytes as another dtype can change the last dimension by the
+    # ratio of the byte widths, which this overlay does not track.
+    @overload
+    def view(self, dtype: _DType) -> Tensor: ...
+    @overload
+    def view(self, *size: builtins.int) -> Tensor: ...
     def flatten[
         Shape: IntTuple,
         StartDim: Flag[builtins.int],
@@ -1009,7 +1140,9 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     @overload
     def permute(self, *dims: builtins.int) -> Tensor: ...
     @overload
-    def permute(self, dims: tuple[builtins.int, ...]) -> Tensor: ...
+    def permute(
+        self, dims: tuple[builtins.int, ...] | list[builtins.int]
+    ) -> Tensor: ...
     def squeeze[
         Shape: IntTuple,
         Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
@@ -1037,6 +1170,11 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Repeat tensor. Shape inference via type-level DSL."""
         ...
 
+    @overload
+    def repeat(self, sizes: list[builtins.int]) -> Tensor:
+        """Repeat tensor by a list of sizes. The result shape is not tracked."""
+        ...
+
     def t[M: IntVar, N: IntVar](self: Tensor[[M, N]]) -> Tensor[[N, M]]:
         """Transpose 2D tensor. Swaps dimensions."""
         ...
@@ -1053,6 +1191,11 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         self: Tensor[Shape], sizes: Sizes
     ) -> Tensor[expand_shape(Shape, Sizes)]:
         """Expand tensor. Shape inference via type-level DSL."""
+        ...
+
+    @overload
+    def expand(self, sizes: list[builtins.int]) -> Tensor:
+        """Expand tensor to a list of sizes. The result shape is not tracked."""
         ...
 
     def expand_as[S: IntTuple](self: Tensor, other: Tensor[S]) -> Tensor[S]:
@@ -1111,21 +1254,33 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Returns a contiguous tensor. Shape inference via generic fixture signature."""
         ...
 
-    def clone(self) -> Self:
-        """Returns a copy. Shape inference via generic fixture signature."""
+    # Results keep their shape, not a Parameter or custom subclass identity.
+    def clone(self, *, memory_format: memory_format | None = None) -> Tensor[Shape]:
+        """Return a copy with the same shape."""
         ...
 
-    def detach(self) -> Self:
-        """Returns detached tensor. Shape inference via generic fixture signature."""
+    def detach(self) -> Tensor[Shape]:
+        """Return a tensor with the same shape, detached from autograd."""
         ...
 
     # ==== Tensor Creation Methods ====
     # These create new tensors; shape depends on size args, not self's shape.
 
     @overload
+    def new_zeros[NewShape: IntTuple](
+        self,
+        size: NewShape,
+        *,
+        dtype: Any = None,
+        layout: Any = None,
+        device: Any = None,
+        requires_grad: builtins.bool = False,
+        pin_memory: builtins.bool = False,
+    ) -> Tensor[NewShape]: ...
+    @overload
     def new_zeros(
         self,
-        size: tuple[builtins.int, ...],
+        size: Sequence[builtins.int],
         *,
         dtype: Any = None,
         layout: Any = None,
@@ -1151,9 +1306,20 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         ...
 
     @overload
+    def new_ones[NewShape: IntTuple](
+        self,
+        size: NewShape,
+        *,
+        dtype: Any = None,
+        layout: Any = None,
+        device: Any = None,
+        requires_grad: builtins.bool = False,
+        pin_memory: builtins.bool = False,
+    ) -> Tensor[NewShape]: ...
+    @overload
     def new_ones(
         self,
-        size: tuple[builtins.int, ...],
+        size: Sequence[builtins.int],
         *,
         dtype: Any = None,
         layout: Any = None,
@@ -1185,9 +1351,29 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Create tensor from data with same dtype/device context."""
         ...
 
+    @overload
+    def new_empty[NewShape: IntTuple](
+        self,
+        size: NewShape,
+        *,
+        dtype: Any = None,
+        device: Any = None,
+        requires_grad: builtins.bool = False,
+    ) -> Tensor[NewShape]: ...
+    @overload
     def new_empty(
         self,
-        *size: builtins.int,
+        size: Sequence[builtins.int],
+        *,
+        dtype: Any = None,
+        device: Any = None,
+        requires_grad: builtins.bool = False,
+    ) -> Tensor: ...
+    @overload
+    def new_empty(
+        self,
+        size: builtins.int,
+        *sizes: builtins.int,
         dtype: Any = None,
         device: Any = None,
         requires_grad: builtins.bool = False,
@@ -1195,9 +1381,19 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Create uninitialized tensor with same dtype/device."""
         ...
 
+    @overload
+    def new_full[NewShape: IntTuple](
+        self,
+        size: NewShape,
+        fill_value: _Scalar,
+        dtype: Any = None,
+        device: Any = None,
+        requires_grad: builtins.bool = False,
+    ) -> Tensor[NewShape]: ...
+    @overload
     def new_full(
         self,
-        size: tuple[builtins.int, ...],
+        size: Sequence[builtins.int],
         fill_value: _Scalar,
         dtype: Any = None,
         device: Any = None,
@@ -1263,7 +1459,9 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Move tensor to CPU. Shape-preserving operation."""
         ...
 
-    data: Self  # Raw data tensor (same shape)
+    # Exact shapes require shape-invariant replacement here. Native .data can
+    # reshape its receiver; that mutation and arbitrary alias tracking are not modeled.
+    data: Tensor[Shape]
 
     def copy_(self, src: Tensor, non_blocking: builtins.bool = False) -> Self:
         """Copy elements from src into self in-place. Shape-preserving."""
@@ -1283,15 +1481,19 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Enable/disable gradient tracking in-place. Shape-preserving."""
         ...
 
-    def item(self: Tensor[[]]) -> builtins.float | builtins.int:
-        """Return a Python scalar from a rank-zero tensor."""
+    # Torch accepts any one-element tensor. The overlay does not reject known shapes
+    # with zero or several elements, which raise at runtime.
+    def item(self) -> builtins.float | builtins.int:
+        """Return a Python scalar from a one-element tensor."""
         ...
 
     def tolist(self: Tensor) -> Any:
         """Returns tensor as a nested Python list."""
         ...
 
-    def numpy[Shape: IntTuple](self: Tensor[Shape]) -> np.ndarray[Shape]:
+    def numpy[Shape: IntTuple](
+        self: Tensor[Shape], *, force: builtins.bool = False
+    ) -> np.ndarray[Shape]:
         """Return a NumPy array with the same shape.
 
         NumPy is an optional dependency of this stub package. Installing
@@ -1307,10 +1509,16 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Return the value of a single-element tensor as a Python float."""
         ...
 
+    @overload
     def tile[Shape: IntTuple, Repeats: IntTuple](
         self: Tensor[Shape], dims: Repeats
     ) -> Tensor[tile_shape(Shape, Repeats)]:
         """Tile tensor. Shape inference via type-level DSL."""
+        ...
+
+    @overload
+    def tile(self, dims: list[builtins.int]) -> Tensor:
+        """Tile tensor by a list of repeats. The result shape is not tracked."""
         ...
 
     def select[Shape: IntTuple, Dim: Flag[builtins.int], Index: _Int](
@@ -1380,6 +1588,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Gather elements along dimension. Output shape matches index shape."""
         ...
 
+    @overload
     def scatter[
         Shape: IntTuple,
         Dim: Flag[builtins.int],
@@ -1392,6 +1601,22 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         src: Tensor[SourceShape],
     ) -> Tensor[scatter_shape(Shape, Dim, IndexShape, SourceShape)]:
         """Scatter elements along dimension. Shape-preserving operation."""
+        ...
+
+    # A scalar value fills every indexed position, so the index stands in for the
+    # source in the shape check.
+    @overload
+    def scatter[
+        Shape: IntTuple,
+        Dim: Flag[builtins.int],
+        IndexShape: IntTuple,
+    ](
+        self: Tensor[Shape],
+        dim: Dim,
+        index: Tensor[IndexShape],
+        value: builtins.float | builtins.complex,
+    ) -> Tensor[scatter_shape(Shape, Dim, IndexShape, IndexShape)]:
+        """Scatter a scalar value along dimension. Shape-preserving operation."""
         ...
 
     def masked_select(self: Tensor, mask: Tensor) -> Tensor[[Any]]:
@@ -1477,16 +1702,29 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
     # ==== Reduction Operations ====
     # Handled by meta-shape functions - simplified signatures
 
+    @overload
     def sum[
         Shape: IntTuple,
         Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
         Keepdim: Flag[builtins.bool],
     ](
-        self: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+        self: Tensor[Shape],
+        dim: Dim = None,
+        keepdim: Keepdim = False,
+        *,
+        dtype: _DType | None = None,
     ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
         """Sum along dimension(s). Shape inference via meta-shape: torch.Tensor.sum"""
         ...
 
+    @overload
+    def sum(
+        self,
+        dim: list[builtins.int],
+        keepdim: builtins.bool = False,
+        *,
+        dtype: _DType | None = None,
+    ) -> Tensor: ...
     @overload
     def mean[
         Shape: IntTuple,
@@ -1524,6 +1762,14 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         axis: list[builtins.int],
         keepdim: builtins.bool = False,
         dtype: Any = None,
+    ) -> Tensor: ...
+    @overload
+    def mean(
+        self,
+        dim: list[builtins.int],
+        keepdim: builtins.bool = False,
+        *,
+        dtype: _DType | None = None,
     ) -> Tensor: ...
     def all[
         Shape: IntTuple,
@@ -1579,12 +1825,34 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Product along dimension(s). Shape inference via meta-shape: torch.prod"""
         ...
 
+    # Torch reads a positional argument after `dim` as `unbiased`, not `keepdim`.
+    @overload
+    def std(self, unbiased: builtins.bool = True) -> Tensor[[]]: ...
+    @overload
     def std[
         Shape: IntTuple,
         Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
         Keepdim: Flag[builtins.bool],
     ](
-        self: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+        self: Tensor[Shape],
+        dim: Dim = None,
+        *,
+        correction: builtins.float | builtins.complex | None = None,
+        keepdim: Keepdim = False,
+    ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
+        """Standard deviation along dimension(s). Shape inference via meta-shape: torch.std"""
+        ...
+
+    @overload
+    def std[
+        Shape: IntTuple,
+        Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
+        Keepdim: Flag[builtins.bool],
+    ](
+        self: Tensor[Shape],
+        dim: Dim,
+        unbiased: builtins.bool = True,
+        keepdim: Keepdim = False,
     ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
         """Standard deviation along dimension(s). Shape inference via meta-shape: torch.std"""
         ...
@@ -1666,7 +1934,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         Keepdim: Flag[builtins.bool],
     ](
         self: Tensor[Shape],
-        p: builtins.int | builtins.float = 2,
+        p: builtins.float | Literal["fro"] = "fro",
         dim: Dim = None,
         keepdim: Keepdim = False,
     ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
@@ -1680,7 +1948,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         ...
 
     def cumsum[Shape: IntTuple](
-        self: Tensor[Shape], dim: builtins.int
+        self: Tensor[Shape], dim: builtins.int, *, dtype: _DType | None = None
     ) -> Tensor[Shape]:
         """Cumulative sum along dimension. Shape-preserving operation."""
         ...
@@ -1721,6 +1989,14 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Top k elements. Returns (values, indices). Shape inference via meta-shape: torch.Tensor.topk"""
         ...
 
+    def argsort(
+        self,
+        dim: builtins.int = -1,
+        descending: builtins.bool = False,
+        stable: builtins.bool = False,
+    ) -> Self: ...
+    def log_softmax(self, dim: builtins.int, dtype: Any = None) -> Self: ...
+    def logit(self, eps: builtins.float | None = None) -> Self: ...
     def sort[Shape: IntTuple](
         self: Tensor[Shape],
         dim: builtins.int = -1,
@@ -2064,6 +2340,9 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Linear interpolation. Shape inference via generic fixture signature."""
         ...
 
+    @overload
+    def fmod(self, other: _RealScalar) -> Tensor[Shape]: ...
+    @overload
     def fmod[OtherShape: _Shape](
         self, other: Tensor[OtherShape]
     ) -> Tensor[broadcast(Shape, OtherShape)]:
@@ -2451,7 +2730,13 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Sample from multinomial distribution. Shape inference via meta-shape: torch.Tensor.multinomial"""
         ...
 
-    def normal_(self, mean: builtins.float = 0.0, std: builtins.float = 1.0) -> Self:
+    def normal_(
+        self,
+        mean: builtins.float = 0.0,
+        std: builtins.float = 1.0,
+        *,
+        generator: Generator | None = None,
+    ) -> Self:
         """Fill with normal distribution in-place. Shape inference via generic fixture signature."""
         ...
 
@@ -2571,12 +2856,20 @@ def unique(
     return_counts: builtins.bool = False,
     dim: builtins.int | None = None,
 ) -> Tensor | tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]: ...
+@overload
 def cat[Shapes: IntTuples, Dim: Flag[builtins.int]](
-    tensors: MapIntTuples[lambda S: Tensor[S], Shapes], dim: Dim = 0
+    tensors: MapIntTuples[lambda S: Tensor[S], Shapes],
+    dim: Dim = 0,
+    *,
+    out: Tensor | None = None,
 ) -> Tensor[cat_shape(Shapes, Dim)]:
     """Concatenate tensors. Shape inference via meta-shape: torch.cat"""
     ...
 
+@overload
+def cat(
+    tensors: list[Tensor], dim: builtins.int = 0, *, out: Tensor | None = None
+) -> Tensor: ...
 def concat[Shapes: IntTuples, Dim: Flag[builtins.int]](
     tensors: MapIntTuples[lambda S: Tensor[S], Shapes], dim: Dim = 0
 ) -> Tensor[cat_shape(Shapes, Dim)]:
@@ -2701,23 +2994,38 @@ def segment_reduce(
 
 @overload
 def permute[Shape: IntTuple, Dims: Flag[tuple[builtins.int, ...]]](
-    self: Tensor[Shape], dims: Dims
+    input: Tensor[Shape], dims: Dims
 ) -> Tensor[permute_shape(Shape, Dims)]:
     """Permute dimensions. Shape inference via type-level DSL."""
     ...
 
 @overload
-def permute(self: Tensor, dims: tuple[builtins.int, ...]) -> Tensor: ...
+def permute(
+    input: Tensor, dims: tuple[builtins.int, ...] | list[builtins.int]
+) -> Tensor: ...
+@overload
 def sum[
     Shape: IntTuple,
     Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
     Keepdim: Flag[builtins.bool],
 ](
-    input: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+    input: Tensor[Shape],
+    dim: Dim = None,
+    keepdim: Keepdim = False,
+    *,
+    dtype: dtype | None = None,
 ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
     """Sum along dimension(s). Shape inference via meta-shape: torch.sum"""
     ...
 
+@overload
+def sum(
+    input: Tensor,
+    dim: list[builtins.int],
+    keepdim: builtins.bool = False,
+    *,
+    dtype: dtype | None = None,
+) -> Tensor: ...
 @overload
 def mean[
     Shape: IntTuple,
@@ -2755,6 +3063,14 @@ def mean(
     axis: list[builtins.int],
     keepdim: builtins.bool = False,
     dtype: Any = None,
+) -> Tensor: ...
+@overload
+def mean(
+    input: Tensor,
+    dim: list[builtins.int],
+    keepdim: builtins.bool = False,
+    *,
+    dtype: dtype | None = None,
 ) -> Tensor: ...
 @overload
 def max[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[[]]:
@@ -2800,12 +3116,34 @@ def prod[Shape: IntTuple, Dim: Flag[builtins.int | None], Keepdim: Flag[builtins
     """Product along dimension(s). Shape inference via meta-shape: torch.prod"""
     ...
 
+# Torch reads a positional argument after `dim` as `unbiased`, not `keepdim`.
+@overload
+def std(input: Tensor, unbiased: builtins.bool = True) -> Tensor[[]]: ...
+@overload
 def std[
     Shape: IntTuple,
     Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
     Keepdim: Flag[builtins.bool],
 ](
-    input: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+    input: Tensor[Shape],
+    dim: Dim = None,
+    *,
+    correction: builtins.float | builtins.complex | None = None,
+    keepdim: Keepdim = False,
+) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
+    """Standard deviation. Shape inference via meta-shape: torch.std"""
+    ...
+
+@overload
+def std[
+    Shape: IntTuple,
+    Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
+    Keepdim: Flag[builtins.bool],
+](
+    input: Tensor[Shape],
+    dim: Dim,
+    unbiased: builtins.bool = True,
+    keepdim: Keepdim = False,
 ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
     """Standard deviation. Shape inference via meta-shape: torch.std"""
     ...
@@ -2919,9 +3257,12 @@ def rand(
 @overload
 def zeros[Shape: IntTuple](
     *size: *Shape,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor filled with zeros. Shape is inferred from `size`."""
     ...
@@ -2930,9 +3271,12 @@ def zeros[Shape: IntTuple](
 def zeros[Shape: IntTuple](
     size: Shape,
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor filled with zeros. Shape is inferred from `size`."""
     ...
@@ -2941,16 +3285,22 @@ def zeros[Shape: IntTuple](
 def zeros(
     size: Sequence[builtins.int],
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor: ...
 @overload
 def ones[Shape: IntTuple](
     *size: *Shape,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor filled with ones. Shape is inferred from `size`."""
     ...
@@ -2959,9 +3309,12 @@ def ones[Shape: IntTuple](
 def ones[Shape: IntTuple](
     size: Shape,
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor filled with ones. Shape is inferred from `size`."""
     ...
@@ -2970,16 +3323,23 @@ def ones[Shape: IntTuple](
 def ones(
     size: Sequence[builtins.int],
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor: ...
 @overload
 def empty[Shape: IntTuple](
     *size: *Shape,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    memory_format: memory_format | None = None,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create uninitialized tensor. Shape is inferred from `size`."""
     ...
@@ -2988,21 +3348,42 @@ def empty[Shape: IntTuple](
 def empty[Shape: IntTuple](
     size: Shape,
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    memory_format: memory_format | None = None,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create uninitialized tensor. Shape is inferred from `size`."""
     ...
 
+# Tuples and `torch.Size` use the shaped overloads. A list fallback keeps those
+# calls precise even when other arguments are `Any`.
+@overload
+def empty(
+    size: list[builtins.int],
+    *,
+    memory_format: memory_format | None = None,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
+) -> Tensor: ...
 @overload
 def full[Shape: IntTuple](
     size: Shape,
-    fill_value: builtins.float,
+    fill_value: builtins.float | builtins.complex,
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor filled with a value. Shape is inferred from `size`."""
     ...
@@ -3010,15 +3391,25 @@ def full[Shape: IntTuple](
 @overload
 def full(
     size: Sequence[builtins.int],
-    fill_value: builtins.float,
+    fill_value: builtins.float | builtins.complex,
     *,
-    dtype: Any = None,
-    device: Any = None,
-    requires_grad: builtins.bool = False,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor: ...
 @overload
 def arange[End: IntVar](
-    end: _Int[End], *, dtype: int | None = None, device: Any = None
+    end: _Int[End],
+    *,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[[arange_extent(_Int[End])]]:
     """Create 1D tensor with range [0, end). Shape inference via meta-shape: torch.arange"""
     ...
@@ -3029,36 +3420,52 @@ def arange[Start: IntVar, End: IntVar, Step: Flag[builtins.int]](
     end: _Int[End],
     step: Step = 1,
     *,
-    dtype: int | None = None,
-    device: Any = None,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[[arange_step_extent(_Int[Start], _Int[End], Step)]]:
     """Create 1D tensor with range [start, end) with step. Shape inference via meta-shape: torch.arange"""
     ...
 
-@overload
-def arange(end: int, *, dtype: int | None = None, device: Any = None) -> Tensor[[int]]:
-    """Create 1D tensor with a gradual bound."""
-    ...
-
+# Real-valued bounds keep rank one; floating extents are not evaluated by the DSL.
 @overload
 def arange(
-    start: int,
-    end: int,
-    step: int = 1,
+    end: builtins.float,
     *,
-    dtype: int | None = None,
-    device: Any = None,
-) -> Tensor[[int]]:
-    """Create 1D tensor with gradual bounds or step."""
-    ...
-
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
+) -> Tensor[[int]]: ...
+@overload
+def arange(
+    start: builtins.float,
+    end: builtins.float,
+    step: builtins.float = 1,
+    *,
+    out: Tensor | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
+) -> Tensor[[int]]: ...
 def linspace[Steps: IntVar](
     start: builtins.float,
     end: builtins.float,
     steps: _Int[Steps],
     *,
+    out: Tensor | None = None,
     dtype: Any = None,
+    layout: Any = None,
     device: Any = None,
+    pin_memory: builtins.bool = False,
+    requires_grad: builtins.bool = False,
 ) -> Tensor[[nonnegative_extent(_Int[Steps])]]:
     """Create a 1D tensor with one linearly spaced value per step."""
     ...
@@ -3097,10 +3504,16 @@ def broadcast_to[InputShape: IntTuple, TargetShape: IntTuple](
     """Broadcast a tensor to `shape`."""
     ...
 
+@overload
 def tile[Shape: IntTuple, Repeats: IntTuple](
     input: Tensor[Shape], dims: Repeats
 ) -> Tensor[tile_shape(Shape, Repeats)]:
     """Tile tensor by repeating. Shape inference via type-level DSL."""
+    ...
+
+@overload
+def tile(input: Tensor, dims: list[builtins.int]) -> Tensor:
+    """Tile tensor by a list of repeats. The result shape is not tracked."""
     ...
 
 def select[Shape: IntTuple, Dim: Flag[builtins.int], Index: _Int](
@@ -3154,7 +3567,11 @@ def index_select[
     Dim: Flag[builtins.int],
     IndexShape: IntTuple,
 ](
-    self: Tensor[Shape], dim: Dim, index: Tensor[IndexShape]
+    input: Tensor[Shape],
+    dim: Dim,
+    index: Tensor[IndexShape],
+    *,
+    out: Tensor | None = None,
 ) -> Tensor[index_select_shape(Shape, Dim, IndexShape)]:
     """Select elements along dimension. Shape inference via meta-shape: torch.index_select"""
     ...
@@ -3296,7 +3713,7 @@ def norm[
     Keepdim: Flag[builtins.bool],
 ](
     input: Tensor[Shape],
-    p: builtins.int | builtins.float = 2,
+    p: builtins.float | Literal["fro"] = "fro",
     dim: Dim = None,
     keepdim: Keepdim = False,
 ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
@@ -3309,7 +3726,13 @@ def dist(
     """Compute distance between tensors. Returns scalar tensor."""
     ...
 
-def cumsum[Shape: IntTuple](input: Tensor[Shape], dim: int) -> Tensor[Shape]:
+def cumsum[Shape: IntTuple](
+    input: Tensor[Shape],
+    dim: builtins.int,
+    *,
+    dtype: dtype | None = None,
+    out: Tensor | None = None,
+) -> Tensor[Shape]:
     """Cumulative sum along dimension. Shape-preserving operation."""
     ...
 
@@ -3383,6 +3806,20 @@ def var_mean[
     ...
 
 @overload
+def var_mean[
+    Shape: IntTuple,
+    Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
+    Keepdim: Flag[builtins.bool],
+](
+    input: Tensor[Shape],
+    dim: Dim = None,
+    *,
+    correction: builtins.float | None,
+    keepdim: Keepdim = False,
+) -> tuple[
+    Tensor[reduce_shape(Shape, Dim, Keepdim)], Tensor[reduce_shape(Shape, Dim, Keepdim)]
+]: ...
+@overload
 def std_mean[Shape: IntTuple](
     input: Tensor[Shape], unbiased: builtins.bool = True
 ) -> tuple[Tensor[[]], Tensor[[]]]:
@@ -3404,6 +3841,18 @@ def std_mean[
 ]:
     """Standard deviation and mean. Returns (std, mean). Shape inference via meta-shape: torch.std_mean"""
     ...
+
+def log_softmax[Shape: IntTuple](
+    input: Tensor[Shape], dim: builtins.int, dtype: Any = None
+) -> Tensor[Shape]: ...
+def nan_to_num[Shape: IntTuple](
+    input: Tensor[Shape],
+    nan: builtins.float = 0.0,
+    posinf: builtins.float | None = None,
+    neginf: builtins.float | None = None,
+    *,
+    out: Tensor | None = None,
+) -> Tensor[Shape]: ...
 
 # ==== Phase 1.3: Tensor Creation Operations ====
 
@@ -3432,12 +3881,29 @@ def ones_like[Shape: IntTuple](
     ...
 
 def full_like[Shape: IntTuple](
-    input: Tensor[Shape], fill_value: builtins.float
+    input: Tensor[Shape],
+    fill_value: builtins.float | builtins.complex,
+    *,
+    memory_format: memory_format | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
 ) -> Tensor[Shape]:
     """Create tensor with same shape filled with value. Shape inference via generic fixture signature."""
     ...
 
-def empty_like[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[Shape]:
+def empty_like[Shape: IntTuple](
+    input: Tensor[Shape],
+    *,
+    memory_format: memory_format | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
+) -> Tensor[Shape]:
     """Create uninitialized tensor with same shape. Shape inference via generic fixture signature."""
     ...
 
@@ -3445,7 +3911,17 @@ def rand_like[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[Shape]:
     """Create random tensor [0,1) with same shape. Shape inference via generic fixture signature."""
     ...
 
-def randn_like[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[Shape]:
+def randn_like[Shape: IntTuple](
+    input: Tensor[Shape],
+    *,
+    generator: Generator | None = None,
+    memory_format: memory_format | None = None,
+    dtype: dtype | None = None,
+    layout: layout | None = None,
+    device: DeviceLikeType | None = None,
+    pin_memory: builtins.bool | None = False,
+    requires_grad: builtins.bool | None = False,
+) -> Tensor[Shape]:
     """Create random normal tensor with same shape. Shape inference via generic fixture signature."""
     ...
 
@@ -3469,13 +3945,25 @@ def triu[Shape: IntTuple](input: Tensor[Shape], diagonal: int = 0) -> Tensor[Sha
     ...
 
 def tril_indices(
-    row: builtins.int, col: builtins.int, offset: builtins.int = 0
+    row: builtins.int,
+    col: builtins.int,
+    offset: builtins.int = 0,
+    *,
+    dtype: Any = None,
+    device: Any = None,
+    layout: Any = None,
 ) -> Tensor[[2, Any]]:
     """Indices of the lower triangular part. The count depends on the argument values."""
     ...
 
 def triu_indices(
-    row: builtins.int, col: builtins.int, offset: builtins.int = 0
+    row: builtins.int,
+    col: builtins.int,
+    offset: builtins.int = 0,
+    *,
+    dtype: Any = None,
+    device: Any = None,
+    layout: Any = None,
 ) -> Tensor[[2, Any]]:
     """Indices of the upper triangular part. The count depends on the argument values."""
     ...
@@ -3485,12 +3973,21 @@ def triu_indices(
 # Note: matmul is already defined above with static typing at line 341
 # We keep it there for backward compatibility, but meta-shape handles general cases
 
+@overload
 def mm[N: IntVar, K: IntVar, M: IntVar](
-    input: Tensor[[N, K]], mat2: Tensor[[K, M]]
+    input: Tensor[[N, K]], mat2: Tensor[[K, M]], *, out: Tensor | None = None
 ) -> Tensor[[N, M]]:
     """Matrix multiplication (2D @ 2D). Output: [N, M]."""
     ...
 
+@overload
+def mm[N: IntVar, K: IntVar, M: IntVar](
+    input: Tensor[[N, K]],
+    mat2: Tensor[[K, M]],
+    out_dtype: dtype,
+    *,
+    out: Tensor | None = None,
+) -> Tensor[[N, M]]: ...
 def bmm[B: IntVar, N: IntVar, K: IntVar, M: IntVar](
     input: Tensor[[B, N, K]], mat2: Tensor[[B, K, M]]
 ) -> Tensor[[B, N, M]]:
@@ -3510,7 +4007,10 @@ def dot[N: IntVar](input: Tensor[[N]], other: Tensor[[N]]) -> Tensor[[]]:
 
 # Arithmetic operations (element-wise)
 def add[Shape: IntTuple, OtherShape: IntTuple = []](
-    input: Tensor[Shape], other: _TensorLike[OtherShape]
+    input: Tensor[Shape],
+    other: _TensorLike[OtherShape],
+    *,
+    out: Tensor | None = None,
 ) -> Tensor[broadcast(Shape, OtherShape)]:
     """Element-wise addition. Shape inference via generic fixture signature."""
     ...
@@ -3715,6 +4215,11 @@ def lerp[Shape: IntTuple, OtherShape: IntTuple](
     """Linear interpolation. Shape inference via generic fixture signature."""
     ...
 
+@overload
+def fmod[Shape: IntTuple](
+    input: Tensor[Shape], other: _RealScalar
+) -> Tensor[Shape]: ...
+@overload
 def fmod[Shape: IntTuple, OtherShape: IntTuple](
     input: Tensor[Shape], other: Tensor[OtherShape]
 ) -> Tensor[broadcast(Shape, OtherShape)]:
@@ -3883,13 +4388,19 @@ def allclose(
     equal_nan: builtins.bool = False,
 ) -> builtins.bool: ...
 def maximum[Shape: IntTuple, OtherShape: IntTuple = []](
-    input: Tensor[Shape], other: Tensor[OtherShape]
+    input: Tensor[Shape],
+    other: Tensor[OtherShape],
+    *,
+    out: Tensor | None = None,
 ) -> Tensor[broadcast(Shape, OtherShape)]:
     """Element-wise maximum. Shape inference via generic fixture signature."""
     ...
 
 def minimum[Shape: IntTuple, OtherShape: IntTuple = []](
-    input: Tensor[Shape], other: Tensor[OtherShape]
+    input: Tensor[Shape],
+    other: Tensor[OtherShape],
+    *,
+    out: Tensor | None = None,
 ) -> Tensor[broadcast(Shape, OtherShape)]:
     """Element-wise minimum. Shape inference via generic fixture signature."""
     ...
@@ -4034,6 +4545,14 @@ def matrix_rank[Batch: IntTuple, M: IntVar, N: IntVar](
 # TODO(stroxler): Infer the broadcast result shape.
 @overload
 def where(condition: Tensor[Any]) -> tuple[Tensor, ...]: ...
+@overload
+def where[Shape: IntTuple](
+    condition: Tensor[Shape],
+    input: Tensor[Shape],
+    other: Tensor[Shape],
+    *,
+    out: Tensor | None = None,
+) -> Tensor[Shape]: ...
 @overload
 def where[
     ConditionShape: IntTuple,
@@ -4239,12 +4758,6 @@ int64: Any = ...  # torch.int64 dtype constant
 pi: builtins.float = ...  # torch.pi value constant
 inf: builtins.float = ...  # torch.inf value constant
 
-# dtype type (for type annotations)
-class dtype:
-    """PyTorch data type."""
-
-    ...
-
 float: dtype = ...
 complex64: dtype = ...
 complex128: dtype = ...
@@ -4291,6 +4804,7 @@ def as_tensor(
     """Create tensor from data, sharing memory with the input when possible."""
     ...
 
+@overload
 def from_numpy[Shape: IntTuple](ndarray: np.ndarray[Shape]) -> Tensor[Shape]:
     """Create a shape-preserving CPU tensor that shares memory with a NumPy array.
 
@@ -4301,6 +4815,10 @@ def from_numpy[Shape: IntTuple](ndarray: np.ndarray[Shape]) -> Tensor[Shape]:
     """
     ...
 
+# A union of arrays with different layouts may not fit a single shape; Torch accepts
+# any array.
+@overload
+def from_numpy(ndarray: np.ndarray[Any, Any]) -> Tensor: ...
 @overload
 def randint[Shape: IntTuple](
     high: int,
@@ -4325,6 +4843,27 @@ def randint[Shape: IntTuple](
     """Create a tensor of random integers. Shape is inferred from `size`."""
     ...
 
+@overload
+def randint(
+    high: builtins.int,
+    size: Sequence[builtins.int],
+    *,
+    generator: Any = None,
+    dtype: Any = None,
+    device: Any = None,
+    requires_grad: builtins.bool = False,
+) -> Tensor: ...
+@overload
+def randint(
+    low: builtins.int,
+    high: builtins.int,
+    size: Sequence[builtins.int],
+    *,
+    generator: Any = None,
+    dtype: Any = None,
+    device: Any = None,
+    requires_grad: builtins.bool = False,
+) -> Tensor: ...
 def randperm(
     n: int,
     *,
@@ -4481,9 +5020,37 @@ def meshgrid(
 # module shadows torch's own `__init__`, as described at the `torch._C` import
 # above, so omitting them removes them from `torch` for every dependent target.
 def set_default_dtype(d: dtype, /) -> None: ...
+def set_default_tensor_type(t: type[Tensor] | str, /) -> None: ...
+
+# The Python binding returns its destination container, despite generated None stubs.
+@overload
+def _foreach_copy_(
+    self: list[Tensor],
+    src: tuple[Tensor, ...] | list[Tensor],
+    non_blocking: builtins.bool = False,
+) -> list[Tensor]: ...
+@overload
+def _foreach_copy_(
+    self: tuple[Tensor, ...],
+    src: tuple[Tensor, ...] | list[Tensor],
+    non_blocking: builtins.bool = False,
+) -> tuple[Tensor, ...]: ...
+def _assert(condition: object, message: object) -> None: ...
+@overload
+def _assert_async(input: Tensor) -> None: ...
+@overload
+def _assert_async(input: Tensor, assert_msg: str) -> None: ...
 def get_num_threads() -> builtins.int: ...
+def compiled_with_cxx11_abi() -> builtins.bool: ...
+def get_default_device() -> device: ...
+def set_default_device(device: Device) -> None: ...
 def get_float32_matmul_precision() -> str: ...
+def set_float32_matmul_precision(precision: str) -> None: ...
 def are_deterministic_algorithms_enabled() -> builtins.bool: ...
+def is_deterministic_algorithms_warn_only_enabled() -> builtins.bool: ...
+def use_deterministic_algorithms(
+    mode: builtins.bool, *, warn_only: builtins.bool = False
+) -> None: ...
 def manual_seed(seed: int) -> Generator:
     """Set the seed for generating random numbers on all devices."""
     ...

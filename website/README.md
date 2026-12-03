@@ -63,6 +63,13 @@ localhost:3000
 
 Most changes are reflected live without having to restart the server.
 
+## Released sandbox builds
+
+Released builds are disabled by default. Set `PYREFLY_WASM_RELEASES_ENABLED=1`
+for a website build only after Pyrefly controls `pyrefly-wasm`, compatible
+artifacts are published, and an end-to-end release load has been verified.
+Shared URL parameters cannot enable downloads.
+
 ## Tests
 
 We have snapshot tests powered by Jest.
@@ -93,6 +100,30 @@ yarn test --updateSnapshot
 ## Writing Docs
 
 The docs are written in markdown (with JSX) and are located in the `docs` directory. Note that you should not explicitly add H1 headers to the docs, because docusaurus does not support this by default (https://github.com/facebook/docusaurus/issues/5036).
+
+### Versioned content
+
+**Every docs change for a new or deprecated feature needs a version tag.** Readers pick their Pyrefly release in the docs version selector, which grays out content that is newer than that release. Untagged content counts as present since 1.0.0, so a forgotten tag shows a new feature as available in releases that don't have it.
+
+When you document a new feature, wrap its section (or a phrase inside a paragraph) in `<Since>`, with blank lines around block content:
+
+```mdx
+<Since version="1.6.0">
+
+### `new-option`
+
+...
+
+</Since>
+```
+
+For a page that documents an entirely new feature, add `since: 1.6.0` to its front matter instead. A page that isn't about a single feature, such as a guide, can be listed in `PAGES_WITHOUT_SINCE` in `src/__tests__/versionTagGuards.test.ts` instead.
+
+To mark content as deprecated, add a `deprecated` version, with or without `version`: `<Since version="1.1.0" deprecated="1.3.0">` or `<Since deprecated="1.3.0">`. The content shows a deprecation badge, and is grayed out from the next minor release on. A deprecation can be scheduled for any future release, such as three minor releases ahead; until that release ships, the badge reads "Will be deprecated in X". Use `deprecated="1.0.0"` for content that was deprecated before 1.0.0.
+
+Tag new features with the next minor release (the version in `version.bzl` without its `-dev.N` suffix, or the minor after it if `version.bzl` holds a release version), unless the feature will ship in a patch release of the latest minor. The build fails on dev versions, on versions newer than the next minor release (patches of the latest minor are allowed), and on patches of older minors that were never released. The list of released versions comes from the files in `release_notes/` and from `version.bzl` when it holds a release version.
+
+CI also fails when a new error kind, config option, IDE setting, or page has no tag (see `src/__tests__/versionTagGuards.test.ts`). Other additions, such as a new flag described in a paragraph, are not checked, so tag them too.
 
 ## Writing Blogs
 
@@ -139,13 +170,13 @@ If your blog was originally posted on another site, you can add a canonical url 
 ## Deployment
 
 The website is currently deployed on a daily basis (14 UTC) to pyrefly.org. You can also choose to manually run this if needed.
-It is triggered by the [deploy website workflow](https://github.com/facebook/pyrefly/actions/workflows/publish_website.yml), which first [builds and test the website](https://github.com/facebook/pyrefly/actions/workflows/ci_website.yml).
+It is triggered by the [deploy website workflow](https://github.com/pyrefly-org/pyrefly/actions/workflows/publish_website.yml), which first [builds and test the website](https://github.com/pyrefly-org/pyrefly/actions/workflows/ci_website.yml).
 
 For details on how to manually trigger a github workflow, see [this link](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow).
 
 ## Rollback
 
-If there's a major issue on the website and you want to quickly roll it back to a stable state, you can run the [Deploy Website workflow](https://github.com/facebook/pyrefly/actions/workflows/publish_website.yml) with the "Use workflow from" dropdown set to the branch you made the changes on and `is_rollback` enabled. This will prompt you with the date and run ID to rollback to. You can find the run ID by going to the [Deploy Website workflow](https://github.com/facebook/pyrefly/actions/workflows/publish_website.yml), clicking into a run and taking the number from the URL. For example, if the URL is `https://github.com/facebook/pyrefly/actions/runs/123456789`, then the run ID is `123456789`.
+If there's a major issue on the website and you want to quickly roll it back to a stable state, you can run the [Deploy Website workflow](https://github.com/pyrefly-org/pyrefly/actions/workflows/publish_website.yml) with the "Use workflow from" dropdown set to the branch you made the changes on and `is_rollback` enabled. This will prompt you with the date and run ID to rollback to. You can find the run ID by going to the [Deploy Website workflow](https://github.com/pyrefly-org/pyrefly/actions/workflows/publish_website.yml), clicking into a run and taking the number from the URL. For example, if the URL is `https://github.com/pyrefly-org/pyrefly/actions/runs/123456789`, then the run ID is `123456789`.
 
 **Internal Docs Site (for Meta Employees)**
 The internal docs page is deployed whenever diffs that touches the site lands. A manual deploy can also be triggered using the static docs hub: https://www.internalfb.com/staticdocs/hub.

@@ -449,7 +449,7 @@ assert_type(f(1), int)
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2722
+// https://github.com/pyrefly-org/pyrefly/issues/2722
 testcase!(
     test_signature_diff_no_panic,
     r#"
@@ -819,7 +819,7 @@ x = f"abc{f(1)}def"  # E: `Literal[1]` is not assignable to parameter `x` with t
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2669
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2669
 testcase!(
     test_fstring_type_errors,
     r#"
@@ -833,6 +833,7 @@ c = f"{arr['foo']}"  # E: Cannot index into `list[int]`
 
 testcase!(
     test_checked_fstrings,
+    TestEnv::new().enable_invalid_format_spec_error(),
     r#"
 from datetime import date
 
@@ -865,6 +866,7 @@ f"{CustomFormat():whatever}"
 
 testcase!(
     test_checked_fstrings_custom_builtin_subclasses,
+    TestEnv::new().enable_invalid_format_spec_error(),
     r#"
 class CustomInt(int):
     def __format__(self, format_spec: str) -> str:
@@ -909,6 +911,7 @@ f"{CustomBytes():>10}"
 
 testcase!(
     test_checked_fstrings_builtin_options,
+    TestEnv::new().enable_invalid_format_spec_error(),
     r#"
 s = "s"
 f"{b'xy':>10}"  # E: doesn't support format specifiers
@@ -965,6 +968,7 @@ f"{1j:x>010}"
 
 testcase!(
     test_checked_fstrings_unknown_inheritance,
+    TestEnv::new().enable_invalid_format_spec_error(),
     r#"
 from typing import Any
 
@@ -996,6 +1000,39 @@ class D(C):
 
 f"{C():>10}"
 f"{D():>10}"
+"#,
+);
+
+testcase!(
+    test_checked_fstrings_default_policy,
+    TestEnv::one_with_path("third_party", "third_party.pyi", "class Scalar: ..."),
+    r#"
+from third_party import Scalar
+from typing import SupportsIndex
+
+def display(value: object, scalar: Scalar, index: SupportsIndex) -> None:
+    f"{value:>10}"
+    f"{scalar:.2f}"
+    f"{index:05d}"
+
+f"{None:>10}"
+f"{'x':.2f}"
+f"{1:r}"
+f"{1:.2d}"
+f"{len(False):d}"  # E: Protocol `Sized` requires attribute `__len__`
+"#,
+);
+
+testcase!(
+    test_checked_fstrings_rule_suppression,
+    TestEnv::new()
+        .enable_invalid_format_spec_error()
+        .enable_unused_ignore_errors(),
+    r#"
+f"{None:>10}"  # pyrefly: ignore[invalid-format-spec]
+f"{'x':.2f}"  # pyrefly: ignore[invalid-format-spec]
+f"{1:r}"  # pyrefly: ignore[invalid-format-spec]
+f"{1:.2d}"  # pyrefly: ignore[invalid-format-spec]
 "#,
 );
 
@@ -1337,13 +1374,32 @@ for a in A:  # E: Type `type[A]` is not iterable
 );
 
 testcase!(
-    bug = "Although A[int] is a generic alias and can be iterated over, type[A[int]] is a type and cannot be iterated over.",
+    test_specialized_class_def_union_display,
+    r#"
+from abc import ABC, abstractmethod
+from typing import reveal_type
+
+class C[T]: ...
+class D[T]: ...
+reveal_type([C[int], D[int]])  # E: revealed type: list[type[C[int]] | type[D[int]]]
+reveal_type([C, D])  # E: revealed type: list[type[C] | type[D]]
+
+class Shape[T](ABC):
+    @abstractmethod
+    def area(self) -> T: ...
+
+for constructor in [Shape[int], Shape[str]]:
+    constructor()  # E: Cannot instantiate `Shape`
+"#,
+);
+
+testcase!(
     test_getitem_cannot_iterate_generic_class,
     r#"
 class A[T]:
     def __getitem__(self, i: int) -> int: ...
 def f(x: type[A[int]]):
-    for a in x:  # Expect an error here
+    for a in x:  # E: Type `type[A[int]]` is not iterable
         pass
     "#,
 );
@@ -1756,7 +1812,7 @@ testcase!(
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5311
+// https://github.com/pyrefly-org/pyrefly/issues/5311
 testcase!(
     test_syntax_error_walrus_in_pruned_branch,
     r#"
@@ -2047,8 +2103,7 @@ testcase!(
     r#"
 from typing import cast
 cast(lambda x: x, 1)  # E: First argument to `typing.cast` must be a type
-# Passing a listcomp as a type is nonsense; it's okay if we don't handle it optimally as long as we don't crash.
-cast([x for x in []], 1)  # E: First argument to `typing.cast` must be a type  # E: Could not find name `x`
+cast([x for x in []], 1)  # E: First argument to `typing.cast` must be a type
     "#,
 );
 
@@ -2160,7 +2215,7 @@ x: list[str] | int = ["a", *["b"]]
 testcase!(
     test_negative_subscript_bytes_no_panic,
     r#"
-# panic reported in https://github.com/facebook/pyrefly/issues/502
+# panic reported in https://github.com/pyrefly-org/pyrefly/issues/502
 b''[-1]  # E: Index `-1` out of range for bytes with 0 elements
 "#,
 );
@@ -2273,7 +2328,7 @@ assert_type(round(0.123456789), int)
 testcase!(
     test_aug_assign_star_no_panic,
     r#"
-# This used to panic: see https://github.com/facebook/pyrefly/issues/454
+# This used to panic: see https://github.com/pyrefly-org/pyrefly/issues/454
 *a += 0  # E: Parse error: Invalid augmented assignment target  # E: Could not find name `a`
     "#,
 );
@@ -2389,7 +2444,7 @@ def f(ok: B | C, bad: B | D):
     if ok: ...
     if bad: ...  # E: The `__bool__` attribute of `D` has type `int`, which is not callable
 
-# Regression tests for https://github.com/facebook/pyrefly/issues/1364
+# Regression tests for https://github.com/pyrefly-org/pyrefly/issues/1364
 def g(ok: B | None, bad1: D | None, bad2: D | E):
     if ok: ...
     if bad1 is None: ...  # This is okay - we are not using a truthiness check
@@ -2476,7 +2531,7 @@ def check(f: T) -> T:
 
 #[test]
 fn test_panic_on_unicode() {
-    // This used to panic, see https://github.com/facebook/pyrefly/issues/501
+    // This used to panic, see https://github.com/pyrefly-org/pyrefly/issues/501
     let _ = testcase_for_macro(TestEnv::new(), "e\u{81}\n", file!(), line!());
     // We manually ignore the missing expectations, because adding `# E:` would change the test.
 }
@@ -2484,7 +2539,7 @@ fn test_panic_on_unicode() {
 testcase!(
     test_crash_on_invalid_walrus,
     r#"
-# Used to crash, https://github.com/facebook/pyrefly/issues/518
+# Used to crash, https://github.com/pyrefly-org/pyrefly/issues/518
 if"":=  # E: Assignment expression target must be an identifier # E: Expected an expression
 "#,
 );
@@ -2492,7 +2547,7 @@ if"":=  # E: Assignment expression target must be an identifier # E: Expected an
 testcase!(
     test_crash_on_invalid_attribute_walrus,
     r#"
-# Regression test for https://github.com/facebook/pyrefly/issues/1903
+# Regression test for https://github.com/pyrefly-org/pyrefly/issues/1903
 (:=).:  # E: Cannot annotate non-self attribute `:=.` # E: Parse error: Expected an expression # E: Parse error: Expected an expression # E: Parse error: Expected an identifier # E: Parse error: Expected an expression
 "#,
 );
@@ -2500,7 +2555,7 @@ testcase!(
 testcase!(
     test_crash_on_incomplete_named_walrus_attribute_annotation,
     r#"
-# Regression test for https://github.com/facebook/pyrefly/issues/3344
+# Regression test for https://github.com/pyrefly-org/pyrefly/issues/3344
 (a:=).:b  # E: Cannot annotate non-self attribute `a:=.` # E: Parse error: Expected an expression # E: Parse error: Expected an identifier # E: Could not find name `b`
 "#,
 );
@@ -2508,7 +2563,7 @@ testcase!(
 testcase!(
     test_crash_on_incomplete_walrus,
     r#"
-# Regression test for https://github.com/facebook/pyrefly/issues/2093
+# Regression test for https://github.com/pyrefly-org/pyrefly/issues/2093
 (:=  # E: Parse error: Expected an expression # E: Parse error: Expected an expression
 "#,
 );
@@ -2516,7 +2571,7 @@ testcase!(
 testcase!(
     test_crash_on_augassign_walrus_rhs,
     r#"
-# Regression test for https://github.com/facebook/pyrefly/issues/1991
+# Regression test for https://github.com/pyrefly-org/pyrefly/issues/1991
 1 += (c := 1)  # E: Parse error: Invalid augmented assignment target
 "#,
 );
@@ -2550,7 +2605,7 @@ def f(x): pass
 testcase!(
     test_invalid_type_as_string,
     r#"
-# Used to crash https://github.com/facebook/pyrefly/issues/517
+# Used to crash https://github.com/pyrefly-org/pyrefly/issues/517
 t: "õ" # E: Could not find name `õ`
 "#,
 );
@@ -2617,7 +2672,7 @@ async def main() -> None:
 testcase!(
     test_loop_forever,
     r#"
-# Used to loop forever, https://github.com/facebook/pyrefly/issues/519
+# Used to loop forever, https://github.com/pyrefly-org/pyrefly/issues/519
 
 # Note: Removing any element makes this test pass.
 while True:
@@ -2634,7 +2689,7 @@ def func() -> int:
 testcase!(
     test_nested_self_init,
     r#"
-# From https://github.com/facebook/pyrefly/issues/444, this used to error
+# From https://github.com/pyrefly-org/pyrefly/issues/444, this used to error
 class MyException:
     def __init__(self) -> None:
         self.x = ""
@@ -2692,7 +2747,7 @@ def f(x: C):
 testcase!(
     test_just_def,
     r#"
-# Used to crash https://github.com/facebook/pyrefly/issues/620
+# Used to crash https://github.com/pyrefly-org/pyrefly/issues/620
 def # E: # E:
 "#,
 );
@@ -2731,7 +2786,7 @@ reveal_type(f) # E: revealed type: (x: int | Unknown = 1) -> int | Unknown
 testcase!(
     test_self_field_gets_lost,
     r#"
-# From https://github.com/facebook/pyrefly/issues/621
+# From https://github.com/pyrefly-org/pyrefly/issues/621
 from typing import assert_type
 
 class NameTable:
@@ -2860,7 +2915,7 @@ assert_type([a for a in [b for b in ["a", "b"]]], list[str])
 
 testcase!(
     test_incomplete_nested_list_comp,
-    r#"# Issue https://github.com/facebook/pyrefly/issues/455
+    r#"# Issue https://github.com/pyrefly-org/pyrefly/issues/455
 [a for [a for # E: Could # E: Parse # E: Could # E: Parse # E: Parse
 "#,
 );
@@ -2937,6 +2992,26 @@ class A:
     x: Annotated[ClassVar[int], 'also ok']
 Y = Annotated[ClassVar[int], 'wrong context']  # E: `ClassVar` is not allowed in this context
 Z = Annotated[0, 'not a type']  # E: Expected a type form, got instance of `Literal[0]`
+    "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5429
+testcase!(
+    test_qualifier_subscript_as_runtime_value,
+    r#"
+from typing import Any, ClassVar, Final, assert_type
+from typing_extensions import NotRequired, ReadOnly, Required
+def mark_optional(hints: dict[str, Any]) -> dict[str, Any]:
+    return {key: NotRequired[hint] for key, hint in hints.items()}
+def f(hint: Any) -> None:
+    assert_type(NotRequired[hint], object)
+    assert_type(Required[int], object)
+    assert_type(ReadOnly[int], object)
+    assert_type(ClassVar[int], object)
+    assert_type(Final[int], object)
+    NotRequired[undefined]  # E: Could not find name `undefined`
+X = NotRequired[int]
+def g(x: X) -> None: ...  # E: Expected a type form, got instance of `object`
     "#,
 );
 
@@ -3054,6 +3129,39 @@ def f(x: float):
 );
 
 testcase!(
+    test_min_max_any_with_key,
+    r#"
+from typing import Any, assert_type, reveal_type
+
+def f(found: list[Any]) -> None:
+    prefix = min(found, key=len)
+    reveal_type(prefix)  # E: revealed type: Sized & Any
+    print(prefix + "!")
+    assert_type(len(prefix), int)
+    reveal_type(prefix.__len__())  # E: revealed type: int & Any
+    reveal_type(max(found, key=len))  # E: revealed type: Sized & Any
+
+def unparameterized(found: list) -> None:
+    prefix = min(found, key=len)
+    reveal_type(prefix)  # E: revealed type: Sized & Unknown
+    print(prefix + "!")
+    assert_type(len(prefix), int)
+    reveal_type(prefix.__len__())  # E: revealed type: int & Unknown
+    reveal_type(max(found, key=len))  # E: revealed type: Sized & Unknown
+
+def dynamic(found: Any) -> None:
+    reveal_type(min(found, key=len))  # E: revealed type: Sized & Any
+    reveal_type(min(found.attr, key=len))  # E: revealed type: Sized & Any
+    reveal_type(max(found, key=len))  # E: revealed type: Sized & Any
+    reveal_type(max(found.attr, key=len))  # E: revealed type: Sized & Any
+
+def g(found: list[str]) -> None:
+    assert_type(min(found, key=len), str)
+    assert_type(max(found, key=len), str)
+    "#,
+);
+
+testcase!(
     test_open_return_type,
     r#"
 from io import BufferedReader, TextIOWrapper
@@ -3101,7 +3209,7 @@ def f(x):
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2221
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2221
 testcase!(
     test_shutil_copyfileobj_with_urlopen,
     r#"
@@ -3112,7 +3220,7 @@ with request.urlopen("https://example.com") as remote, open("out.html", 'wb') as
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2866
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2866
 testcase!(
     test_reduce_gcd_return_type,
     r#"
@@ -3128,7 +3236,7 @@ def detect_indentation(values: list[int]) -> int:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/3048
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/3048
 testcase!(
     test_enumerate_reversed,
     r#"
@@ -3140,7 +3248,7 @@ class DataFrame:
     def __iter__(self) -> Iterator[Series]: ...
     def __reversed__(self) -> Iterator[Series]: ...
     def __len__(self) -> int: ...
-    def __getitem__(self, key: int | Sequence[int]) -> Series | DataFrame: ...
+    def __getitem__(self, key: int | Sequence[int]) -> "Series | DataFrame": ...
 
 def func(s: Series) -> None: ...
 
@@ -3148,4 +3256,76 @@ def main(a: DataFrame) -> None:
     for i, s in enumerate(reversed(a)):
         func(s)
     "#,
+);
+
+testcase!(
+    test_reveal_type_qualified_names,
+    TestEnv::one("foo", "class Box[T]:\n    attr: object").enable_reveal_type_qualified_names(),
+    r#"
+from typing import reveal_type
+import datetime
+from foo import Box
+
+class Local: ...
+
+def f(b: Box[datetime.date], local: Local, xs: list[int]) -> None:
+    reveal_type(b)  # E: revealed type: foo.Box[datetime.date]
+    reveal_type(local)  # E: revealed type: main.Local
+    reveal_type(xs)  # E: revealed type: list[int]
+    if isinstance(b.attr, datetime.date):
+        reveal_type(b)  # E: revealed type: foo.Box[datetime.date] (_.attr: datetime.date)
+"#,
+);
+
+// PEP 798: unpacking in comprehensions, added in Python 3.15.
+testcase!(
+    test_unpacking_in_comprehensions,
+    TestEnv::new_with_version(PythonVersion::new(3, 15, 0)),
+    r#"
+from typing import AsyncGenerator, AsyncIterable, Generator, Literal, TypedDict, assert_type
+class TD(TypedDict):
+    a: int
+def f(lists: list[list[int]], sets: list[set[str]], dicts: list[dict[str, bytes]], tds: list[TD]):
+    assert_type([*l for l in lists], list[int])
+    assert_type({*s for s in sets}, set[str])
+    assert_type({**d for d in dicts}, dict[str, bytes])
+    assert_type({**td for td in tds}, dict[str, object])
+    assert_type((*l for l in lists), Generator[int, None, None])
+    assert_type((*("a", 1) for _ in lists), Generator[str | int, None, None])
+    x: list[object] = [*l for l in lists]
+    y: dict[str, object] = {**d for d in dicts}
+    z: dict[Literal["a"], int] = {**{"a": 1} for _ in lists}
+    [*1 for _ in lists]  # E: Expected an iterable, got `int`
+    {**1 for _ in lists}  # E: Expected a mapping, got Literal[1]
+async def g(lists: AsyncIterable[list[int]]):
+    assert_type((*l async for l in lists), AsyncGenerator[int, None])
+"#,
+);
+
+testcase!(
+    test_unpacking_in_nested_comprehensions,
+    TestEnv::new_with_version(PythonVersion::new(3, 15, 0)),
+    r#"
+from typing import Generator, assert_type
+def f(lists: list[list[list[int]]], dicts: list[list[dict[str, bytes]]]):
+    assert_type([*[*l for l in ls] for ls in lists], list[int])
+    assert_type({*{*l for l in ls} for ls in lists}, set[int])
+    assert_type({**{**d for d in ds} for ds in dicts}, dict[str, bytes])
+    assert_type((*(*l for l in ls) for ls in lists), Generator[int, None, None])
+    assert_type([*l for ls in lists for l in ls], list[int])
+"#,
+);
+
+// Before Python 3.15, the parser reports the syntax, and inference still gives the 3.15 types.
+testcase!(
+    test_unpacking_in_comprehensions_before_py315,
+    TestEnv::new_with_version(PythonVersion::new(3, 14, 0)),
+    r#"
+from typing import Generator, assert_type
+def f(lists: list[list[int]], dicts: list[dict[str, bytes]]):
+    assert_type([*l for l in lists], list[int])  # E: Cannot use iterable unpacking in a list comprehension on Python 3.14
+    assert_type({*l for l in lists}, set[int])  # E: Cannot use iterable unpacking
+    assert_type({**d for d in dicts}, dict[str, bytes])  # E: Cannot use
+    assert_type((*l for l in lists), Generator[int, None, None])  # E: Cannot use iterable unpacking
+"#,
 );

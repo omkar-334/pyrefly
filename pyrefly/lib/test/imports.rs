@@ -5,6 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::sync::Arc;
+
+use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
@@ -13,6 +16,8 @@ use pyrefly_util::fs_anyhow;
 
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyExport;
+use crate::state::load::FileContents;
+use crate::state::require::Require;
 use crate::test::util::TestEnv;
 use crate::testcase;
 
@@ -25,6 +30,355 @@ x: X = X()
 "#,
     )
 }
+
+fn env_private_module_names() -> TestEnv {
+    TestEnv::one(
+        "lib",
+        r#"
+from typing import TypeVar
+public: int = 1
+_hidden: int = 1
+__private: int = 1
+__dunder__: int = 1
+_trailing__: int = 1
+_x__: int = 1
+_: int = 1
+_exported: int = 1
+_public_alias = public
+_T = TypeVar("_T")
+class _Class: ...
+def _function() -> int: return 1
+__all__ = ["public", "_exported"]
+"#,
+    )
+}
+
+// https://github.com/pyrefly-org/pyrefly/issues/5773
+testcase!(
+    test_private_module_imports,
+    env_private_module_names().enable_protected_access_error(),
+    r#"
+from typing import _T as TypingT  # E: Private name `_T` is used outside of the module where it is defined
+from lib import (
+    _hidden,  # E: Private name `_hidden` is used outside of the module where it is defined
+    __private,  # E: Private name `__private` is used outside of the module where it is defined
+    _T,  # E: Private name `_T` is used outside of the module where it is defined
+    _Class,  # E: Private name `_Class` is used outside of the module where it is defined
+    _function,  # E: Private name `_function` is used outside of the module where it is defined
+)
+from lib import _hidden as renamed  # E: Private name `_hidden` is used outside of the module where it is defined
+from lib import public as _local_private
+from lib import __dunder__, _trailing__, _exported  # E: Private name `_trailing__` is used outside of the module where it is defined
+from lib import _x__, _  # E: Private name `_x__` is used outside of the module where it is defined
+_hidden
+renamed
+_local_private
+_Class()
+_function()
+"#,
+);
+
+testcase!(
+    test_private_module_attributes,
+    env_private_module_names().enable_protected_access_error(),
+    r#"
+import lib
+import lib as alias
+lib._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+lib.__private  # E: Private name `__private` is used outside of the module where it is defined
+lib._public_alias  # E: Private name `_public_alias` is used outside of the module where it is defined
+lib._T  # E: Private name `_T` is used outside of the module where it is defined
+lib._Class()  # E: Private name `_Class` is used outside of the module where it is defined
+lib._function()  # E: Private name `_function` is used outside of the module where it is defined
+alias._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+lib.public
+lib.__dunder__
+lib._trailing__  # E: Private name `_trailing__` is used outside of the module where it is defined
+lib._x__  # E: Private name `_x__` is used outside of the module where it is defined
+lib._
+lib._exported
+lib._hidden = 2  # E: Private name `_hidden` is used outside of the module where it is defined
+lib.__private = 2  # E: Private name `__private` is used outside of the module where it is defined
+lib._exported = 2
+lib._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_access_disabled,
+    env_private_module_names(),
+    r#"
+from typing import _T as TypingT
+from lib import _hidden, __private, _Class, _function
+import lib
+lib._hidden
+lib.__private
+lib._Class()
+lib._function()
+lib._hidden = 2
+lib.__private = 2
+"#,
+);
+
+testcase!(
+    test_private_module_stub_access,
+    {
+        let mut env = TestEnv::new().enable_protected_access_error();
+        env.add_with_path(
+            "lib",
+            "lib.pyi",
+            "_hidden: int\n__private: int\n__dunder__: int\n_exported: int\nclass _Class: ...\n__all__ = ['_exported']\n",
+        );
+        env.add_with_path(
+            "consumer",
+            "consumer.pyi",
+            r#"
+from lib import _hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+import lib
+x: lib._Class  # E: Private name `_Class` is used outside of the module where it is defined
+"#,
+        );
+        env
+    },
+    r#"
+from lib import (
+    _hidden,  # E: Private name `_hidden` is used outside of the module where it is defined
+    __private,  # E: Private name `__private` is used outside of the module where it is defined
+    __dunder__, _exported,
+)
+import lib
+lib._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+lib.__private  # E: Private name `__private` is used outside of the module where it is defined
+lib.__dunder__
+lib._exported
+"#,
+);
+
+testcase!(
+    test_private_module_reexports,
+    {
+        let mut env = env_private_module_names().enable_protected_access_error();
+        env.add(
+            "reexport",
+            r#"
+from lib import _hidden as _hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+from lib import _hidden as public  # E: Private name `_hidden` is used outside of the module where it is defined
+from lib import public as _renamed
+from lib import _exported as _exported
+"#,
+        );
+        env.add(
+            "promoted",
+            r#"
+from lib import _hidden as _hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+__all__ = ['_hidden']
+"#,
+        );
+        env
+    },
+    r#"
+from reexport import (
+    _hidden,  # E: Private name `_hidden` is used outside of the module where it is defined
+    _renamed,  # E: Private name `_renamed` is used outside of the module where it is defined
+    _exported,  # E: Private name `_exported` is used outside of the module where it is defined
+    public,
+)
+import reexport
+reexport._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+reexport._renamed  # E: Private name `_renamed` is used outside of the module where it is defined
+reexport._exported  # E: Private name `_exported` is used outside of the module where it is defined
+reexport.public
+from promoted import _hidden as promoted_hidden
+import promoted
+promoted._hidden
+"#,
+);
+
+testcase!(
+    test_private_module_self_access,
+    TestEnv::new().enable_protected_access_error(),
+    r#"
+_hidden: int = 1
+__private: int = 1
+_hidden
+__private
+import main
+main._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+main.__private  # E: Private name `__private` is used outside of the module where it is defined
+from main import _hidden as renamed  # E: Could not import `_hidden` from `main`  # E: Private name `_hidden` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_dynamic_and_submodule_access,
+    {
+        let mut env = TestEnv::new().enable_protected_access_error();
+        env.add("dynamic", "def __getattr__(name: str) -> int: ...\n");
+        env.add_with_path("pkg", "pkg/__init__.py", "");
+        env.add_with_path(
+            "pkg._sub",
+            "pkg/_sub.py",
+            "public: int = 1\n_private: int = 1\n",
+        );
+        env.add_with_path("pkg_bound", "pkg_bound/__init__.py", "from . import _sub\n");
+        env.add_with_path("pkg_bound._sub", "pkg_bound/_sub.py", "public: int = 1\n");
+        env
+    },
+    r#"
+from dynamic import _missing
+import dynamic
+dynamic._missing
+# No private package binding is declared for this implicit submodule.
+import pkg._sub
+from pkg import _sub
+pkg._sub.public
+import pkg_bound
+# Match Pyright: attribute access sees the package's private binding, but
+# a from-import can resolve the same submodule directly.
+pkg_bound._sub  # E: Private name `_sub` is used outside of the module where it is defined
+from pkg_bound import _sub as bound_submodule
+bound_submodule.public
+_sub.public
+from pkg._sub import _private  # E: Private name `_private` is used outside of the module where it is defined
+pkg._sub._private  # E: Private name `_private` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_aliases,
+    {
+        let mut env = env_private_module_names().enable_protected_access_error();
+        env.add("_root", "public: int = 1\n");
+        env.add(
+            "aliases",
+            "import lib as _lib\nimport lib as public\nimport _root\n",
+        );
+        env
+    },
+    r#"
+import aliases
+from aliases import _lib  # E: Private name `_lib` is used outside of the module where it is defined
+aliases._lib  # E: Private name `_lib` is used outside of the module where it is defined
+aliases._lib._hidden  # E: Private name `_lib` is used outside of the module where it is defined  # E: Private name `_hidden` is used outside of the module where it is defined
+aliases.public.public
+from aliases import _root  # E: Private name `_root` is used outside of the module where it is defined
+aliases._root  # E: Private name `_root` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_wildcard_reexports,
+    {
+        let mut env = TestEnv::new().enable_protected_access_error();
+        env.add("promoted", "_hidden: int = 1\n__all__ = ['_hidden']\n");
+        env.add("star_private", "from promoted import *\n");
+        env.add(
+            "star_public",
+            "from promoted import *\n__all__ = ['_hidden']\n",
+        );
+        env
+    },
+    r#"
+from star_private import _hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+import star_private
+star_private._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+from star_public import _hidden as public_hidden
+import star_public
+star_public._hidden
+"#,
+);
+
+testcase!(
+    test_private_module_mutations,
+    env_private_module_names().enable_protected_access_error(),
+    r#"
+import lib
+lib._hidden += 1  # E: Private name `_hidden` is used outside of the module where it is defined
+del lib._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+lib.__private += 1  # E: Private name `__private` is used outside of the module where it is defined
+del lib.__private  # E: Private name `__private` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_union_access,
+    {
+        let mut env = env_private_module_names().enable_protected_access_error();
+        env.add("lib2", "_hidden: int = 1\n");
+        env
+    },
+    r#"
+import sys
+import lib
+import lib2
+module = lib if sys.argv else lib2
+module._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+module._hidden += 1  # E: Private name `_hidden` is used outside of the module where it is defined
+del module._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_aliases_and_mutations_disabled,
+    {
+        let mut env = env_private_module_names();
+        env.add("aliases", "import lib as _lib\n");
+        env.add("star_private", "from lib import *\n");
+        env
+    },
+    r#"
+import aliases
+from aliases import _lib
+aliases._lib
+import lib
+lib._hidden += 1
+del lib._hidden
+"#,
+);
+
+testcase!(
+    test_private_module_dynamic_reexport,
+    {
+        let mut env = TestEnv::new().enable_protected_access_error();
+        env.add("dynamic", "def __getattr__(name: str) -> int: ...\n");
+        env.add("reexport", "from dynamic import _missing as _missing\n");
+        env
+    },
+    r#"
+from reexport import _missing
+import reexport
+reexport._missing  # E: Private name `_missing` is used outside of the module where it is defined
+"#,
+);
+
+testcase!(
+    test_private_module_composed_exports,
+    {
+        let mut env = TestEnv::new().enable_protected_access_error();
+        env.add("source", "_hidden: int = 1\n__all__ = ['_hidden']\n");
+        env.add(
+            "composed",
+            "import source\nfrom source import _hidden as _hidden\n__all__ = []\n__all__ += source.__all__\n",
+        );
+        env.add(
+            "extended",
+            "import source\nfrom source import _hidden as _hidden\n__all__ = []\n__all__.extend(source.__all__)\n",
+        );
+        env.add("implicit", "from source import *\n");
+        env
+    },
+    r#"
+from composed import _hidden
+from extended import _hidden as other
+import composed
+import extended
+composed._hidden
+extended._hidden
+from implicit import _hidden as private  # E: Private name `_hidden` is used outside of the module where it is defined
+import implicit
+implicit._hidden  # E: Private name `_hidden` is used outside of the module where it is defined
+"#,
+);
 
 fn env_class_x_deeper() -> TestEnv {
     let mut t = TestEnv::new();
@@ -234,7 +588,7 @@ import foo.baz
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5193
+// https://github.com/pyrefly-org/pyrefly/issues/5193
 testcase!(
     test_import_submodule_after_parent_alias,
     env_import_different_submodules(),
@@ -246,7 +600,7 @@ assert_type(f.bar.x, int)
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5193
+// https://github.com/pyrefly-org/pyrefly/issues/5193
 testcase!(
     test_import_submodule_before_parent_alias,
     env_import_different_submodules(),
@@ -431,7 +785,7 @@ def outer():
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5193
+// https://github.com/pyrefly-org/pyrefly/issues/5193
 testcase!(
     bug = "Each submodule below is available on the alias at runtime",
     test_import_submodule_parent_alias_unsupported,
@@ -505,7 +859,7 @@ import distutils
 "#,
 );
 
-// `tomllib` is `3.11-` in typeshed's VERSIONS. https://github.com/facebook/pyrefly/issues/5162
+// `tomllib` is `3.11-` in typeshed's VERSIONS. https://github.com/pyrefly-org/pyrefly/issues/5162
 testcase!(
     test_optional_import_with_fallback,
     TestEnv::one("tomli", "").with_version(PythonVersion::new(3, 10, 0)),
@@ -634,6 +988,17 @@ except ImportError:
         import nomod_b as nomod_a
     except ImportError:
         nomod_a = None
+"#,
+);
+
+testcase!(
+    test_optional_import_with_annotation_fallback,
+    r#"
+from typing import Any
+try:
+    from nomod import x  # E: Cannot find module `nomod`
+except ImportError:
+    x: Any
 "#,
 );
 
@@ -1107,7 +1472,7 @@ assert_type(x, LiteralString)
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2517
+// https://github.com/pyrefly-org/pyrefly/issues/2517
 testcase!(
     test_import_string_ascii_uppercase_dict_keys,
     r#"
@@ -1648,7 +2013,7 @@ testcase!(
 # re-exported by the package (as `unittest` does with
 # `from .main import main as main`, where `main = TestProgram`), that binding wins
 # at runtime even if the submodule is imported directly, so the call below is valid.
-# See https://github.com/facebook/pyrefly/issues/322
+# See https://github.com/pyrefly-org/pyrefly/issues/322
 import unittest.main
 unittest.main()
     "#,
@@ -1671,7 +2036,7 @@ testcase!(
     r#"
 # `pkg.__init__` re-exports `name` from the same-named submodule `pkg.name`, so at runtime
 # the re-exported callable wins over the submodule binding even after `import pkg.name`, and
-# the call below is valid. See https://github.com/facebook/pyrefly/issues/322
+# the call below is valid. See https://github.com/pyrefly-org/pyrefly/issues/322
 import pkg.name
 pkg.name()
     "#,
@@ -1696,7 +2061,7 @@ testcase!(
 # `pkg.__init__` re-exports `name` from `pkg.other` (a *different* module than the
 # same-named submodule `pkg.name`), so at runtime the direct `import pkg.name`
 # below binds the submodule onto `pkg` after `__init__` and the submodule wins.
-# See https://github.com/facebook/pyrefly/issues/322
+# See https://github.com/pyrefly-org/pyrefly/issues/322
 import pkg.name
 pkg.name()  # E: Expected a callable, got `Module[pkg.name]`
     "#,
@@ -1709,7 +2074,7 @@ fn env_reexport_from_other_submodule_with_implicit_import() -> TestEnv {
     // `pkg.name`, so at runtime the submodule binding still wins even though `pkg.name` is
     // implicitly imported by `__init__`. The two facts "`name` is re-exported" and "`pkg.name`
     // is implicitly imported" must not be combined: only a re-export *sourced from* the
-    // same-named submodule shadows it. See https://github.com/facebook/pyrefly/issues/322
+    // same-named submodule shadows it. See https://github.com/pyrefly-org/pyrefly/issues/322
     t.add_with_path(
         "pkg",
         "pkg/__init__.py",
@@ -1728,7 +2093,7 @@ testcase!(
 # submodule `pkg.name`, so the submodule wins at runtime and the call below is invalid.
 # The re-export (`name`) and the implicit submodule import (`pkg.name`) come from unrelated
 # statements, so they must not be combined to suppress the error.
-# See https://github.com/facebook/pyrefly/issues/322
+# See https://github.com/pyrefly-org/pyrefly/issues/322
 import pkg.name
 pkg.name()  # E: Expected a callable, got `Module[pkg.name]`
     "#,
@@ -1910,6 +2275,18 @@ testcase!(
 from foo import X as x, Y as y
 x = 10  # E: Cannot assign to `x` because it is imported as final
 y = 10  # E: Cannot assign to `y` because it is imported as final
+"#,
+);
+
+testcase!(
+    test_modify_final_value_through_module,
+    env_final_value(),
+    r#"
+import foo
+import foo as f
+foo.Y = 10  # E: Cannot assign to `Y` because it is final in module `foo`
+f.Y = 10  # E: Cannot assign to `Y` because it is final in module `foo`
+foo.Y += 1  # E: Cannot assign to `Y` because it is final in module `foo`
 "#,
 );
 
@@ -2332,21 +2709,21 @@ assert_type(c.name, str)
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2983
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2983
 testcase!(
     test_malformed_def_from_star,
     r#"
 def # E: Parse error: Expected an identifier
-from *a # E: Parse error: Expected `)`, found `from` # E: Parse error: Expected a module name # E: Parse error: Star import must be the only import # E: Parse error: Expected `,`, found name
+from *a # E: Parse error: Expected `)`, found `from` # E: Parse error: Expected a module name # E: Parse error: Star import must be the only import # E: Parse error: Expected `,`, found identifier
 "#,
 );
 
-// Additional regression test for https://github.com/facebook/pyrefly/issues/2983
+// Additional regression test for https://github.com/pyrefly-org/pyrefly/issues/2983
 testcase!(
     test_malformed_class_from_star,
     r#"
 class # E: Parse error: Expected an identifier
-from *a # E: Parse error: Expected an indented block after `class` definition # E: Parse error: Expected a module name # E: Parse error: Star import must be the only import # E: Parse error: Expected `,`, found name # E: Cannot find module `main`
+from *a # E: Parse error: Expected an indented block after `class` definition # E: Parse error: Expected a module name # E: Parse error: Star import must be the only import # E: Parse error: Expected `,`, found identifier # E: Cannot find module `main`
 "#,
 );
 
@@ -2494,6 +2871,33 @@ if TYPE_CHECKING:
         .unwrap();
 }
 
+// An ignored missing-type-information diagnostic must not hide missing runtime source.
+#[test]
+fn test_untyped_parent_preserves_submodule_diagnostic() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = tempdir.path();
+    std::fs::create_dir(root.join("foo")).unwrap();
+    std::fs::create_dir(root.join("foo-stubs")).unwrap();
+    std::fs::write(root.join("foo/__init__.py"), "").unwrap();
+    std::fs::write(root.join("foo-stubs/py.typed"), "partial\n").unwrap();
+    std::fs::write(root.join("foo-stubs/_types.pyi"), "X = int\n").unwrap();
+
+    let mut env = TestEnv::new()
+        .with_site_package_paths(vec![root.to_path_buf()])
+        .enable_missing_source_error();
+    env.add_with_path(
+        "main",
+        "main.py",
+        "from foo import _types  # E: Found stubs for `foo._types`, but no source\n",
+    );
+    let (state, handle_fn) = env.to_state();
+    state
+        .transaction()
+        .get_errors(&[handle_fn("main")])
+        .check_against_expectations()
+        .unwrap();
+}
+
 #[test]
 fn test_missing_source_for_submodule_imported_from_package() {
     // The installed `foo` package has no `_types` module; only `foo-stubs` provides it.
@@ -2542,18 +2946,18 @@ if TYPE_CHECKING:
 // the visible result chose. See `assign.rs` for the same-module regressions.
 // ----------------------------------------------------------------------------
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1378
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1378
 fn env_singleton() -> TestEnv {
     TestEnv::one(
         "singleton",
         r#"
 class GlobalInventory:
-    _instance: GlobalInventory | None = None
+    _instance: "GlobalInventory | None" = None
     _initialized: bool = False
     initialization_status: bool
     config_file_inventory: dict[str, int]
 
-    def __new__(cls) -> GlobalInventory:
+    def __new__(cls) -> "GlobalInventory":
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         assert cls._instance is not None
@@ -3060,7 +3464,33 @@ fn env_special_export_package_reexport() -> TestEnv {
     t.add_with_path(
         "pkg.my_typing",
         "pkg/my_typing.py",
-        "from typing import Annotated",
+        "from typing import Annotated, cast\nfrom builtins import all",
+    );
+    t.add_with_path(
+        "shadowed",
+        "shadowed/__init__.py",
+        "from typing import Iterable\nclass Checks:\n    def all(self, it: Iterable[bool]) -> bool: return True\nmy_typing = Checks()",
+    );
+    t.add_with_path(
+        "shadowed.my_typing",
+        "shadowed/my_typing.py",
+        "from builtins import all",
+    );
+    // With no child module, the imported attribute comes from the package hook.
+    t.add_with_path(
+        "dynamic",
+        "dynamic/__init__.py",
+        "from shadowed import my_typing as checks\ndef __getattr__(name: str): return checks",
+    );
+    t.add_with_path(
+        "loaded",
+        "loaded/__init__.py",
+        "from .my_typing import all\nfrom shadowed import my_typing as checks\ndef __getattr__(name: str): return checks",
+    );
+    t.add_with_path(
+        "loaded.my_typing",
+        "loaded/my_typing.py",
+        "from builtins import all",
     );
     t
 }
@@ -3071,6 +3501,51 @@ testcase!(
     r#"
 from pkg import my_typing as mt
 x: mt.Annotated[int, "metadata"] = 5
+"#,
+);
+
+testcase!(
+    test_historical_special_export_package_submodule,
+    env_special_export_package_reexport(),
+    r#"
+from typing import Any, assert_type
+
+def captured_cast(value: Any):
+    from pkg import my_typing as mt
+    saved = mt.cast
+    mt = value
+    assert_type(saved("int", value), int)
+
+def saved_builtin(values: tuple[int | None], replacement: Any):
+    from pkg import my_typing as mt
+    ok = mt.all(v is not None for v in values)
+    mt = replacement
+    if ok:
+        assert_type(values, tuple[int])
+
+def saved_custom(values: tuple[int | None], fake: Any):
+    mt = fake
+    ok = mt.all(v is not None for v in values)
+    from pkg import my_typing as mt
+    if ok:
+        assert_type(values, tuple[int | None])
+
+def exported_non_module(values: tuple[int | None]):
+    from shadowed import my_typing as mt
+    if mt.all(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+        return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def dynamic_non_module(values: tuple[int | None]):
+    from dynamic import my_typing as mt
+    if mt.all(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+        return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def already_loaded_submodule(values: tuple[int | None]):
+    from loaded import my_typing as mt
+    if mt.all(v is not None for v in values):
+        assert_type(values, tuple[int])
 "#,
 );
 
@@ -3209,22 +3684,56 @@ fn env_implicit_reexport_submodule() -> TestEnv {
         "foo/__init__.py",
         r#"
 from . import a
+from . import c as cc
 from .b import b
 "#,
     );
     t.add_with_path("foo.a", "foo/a.py", "x: int = 1");
     t.add_with_path("foo.b", "foo/b.py", "b: int = 1");
+    t.add_with_path("foo.c", "foo/c.py", "x: int = 1");
     t
 }
 
-// https://github.com/facebook/pyrefly/issues/5134
+// https://github.com/pyrefly-org/pyrefly/issues/5134
 testcase!(
-    bug = "`from . import a` in `foo/__init__.py` binds the submodule `foo.a`",
     test_implicit_reexport_submodule,
     env_implicit_reexport_submodule().enable_implicit_reexport_error(),
     r#"
-from foo import a  # E: `a` is not exported from module `foo`
+from foo import a
+from foo import cc
 from foo import b  # E: `b` is not exported from module `foo`
+"#,
+);
+
+fn env_implicit_reexport_submodule_forms() -> TestEnv {
+    let mut t = TestEnv::new();
+    t.add_with_path(
+        "foo",
+        "foo/__init__.py",
+        r#"
+from foo import a
+from foo import c as cc
+"#,
+    );
+    t.add_with_path("foo.a", "foo/a.py", "x: int = 1");
+    t.add_with_path("foo.c", "foo/c.py", "x: int = 1");
+    t.add_with_path("foo.x", "foo/x.py", "from . import a");
+    t.add_with_path("bar", "bar/__init__.pyi", "from . import a");
+    t.add_with_path("bar.a", "bar/a.pyi", "x: int");
+    t
+}
+
+// A `from` import of the package itself, in that package's `__init__`, binds a
+// submodule, with or without an alias. A `from .` import in any other module
+// does not.
+testcase!(
+    test_implicit_reexport_submodule_forms,
+    env_implicit_reexport_submodule_forms().enable_implicit_reexport_error(),
+    r#"
+from foo import a
+from bar import a as a2
+from foo import cc
+from foo.x import a as a3  # E: `a` is not exported from module `foo.x`
 "#,
 );
 
@@ -3284,7 +3793,7 @@ fn test_empty_dunder_all_name_has_no_synthetic_binding() {
 
 // A runtime `typing_extensions.py` defines most special forms depending on the Python version, so
 // its definition of `Self` is a union of `typing.Self` and a decorated function. The export is
-// still the special form. See https://github.com/facebook/pyrefly/issues/698.
+// still the special form. See https://github.com/pyrefly-org/pyrefly/issues/698.
 testcase!(
     test_runtime_typing_extensions_special_form,
     TestEnv::one_with_path(
@@ -3316,3 +3825,71 @@ assert_type(Node().clone(), Node)
 assert_type(Node().copy(), Node)
 "#,
 );
+
+// One file can be imported under two module names, e.g. when two import roots overlap.
+// Each name is a distinct module with its own classes.
+testcase!(
+    test_one_file_two_module_names,
+    {
+        let mut env = TestEnv::new().enable_reveal_type_qualified_names();
+        env.add_with_path("foo", "shared.py", "class C: ...");
+        env.add_with_path("bar", "shared.py", "class C: ...");
+        env
+    },
+    r#"
+from typing import reveal_type
+import foo
+import bar
+reveal_type(foo.C())  # E: revealed type: foo.C
+reveal_type(bar.C())  # E: revealed type: bar.C
+"#,
+);
+
+// A file open in memory and the same file on disk are separate modules, each loaded and solved
+// from its own contents, but they define the same classes. Here the in-memory `foo` reaches the
+// on-disk `foo` through `bar`: the two `C`s are the same class, and lookups of the on-disk `C`'s
+// data read the on-disk module.
+#[test]
+fn test_same_file_in_memory_and_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let foo_py = temp.path().join("foo.py");
+    let bar_py = temp.path().join("bar.py");
+    fs_anyhow::write(&foo_py, "class C:\n    x: str = ''\n").unwrap();
+    fs_anyhow::write(&bar_py, "from foo import C\nc = C()\n").unwrap();
+    let mut env = TestEnv::new();
+    env.add_real_path("foo", foo_py.clone());
+    env.add_real_path("bar", bar_py);
+    let (state, handle) = env.to_state();
+    let disk_handle = handle("foo");
+    let memory_handle = Handle::new(
+        disk_handle.module(),
+        ModulePath::memory(foo_py.clone()),
+        *disk_handle.sys_info(),
+    );
+    let memory = r#"
+from typing import assert_type
+import bar
+class C:
+    x: int = 0
+assert_type(bar.c, C)
+assert_type(bar.c.x, str)
+assert_type(C().x, int)
+"#;
+    let mut transaction = state.new_committable_transaction(Require::Errors, None);
+    transaction.as_mut().set_memory(vec![(
+        foo_py,
+        Some(Arc::new(FileContents::from_source(memory.to_owned()))),
+    )]);
+    transaction
+        .as_mut()
+        .run(&[memory_handle.dupe()], Require::Errors, None);
+    let errors = transaction
+        .as_ref()
+        .get_errors([&memory_handle])
+        .collect_errors()
+        .ordinary
+        .iter()
+        .map(|e| e.msg())
+        .collect::<Vec<_>>();
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+}

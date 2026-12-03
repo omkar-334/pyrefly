@@ -17,11 +17,14 @@ use std::sync::Arc;
 use dupe::Dupe;
 use num_traits::ToPrimitive;
 use pyrefly_build::handle::Handle;
+use pyrefly_config::module_names::ModuleNames;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::Docstring;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
+use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::visit::Visit;
 use regex::RegexBuilder;
 use ruff_python_ast::Alias;
@@ -55,6 +58,7 @@ use thin_vec::ThinVec;
 use vec1::Vec1;
 
 use crate::module::module_info::ModuleInfo;
+use crate::module::typeshed::typeshed;
 use crate::report::glean::facts::*;
 use crate::report::glean::schema::*;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
@@ -120,18 +124,39 @@ fn find_preference_glean() -> FindPreference {
     }
 }
 
+/// The module that `handle`'s imports of `module` resolve to when Pyrefly type checks them.
+fn import_target(
+    transaction: &Transaction,
+    handle: &Handle,
+    module: ModuleName,
+) -> Option<ModulePath> {
+    transaction
+        .import_handle(handle, module, None)
+        .finding()
+        .map(|target| target.path().dupe())
+}
+
+/// Each prefix of `module_name`, from its top-level package to the module itself, with the
+/// range of the prefix's last component when the name starts at `position`.
+///
+/// For example, `a.b.c` gives `a`, `a.b` and `a.b.c`. Empty components are kept, so `a..c`
+/// gives `a`, `a.` and `a..c`.
 fn all_modules_with_range(
     module_name: ModuleName,
     position: TextSize,
 ) -> impl Iterator<Item = (String, TextRange)> {
     module_name.components().into_iter().scan(
-        ("".to_owned(), position),
+        (None::<String>, position),
         |(module, start), component| {
             let name = component.as_str();
             let range = TextRange::at(*start, TextSize::try_from(name.len()).unwrap());
-            *module = join_names(module, name);
+            let prefix = match module {
+                Some(parent) => format!("{parent}.{name}"),
+                None => name.to_owned(),
+            };
+            *module = Some(prefix.clone());
             *start = range.end() + TextSize::from(1);
-            Some((module.to_owned(), range))
+            Some((prefix, range))
         },
     )
 }
@@ -151,11 +176,15 @@ fn to_span(range: TextRange) -> src::ByteSpan {
     }
 }
 
-/// Create a Glean file fact from module info, using forward slashes for
+/// Create a Glean file fact from module info.
+fn file_fact(module_info: &ModuleInfo) -> src::File {
+    src::File::new(file_key(module_info.path().as_path()))
+}
+
+/// The Glean key of a path: relative to the working directory, with forward slashes for
 /// cross-platform consistency regardless of the OS path separator.
 /// Symlinks are resolved so the same physical file always gets the same key.
-fn file_fact(module_info: &ModuleInfo) -> src::File {
-    let file_path = module_info.path().as_path();
+fn file_key(file_path: &Path) -> String {
     let cwd = current_dir().unwrap_or_default();
     let (resolved_path, resolved_cwd) = match (
         std::fs::canonicalize(file_path),
@@ -171,18 +200,84 @@ fn file_fact(module_info: &ModuleInfo) -> src::File {
         .unwrap();
 
     // Normalize to forward slashes so Glean keys are consistent across platforms.
-    src::File::new(relative_path.replace('\\', "/"))
+    relative_path.replace('\\', "/")
 }
 
 /// Inputs beyond Pyrefly's own import resolution that decide the names and files the Glean
 /// report records.
 #[derive(Default)]
 pub struct GleanNaming {
-    /// Module names by repository-relative file path (`--glean-module-names`).
-    pub module_names: HashMap<String, String>,
+    /// Module names of repository files, from `--module-names`.
+    module_names: Option<ArcId<ModuleNames>>,
     /// Repository-relative directory holding the stdlib sources that Pyrefly's bundled typeshed
     /// stdlib stubs describe (`--glean-stdlib-root`), e.g. `third-party/python/3.12/Lib`.
-    pub stdlib_root: Option<String>,
+    stdlib_root: Option<String>,
+}
+
+impl GleanNaming {
+    pub fn new(module_names: Option<ArcId<ModuleNames>>, stdlib_root: Option<String>) -> Self {
+        Self {
+            module_names,
+            stdlib_root,
+        }
+    }
+
+    /// The module name written to Glean for a module that Pyrefly resolves as `resolved`, given
+    /// its source file, if it is a source file of the repository:
+    /// - the file's entry in `module_names`, if it has one;
+    /// - otherwise, if `resolved` is unknown, a mapped name, or a stdlib name, the name made
+    ///   from the file's path. Pyrefly can name a file that no import root
+    ///   covers after its file name alone, so a vendored copy `vendor/cpython/Lib/typing.py`
+    ///   resolves as `typing`. Its declaration of `typing.Optional` would then match every
+    ///   reference to the stdlib's `typing.Optional`, so it is named `vendor.cpython.Lib.typing`
+    ///   instead. The stdlib sources under `stdlib_root` keep their names, and so does the
+    ///   module that importing a stdlib name finds (`import_target`): a stub on a search path
+    ///   that overrides `__future__` replaces the stdlib's `__future__` for the whole project;
+    /// - otherwise `resolved`.
+    fn emitted_module_name(
+        &self,
+        file: Option<&src::File>,
+        resolved: ModuleName,
+        import_target: impl FnOnce() -> Option<ModulePath>,
+    ) -> ModuleName {
+        let Some(file) = file else {
+            return resolved;
+        };
+        let module_names = self.module_names.as_deref();
+        if let Some(name) = module_names.and_then(|names| names.module_of_file(&file.key)) {
+            return name;
+        }
+        if resolved == ModuleName::unknown() {
+            return path_module_name(&file.key);
+        }
+        let is_stdlib_source = self
+            .stdlib_root
+            .as_ref()
+            .is_some_and(|root| Path::new(&*file.key).starts_with(root));
+        if is_stdlib_source {
+            return resolved;
+        }
+        let is_taken = module_names.is_some_and(|names| names.contains_module(resolved))
+            || (typeshed().is_ok_and(|stdlib| stdlib.has_module(resolved))
+                && !import_target().is_some_and(|path| file_key(path.as_path()) == *file.key));
+        if is_taken {
+            path_module_name(&file.key)
+        } else {
+            resolved
+        }
+    }
+}
+
+/// The module name made from a repository-relative source path, e.g. `a.b` for `a/b.py` and for
+/// `a/b/__init__.pyi`. Only the file name's extension is dropped, so a directory such as `1.4.0`
+/// is kept whole.
+fn path_module_name(path: &str) -> ModuleName {
+    let file_start = path.rfind('/').map_or(0, |slash| slash + 1);
+    let module = path[file_start..]
+        .rfind('.')
+        .map_or(path, |dot| &path[..file_start + dot]);
+    let module = module.strip_suffix("/__init__").unwrap_or(module);
+    ModuleName::from_str(&module.replace('/', "."))
 }
 
 /// The file fact of the module that defines a cross-module reference target, or `None` if that
@@ -243,7 +338,9 @@ fn stdlib_source_file(root: &str, stub_path: &Path) -> src::File {
     ))
 }
 
-fn gather_nonlocal_variables(body: &[Stmt]) -> (Arc<SmallSet<Name>>, Arc<SmallSet<Name>>) {
+pub(crate) fn gather_nonlocal_variables(
+    body: &[Stmt],
+) -> (Arc<SmallSet<Name>>, Arc<SmallSet<Name>>) {
     let mut globals = SmallSet::new();
     let mut nonlocals = SmallSet::new();
     for stmt in body {
@@ -356,6 +453,9 @@ struct Facts {
     containing_top_level_declarations: Vec<python::ContainingTopLevelDeclaration>,
     xrefs_via_name: Vec<python::XRefViaName>,
     xrefs_via_name_by_target: HashMap<python::Name, Vec<src::ByteSpan>>,
+    /// The spans of this file's references to each target, keyed by the target's
+    /// qualified name and, if it has one, the source file that declares it.
+    target_uses: HashMap<python::Target, Vec<src::ByteSpan>>,
     xrefs: Vec<python_xrefs::XRef>,
     declaration_docstrings: Vec<python::DeclarationDocstring>,
     name_to_sname: Vec<python::NameToSName>,
@@ -373,9 +473,9 @@ struct GleanState<'a> {
     transaction: &'a Transaction<'a>,
     handle: &'a Handle,
     module: ModuleInfo,
-    /// The module name written to Glean for this file: its entry in `naming.module_names` if any,
-    /// otherwise `module.name()`. Pyrefly itself keeps using `module.name()` to resolve
-    /// imports, so the two differ for files in Buck targets with a `base_module`.
+    /// The module name written to Glean for this file (see `GleanNaming::emitted_module_name`).
+    /// Pyrefly itself keeps using `module.name()` to resolve imports, so the two differ, for
+    /// example, for files in Buck targets with a `base_module`.
     emitted_module_name: ModuleName,
     naming: &'a GleanNaming,
     facts: Facts,
@@ -417,6 +517,7 @@ impl Facts {
             xrefs_via_name: vec![],
             xrefs: vec![],
             xrefs_via_name_by_target: HashMap::new(),
+            target_uses: HashMap::new(),
             declaration_docstrings: vec![],
             name_to_sname: vec![],
         }
@@ -431,10 +532,9 @@ impl GleanState<'_> {
     ) -> GleanState<'a> {
         let module_info = &transaction.get_module_info(handle).unwrap();
         let file = file_fact(module_info);
-        let module_name = naming
-            .module_names
-            .get(file.key.as_str())
-            .map_or(module_info.name(), |name| ModuleName::from_str(name));
+        let module_name = naming.emitted_module_name(Some(&file), module_info.name(), || {
+            import_target(transaction, handle, module_info.name())
+        });
         GleanState {
             transaction,
             handle,
@@ -715,11 +815,13 @@ impl GleanState<'_> {
         // declarations its own file emits.
         let module_name = module.name();
         let file = definition_file_fact(module, self.naming.stdlib_root.as_deref());
-        let emitted_name = file
-            .as_ref()
-            .and_then(|file| self.naming.module_names.get(file.key.as_str()))
-            .map_or(module_name.as_str(), String::as_str);
-        let type_name = base_type.and_then(|ty| ty.qname());
+        let emitted_name = self
+            .naming
+            .emitted_module_name(file.as_ref(), module_name, || {
+                import_target(self.transaction, self.handle, module_name)
+            });
+        let type_env = self.transaction.type_env(self.handle);
+        let type_name = base_type.and_then(|ty| ty.qname(&type_env));
         let local_name = module.code_at(def_range);
 
         if module_name == self.module.name() {
@@ -745,7 +847,7 @@ impl GleanState<'_> {
             if module_name == ModuleName::builtins() {
                 vec![DefinitionLocation { name: fqname, file }]
             } else {
-                let name = join_names(emitted_name, &fqname);
+                let name = join_names(emitted_name.as_str(), &fqname);
                 let mut definitions = vec![DefinitionLocation {
                     name: name.clone(),
                     file,
@@ -947,11 +1049,22 @@ impl GleanState<'_> {
                     let completions = |ty| solver.completions(ty, Some(attr_name), false, false);
                     // The class that defines `attr_name`, as found by the solver's own member
                     // lookup, so that an inherited member is named after its defining class.
-                    let defining_type = |ty: Type| match &ty {
-                        Type::ClassType(cls) | Type::SelfType(cls) => solver
+                    let defining_type = |ty: Type| {
+                        // A literal is an instance of its general class (e.g. `"a"` is a `str`),
+                        // so its members are named after that class.
+                        let cls = match &ty {
+                            Type::ClassType(cls) | Type::SelfType(cls) => cls.clone(),
+                            Type::Literal(lit) => {
+                                lit.value.general_class_type(solver.stdlib).clone()
+                            }
+                            Type::LiteralString(_) => solver.stdlib.str().clone(),
+                            _ => return ty,
+                        };
+                        solver
                             .get_class_member_with_defining_class(cls.class_object(), attr_name)
-                            .map_or(ty.clone(), |member| Type::ClassDef(member.defining_class)),
-                        _ => ty,
+                            .map_or(Type::ClassType(cls), |member| {
+                                Type::ClassDef(member.defining_class)
+                            })
                     };
 
                     let tys = match base_type.clone() {
@@ -1093,12 +1206,12 @@ impl GleanState<'_> {
         include_str_lit_xrefs: bool,
     ) -> Vec<(DefinitionLocation, TextRange)> {
         match expr {
-            Expr::Attribute(attr) if attr.ctx.is_load() => self
+            Expr::Attribute(attr) => self
                 .find_definition_for_expr_attribute(attr)
                 .into_iter()
                 .map(|name| (name, attr.attr.range()))
                 .collect(),
-            Expr::Name(name) if name.ctx.is_load() => self
+            Expr::Name(name) if name.ctx.is_load() || name.ctx.is_del() => self
                 .find_definition_for_expr_name(name, false)
                 .into_iter()
                 .map(|x| (x, name.range()))
@@ -1120,6 +1233,18 @@ impl GleanState<'_> {
     fn add_xref(&mut self, definition_location: DefinitionLocation, range: TextRange) {
         let source = to_span(range);
         let target_name = python::Name::new(definition_location.name);
+        let use_target = match &definition_location.file {
+            Some(file) => python::Target::local(python::DisambiguatedName::new(
+                target_name.clone(),
+                file.clone(),
+            )),
+            None => python::Target::external(target_name.clone()),
+        };
+        self.facts
+            .target_uses
+            .entry(use_target)
+            .or_default()
+            .push(source.clone());
         let target = python_xrefs::XRefDefinitionLocation {
             name: target_name.clone(),
             file: definition_location.file,
@@ -1426,11 +1551,12 @@ impl GleanState<'_> {
 
         let file = definition
             .and_then(|def| definition_file_fact(&def.module, self.naming.stdlib_root.as_deref()));
-        let name = file
-            .as_ref()
-            .and_then(|file| self.naming.module_names.get(file.key.as_str()))
-            .cloned()
-            .unwrap_or_else(|| module.to_string());
+        let name = self
+            .naming
+            .emitted_module_name(file.as_ref(), module, || {
+                import_target(self.transaction, self.handle, module)
+            })
+            .to_string();
 
         DefinitionLocation { name, file }
     }
@@ -2080,6 +2206,12 @@ pub fn glean(
         })
         .collect();
 
+    let target_uses: Vec<python::TargetUses> = facts
+        .target_uses
+        .into_iter()
+        .map(|(target, spans)| python::TargetUses::new(target, file_fact.clone(), spans))
+        .collect();
+
     let xrefs_by_file = python_xrefs::XRefsByFile::new(file_fact.clone(), facts.xrefs);
 
     let mut entries = vec![
@@ -2099,6 +2231,7 @@ pub fn glean(
         facts.containing_top_level_declarations.glean_entry(),
         xrefs_via_name_by_file_fact.glean_entry(),
         xrefs_via_name_by_target.glean_entry(),
+        target_uses.glean_entry(),
         xrefs_by_file.glean_entry(),
         facts.declaration_docstrings.glean_entry(),
         facts.name_to_sname.glean_entry(),
@@ -2119,8 +2252,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use pyrefly_python::module_path::ModulePath;
-
     use super::*;
 
     fn module_at(path: &str) -> ModuleInfo {
@@ -2129,6 +2260,29 @@ mod tests {
             ModulePath::filesystem(PathBuf::from(path)),
             Arc::new(String::new()),
         )
+    }
+
+    #[test]
+    fn test_module_prefixes_name_the_parents_of_names_with_empty_components() {
+        let prefixes: Vec<String> =
+            all_modules_with_range(ModuleName::from_str("pkg..config.settings"), TextSize::ZERO)
+                .map(|(prefix, _)| prefix)
+                .collect();
+        assert_eq!(
+            prefixes,
+            ["pkg", "pkg.", "pkg..config", "pkg..config.settings"],
+            "the empty component between the two dots should be kept in every prefix"
+        );
+        for pair in prefixes.windows(2) {
+            assert_eq!(
+                create_sname(&pair[1]).key.parent,
+                Some(create_sname(&pair[0])),
+                "the parent SName of {:?} should be the SName of {:?}, so that \
+                 SNameToName can find the parent's name",
+                pair[1],
+                pair[0],
+            );
+        }
     }
 
     #[test]
@@ -2259,6 +2413,143 @@ mod tests {
         assert_eq!(
             compute_scope("mymod.foo.bar", true, &ScopeType::Nonlocal, "mymod"),
             "mymod.foo"
+        );
+    }
+
+    #[test]
+    fn test_path_module_name() {
+        let name = |path| path_module_name(path).to_string();
+        assert_eq!(name("a/b.py"), "a.b");
+        assert_eq!(name("a/b/__init__.pyi"), "a.b");
+        assert_eq!(
+            name("a/1.4.0/b.py"),
+            "a.1.4.0.b",
+            "A dot in a directory is not an extension"
+        );
+        assert_eq!(
+            name("a/1.4.0/b"),
+            "a.1.4.0.b",
+            "A file without an extension keeps its whole path"
+        );
+    }
+
+    #[test]
+    fn test_emitted_module_name() {
+        let naming = GleanNaming::new(
+            Some(ArcId::new(ModuleNames::new(
+                HashMap::from([("fbcode/base/foo.py".to_owned(), "foo".to_owned())]),
+                Path::new(""),
+            ))),
+            Some("third-party/python/3.12/Lib".to_owned()),
+        );
+        let emitted = |path: Option<&str>, resolved: &str| {
+            naming
+                .emitted_module_name(
+                    path.map(|path| src::File::new(path.to_owned())).as_ref(),
+                    ModuleName::from_str(resolved),
+                    || None,
+                )
+                .to_string()
+        };
+        let emitted_with_import_target = |path: &str, resolved: &str, target: &str| {
+            naming
+                .emitted_module_name(
+                    Some(&src::File::new(path.to_owned())),
+                    ModuleName::from_str(resolved),
+                    || Some(ModulePath::filesystem(PathBuf::from(target))),
+                )
+                .to_string()
+        };
+        assert_eq!(
+            emitted(Some("fbcode/base/foo.py"), "base.foo"),
+            "foo",
+            "A file in the module map takes its name from the map"
+        );
+        assert_eq!(
+            emitted(Some("fbcode/base/foo.py"), "__unknown__"),
+            "foo",
+            "An explicit module mapping takes precedence over an unknown name"
+        );
+        assert_eq!(
+            emitted(Some("fbcode/scripts/bar.py"), "bar"),
+            "bar",
+            "A free name is kept"
+        );
+        assert_eq!(
+            emitted(Some("arvr/vendor/a/__init__.py"), "__unknown__"),
+            "arvr.vendor.a",
+            "An unknown module uses its source path"
+        );
+        assert_eq!(
+            emitted(Some("arvr/vendor/b.py"), "__unknown__"),
+            "arvr.vendor.b",
+            "Unknown modules in different files have different names"
+        );
+        assert_eq!(
+            GleanNaming::default()
+                .emitted_module_name(
+                    Some(&src::File::new("arvr/vendor/b.py".to_owned())),
+                    ModuleName::unknown(),
+                    || None,
+                )
+                .to_string(),
+            "arvr.vendor.b",
+            "Unknown modules use their source path without a module map"
+        );
+        assert_eq!(
+            emitted(Some("fbcode/vendor/Lib/typing.py"), "typing"),
+            "fbcode.vendor.Lib.typing",
+            "A stdlib module's name is taken"
+        );
+        assert_eq!(
+            emitted(Some("fbcode/copy/foo/__init__.py"), "foo"),
+            "fbcode.copy.foo",
+            "A name in the module map is taken"
+        );
+        assert_eq!(
+            naming
+                .emitted_module_name(
+                    Some(&src::File::new(
+                        "third-party/python/3.12/Lib/typing.py".to_owned()
+                    )),
+                    ModuleName::from_str("typing"),
+                    || unreachable!("a stdlib source keeps its name without an import lookup"),
+                )
+                .to_string(),
+            "typing",
+            "The stdlib sources keep their names"
+        );
+        assert_eq!(
+            emitted_with_import_target(
+                "fbcode/ig/stubs/__future__.pyi",
+                "__future__",
+                "fbcode/ig/stubs/__future__.pyi"
+            ),
+            "__future__",
+            "The module that importing a stdlib name finds keeps that name"
+        );
+        assert_eq!(
+            emitted_with_import_target(
+                "fbcode/ig/vendor/typing.py",
+                "typing",
+                "fbcode/ig/stubs/typing.pyi"
+            ),
+            "fbcode.ig.vendor.typing",
+            "A stdlib name is taken when importing it finds another module"
+        );
+        assert_eq!(
+            emitted_with_import_target(
+                "fbcode/copy/foo/__init__.py",
+                "foo",
+                "fbcode/copy/foo/__init__.py"
+            ),
+            "fbcode.copy.foo",
+            "A name in the module map is taken even when importing it finds the file"
+        );
+        assert_eq!(
+            emitted(None, "typing"),
+            "typing",
+            "A module without a source file keeps its name"
         );
     }
 }

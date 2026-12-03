@@ -50,6 +50,17 @@ def test_arithmetic_method_shapes() -> None:
     assert_shape(left.nextafter(right).shape, (2, 3))
 
 
+def test_maximum_out_broadcasts_and_reuses_buffer() -> None:
+    left = torch.tensor([[1.0], [2.0]])
+    right = torch.tensor([[3.0, -1.0, 1.5]])
+    out = torch.empty(2, 3)
+    result = torch.maximum(left, right, out=out)
+    assert_shape(result.shape, (2, 3))
+    assert result is out
+    assert torch.equal(out, torch.tensor([[3.0, 1.0, 1.5], [3.0, 2.0, 2.0]]))
+    assert_shape(torch.maximum(left, right, out=None).shape, (2, 3))
+
+
 def test_lerp_tensor_weight_shapes() -> None:
     start = torch.zeros(2)
     end = torch.ones(2)
@@ -57,6 +68,17 @@ def test_lerp_tensor_weight_shapes() -> None:
 
     assert_shape(torch.lerp(start, end, weight).shape, (3, 2))
     assert_shape(start.lerp(end, weight).shape, (3, 2))
+
+
+def test_nan_to_num_preserves_shape() -> None:
+    values = torch.tensor([[torch.nan, torch.inf, -torch.inf], [1.0, -2.0, 0.0]])
+    replaced = torch.nan_to_num(values, nan=3.0, posinf=4.0, neginf=-5.0)
+    assert_shape(replaced.shape, (2, 3))
+    assert torch.equal(replaced, torch.tensor([[3.0, 4.0, -5.0], [1.0, -2.0, 0.0]]))
+    out = torch.empty_like(values)
+    assert_shape(torch.nan_to_num(values, out=out).shape, (2, 3))
+    assert torch.nan_to_num(values, out=out) is out
+    assert_shape(torch.nan_to_num(torch.tensor(torch.nan)).shape, ())
 
 
 def test_arithmetic_operator_shapes() -> None:
@@ -77,6 +99,10 @@ def test_arithmetic_scalar_shapes() -> None:
     assert_shape(x.sub(1.0).shape, (2, 3))
     assert_shape(torch.mul(x, 2.0).shape, (2, 3))
     assert_shape(x.div(2.0).shape, (2, 3))
+    functional = torch.fmod(x, 0.75)
+    method = x.fmod(2)
+    assert_shape(functional.shape, (2, 3))
+    assert_shape(method.shape, (2, 3))
 
 
 def test_min_max_reject_scalar_operands() -> None:
@@ -139,6 +165,59 @@ def test_inplace_arithmetic_rejects_invalid_operands() -> None:
     tensor = torch.ones((2, 3))
     with assert_raises(TypeError):
         tensor += object()  # E: is not assignable to parameter `other`
+
+
+def test_inplace_arithmetic_methods_preserve_shape() -> None:
+    tensor = torch.ones((2, 3))
+    row = torch.ones((1, 3))
+
+    assert_shape(tensor.sub_(row).shape, (2, 3))
+    assert_shape(tensor.sub_(row, alpha=2).shape, (2, 3))
+    assert_shape(tensor.subtract_(1).shape, (2, 3))
+    assert_shape(tensor.mul_(row).shape, (2, 3))
+    assert_shape(tensor.multiply_(2).shape, (2, 3))
+    assert_shape(tensor.div_(row).shape, (2, 3))
+    assert_shape(tensor.div_(2, rounding_mode="floor").shape, (2, 3))
+    assert_shape(tensor.divide_(row, rounding_mode="trunc").shape, (2, 3))
+    assert_shape(tensor.true_divide_(2).shape, (2, 3))
+    assert_shape(tensor.floor_divide_(row).shape, (2, 3))
+    assert_shape(tensor.remainder_(2).shape, (2, 3))
+    assert_shape(tensor.pow_(row).shape, (2, 3))
+    assert_shape(tensor.pow_(exponent=2).shape, (2, 3))
+
+
+def test_inplace_bitwise_methods_preserve_shape() -> None:
+    flags = torch.ones((2, 3), dtype=torch.int64)
+    row = torch.ones((1, 3), dtype=torch.int64)
+
+    assert_shape(flags.bitwise_and_(row).shape, (2, 3))
+    assert_shape(flags.bitwise_or_(1).shape, (2, 3))
+    assert_shape(flags.bitwise_xor_(row).shape, (2, 3))
+    assert_shape(flags.bitwise_left_shift_(1).shape, (2, 3))
+    assert_shape(flags.bitwise_right_shift_(row).shape, (2, 3))
+
+
+def test_subtract_alpha_is_keyword_only_for_tensor_operands() -> None:
+    tensor = torch.ones((2, 3))
+    assert_shape(tensor.subtract_(1, 2).shape, (2, 3))
+    with assert_raises(TypeError):
+        # E: not assignable to parameter `other`
+        tensor.subtract_(torch.ones((2, 3)), 2)
+
+
+def test_inplace_methods_reject_expanding_operands() -> None:
+    tensor = torch.ones((2, 3))
+    with assert_raises(RuntimeError):
+        tensor.mul_(torch.ones((4, 5)))  # E: cannot expand the receiver shape
+
+    row = torch.ones((1, 3))
+    with assert_raises(RuntimeError):
+        row.div_(torch.ones((2, 3)))  # E: cannot expand the receiver shape
+
+    flags = torch.ones((1, 3), dtype=torch.int64)
+    with assert_raises(RuntimeError):
+        # E: cannot expand the receiver shape
+        flags.bitwise_and_(torch.ones((2, 3), dtype=torch.int64))
 
 
 def test_arithmetic_rejects_incompatible_shapes() -> None:
@@ -270,3 +349,13 @@ if TYPE_CHECKING:
         torch.pow(left, right)
         # E: Cannot broadcast dimension
         left.pow(right)
+
+    def check_inplace_methods[N: IntVar, M: IntVar](
+        tensor: Tensor[[N, M]], row: Tensor[[1, M]]
+    ) -> None:
+        assert_type(tensor.mul_(row), Tensor[[N, M]])
+        assert_type(tensor.sub_(2, alpha=3), Tensor[[N, M]])
+        assert_type(tensor.div_(row, rounding_mode="floor"), Tensor[[N, M]])
+        assert_type(tensor.pow_(exponent=row), Tensor[[N, M]])
+        assert_type(tensor.bitwise_xor_(row), Tensor[[N, M]])
+        tensor.bitwise_and_(1.5)  # E: is not assignable to parameter `other`

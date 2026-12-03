@@ -56,11 +56,16 @@ Your `pyrightconfig.json` is left in place. Pyrefly only reads its own config
 once one exists, so both checkers keep working and you can back out at any
 point.
 
+<Since version="1.4.0">
+
 :::info If using basedpyright
-If pyrefly detects `[tool.basedpyright]` instead of `[tool.pyright]` in your `pyproject.toml`:
-- `python-platform` defaults to `"all"`
-- `preset` defaults to `"all"`
+Pass `--migrate-from basedpyright` to select `[tool.basedpyright]` or apply
+BasedPyright defaults to `pyrightconfig.json`. Pass `--migrate-from pyright`
+to select upstream Pyright. In `auto` mode, BasedPyright-specific settings or
+a `.basedpyright/baseline.json` next to the JSON config select BasedPyright.
 :::
+
+</Since>
 
 ## 2. Check the config was mapped correctly
 
@@ -176,6 +181,17 @@ A baseline records the current errors in a file rather than in your source, and
 blocks only newly introduced errors while still showing the suppressed
 diagnostics in the IDE.
 
+<Since version="1.5.0">
+
+When a BasedPyright baseline is on disk, <Since version="1.6.0">`pyrefly init` sets
+`baseline-matching-mode = "column-ordered"` and `baseline-auto-update = true`.</Since>
+It asks whether to create `pyrefly_baseline.json` from Pyrefly's current errors,
+not BasedPyright's entries. Yes adds `baseline = "pyrefly_baseline.json"` and
+fills the file; no leaves `baseline` unset and continues with the normal check
+and error-suppression prompt.
+
+</Since>
+
 Whichever you choose, Pyrefly respects `# type: ignore` by default. To also
 honor Pyright's ignores during the transition:
 
@@ -204,4 +220,4 @@ the baseline as you go with `pyrefly suppress --remove-unused`.
 
 If a specific diagnostic, execution-environment setup, or configuration option
 is what stops you from adopting Pyrefly, please
-[open an issue](https://github.com/facebook/pyrefly/issues).
+[open an issue](https://github.com/pyrefly-org/pyrefly/issues).

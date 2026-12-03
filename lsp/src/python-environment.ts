@@ -23,9 +23,14 @@ export class PythonEnvironment {
   private listeners: (() => void)[] = [];
   private listenerDisposables: vscode.Disposable[] = [];
   private context: vscode.ExtensionContext;
+  private outputChannel: vscode.OutputChannel;
 
-  constructor(context: vscode.ExtensionContext) {
+  constructor(
+    context: vscode.ExtensionContext,
+    outputChannel: vscode.OutputChannel,
+  ) {
     this.context = context;
+    this.outputChannel = outputChannel;
     this.provider = this.tryResolveProvider().then(provider => {
       if (!provider) {
         this.showInstallWarning();
@@ -36,9 +41,13 @@ export class PythonEnvironment {
   }
 
   private async tryResolveProvider(): Promise<InterpreterProvider | undefined> {
-    // Prefer vscode-python-environments if available
+    // Prefer vscode-python-environments if available. An old version can be
+    // installed but export no API, and then we fall back to ms-python.python.
     try {
       const api = await PythonEnvironments.api();
+      if (api === undefined) {
+        throw new Error('Python Environments extension exports no API');
+      }
       return {
         async getPath(uri?: vscode.Uri) {
           const env = await api.getEnvironment(uri);
@@ -136,12 +145,23 @@ export class PythonEnvironment {
     );
   }
 
+  /**
+   * Logs the error and returns `undefined` when the Python extension fails to
+   * give an interpreter. A rejection here would fail the whole
+   * `workspace/configuration` response, and then the language server would
+   * ignore every user setting.
+   */
   async getInterpreterPath(uri?: vscode.Uri): Promise<string | undefined> {
     const provider = await this.provider;
     if (!provider) {
       return undefined;
     }
-    return provider.getPath(uri);
+    return provider.getPath(uri).catch(error => {
+      this.outputChannel.appendLine(
+        `Python interpreter lookup failed: ${error}`,
+      );
+      return undefined;
+    });
   }
 
   async onDidChangeInterpreter(

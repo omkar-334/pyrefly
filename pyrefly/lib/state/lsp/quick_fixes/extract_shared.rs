@@ -5,16 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::HashSet;
+
 use pyrefly_build::handle::Handle;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::symbol_kind::SymbolKind;
+use pyrefly_util::visit::Visit;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::Expr;
+use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprContext;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Parameters;
 use ruff_python_ast::Stmt;
+use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtFunctionDef;
 use ruff_python_ast::helpers::is_docstring_stmt;
 use ruff_python_ast::visitor::Visitor;
@@ -30,9 +35,38 @@ use crate::state::ide::prepare_import_insertion;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::Transaction;
-use crate::types::stdlib::Stdlib;
+use crate::types::env::TypeEnv;
 use crate::types::type_output::AnnotationPart;
 use crate::types::types::Type;
+
+pub(crate) const DEFAULT_INDENT: &str = "    ";
+
+/// Visits referenced calls in a root expression's callee chain. Their argument ranges are
+/// disjoint, unlike references nested inside an enclosing call's arguments.
+pub(crate) fn visit_referenced_calls(
+    ast: &ModModule,
+    references: &HashSet<TextRange>,
+    mut visit: impl FnMut(&ExprCall),
+) {
+    fn walk(expr: &Expr, references: &HashSet<TextRange>, visit: &mut impl FnMut(&ExprCall)) {
+        match expr {
+            Expr::Call(call) => {
+                let name_range = match call.func.as_ref() {
+                    Expr::Name(name) => Some(name.range()),
+                    Expr::Attribute(attribute) => Some(attribute.attr.range),
+                    _ => None,
+                };
+                if name_range.is_some_and(|range| references.contains(&range)) {
+                    visit(call);
+                }
+                walk(&call.func, references, visit);
+            }
+            Expr::Attribute(attribute) => walk(&attribute.value, references, visit),
+            _ => {}
+        }
+    }
+    ast.visit(&mut |expr| walk(expr, references, &mut visit));
+}
 
 pub(crate) fn split_selection<'a>(
     selection_text: &'a str,
@@ -349,13 +383,13 @@ pub(crate) fn code_at_range<'a>(source: &'a str, range: TextRange) -> Option<&'a
     }
 }
 
-pub(super) fn type_to_annotation(ty: Type, stdlib: &Stdlib) -> Option<String> {
-    let ty = ty.promote_implicit_literals(stdlib);
+pub(super) fn type_to_annotation(env: &dyn TypeEnv, ty: Type) -> Option<String> {
+    let ty = ty.promote(env.stdlib());
     if ty.is_any() {
         return None;
     }
     Some(
-        ty.get_annotation_parts(Some(stdlib))
+        ty.get_annotation_parts(env)
             .into_iter()
             .map(|part| match part {
                 AnnotationPart::Text(text) => text,
@@ -456,6 +490,57 @@ pub(crate) fn reindent_block(text: &str, from_indent: &str, to_indent: &str) -> 
         result.push_str(line_end);
     }
     result
+}
+
+/// Determine target insertion indentation and range.
+/// Returns `(indent, insert_range, replaces_pass)`.
+pub(crate) fn target_insertion_point(
+    class_def: &StmtClassDef,
+    source: &str,
+) -> Option<(String, TextRange, bool)> {
+    if let Some(pass_stmt) = replaceable_pass_stmt(class_def) {
+        let (indent, line_start) = line_indent_and_start(source, pass_stmt.range().start())?;
+        // Replacing the line only removes `pass` when nothing precedes it on the line.
+        if source[line_start.to_usize()..pass_stmt.start().to_usize()]
+            .trim()
+            .is_empty()
+        {
+            let line_end = line_end_position(source, pass_stmt.range().end());
+            return Some((indent, TextRange::new(line_start, line_end), true));
+        }
+    }
+    if let Some(last_stmt) = class_def.body.last() {
+        let (indent, _) = line_indent_and_start(source, last_stmt.range().start())?;
+        let insert_position = line_end_position(source, last_stmt.range().end());
+        return Some((
+            indent,
+            TextRange::at(insert_position, TextSize::new(0)),
+            false,
+        ));
+    }
+    let (class_indent, _) = line_indent_and_start(source, class_def.range().start())?;
+    let insert_position = line_end_position(source, class_def.range().end());
+    Some((
+        format!("{class_indent}{DEFAULT_INDENT}"),
+        TextRange::at(insert_position, TextSize::new(0)),
+        false,
+    ))
+}
+
+/// Return the `pass` statement if the class body contains only a docstring and a single `pass`.
+pub(crate) fn replaceable_pass_stmt(class_def: &StmtClassDef) -> Option<&Stmt> {
+    let mut non_docstring = class_def
+        .body
+        .iter()
+        .filter(|stmt| !is_docstring_stmt(stmt));
+    let only_stmt = non_docstring.next()?;
+    if non_docstring.next().is_some() {
+        return None;
+    }
+    match only_stmt {
+        Stmt::Pass(_) => Some(only_stmt),
+        _ => None,
+    }
 }
 
 /// Prepares text for insertion at a given position, adding a newline prefix if needed.

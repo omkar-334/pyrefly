@@ -16,6 +16,7 @@ use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 use pyrefly_graph::index::Idx;
+use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::nesting_context::NestingContext;
@@ -24,7 +25,6 @@ use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::function::Deprecation;
 use pyrefly_types::heap::TypeHeap;
-use pyrefly_types::meta_shape_dsl::ShapeDslFunction;
 use pyrefly_types::special_form::SpecialForm;
 use pyrefly_types::type_alias::TypeAlias;
 use pyrefly_types::type_alias::TypeAliasIndex;
@@ -62,6 +62,7 @@ use crate::alt::class::variance_inference::VarianceMap;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::types::abstract_class::AbstractClassMembers;
 use crate::alt::types::class_bases::ClassBases;
+use crate::alt::types::class_metadata::ClassDeprecation;
 use crate::alt::types::class_metadata::ClassDisjointBase;
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::ClassMro;
@@ -77,6 +78,8 @@ use crate::binding::base_class::BaseClassGeneric;
 use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
+use crate::binding::bindings::InitializationStatus;
+use crate::binding::bindings::UnsetNodeId;
 use crate::binding::classmethod::MethodReceiverKind;
 use crate::binding::django::DjangoFieldInfo;
 use crate::binding::narrow::NarrowOp;
@@ -87,13 +90,18 @@ use crate::binding::shape_type::TypeParameterBound;
 use crate::binding::table::TableKeyed;
 use crate::export::special::SpecialExport;
 use crate::module::module_info::ModuleInfo;
+use crate::state::state::ModuleChanges;
+use crate::state::state::ModuleDep;
 use crate::types::annotation::Annotation;
 use crate::types::class::AttrsFieldSpecifierKind;
 use crate::types::class::Class;
 use crate::types::class::ClassDefIndex;
+use crate::types::env::TypeEnv;
 use crate::types::equality::TypeEq;
+use crate::types::equality::TypeEqCtx;
 use crate::types::function::FuncDefIndex;
 use crate::types::globals::ImplicitGlobal;
+use crate::types::quantified::AnchorIndex;
 use crate::types::quantified::Quantified;
 use crate::types::quantified::QuantifiedIdentity;
 use crate::types::quantified::QuantifiedKind;
@@ -116,6 +124,8 @@ assert_bytes!(KeyClassSynthesizedFields, 4);
 assert_bytes!(KeyClassChecks, 4);
 assert_bytes!(KeyAnnotation, 12);
 assert_bytes!(KeyClassMetadata, 4);
+assert_bytes!(KeyClassDeprecation, 4);
+assert_bytes!(BindingClassDeprecation, 4);
 assert_bytes!(KeyDjangoRelations, 0);
 assert_bytes!(KeyClassMro, 4);
 assert_bytes!(KeyClassDisjointBase, 4);
@@ -132,10 +142,10 @@ assert_words!(Binding, 4);
 assert_words!(BindingExpect, 8);
 assert_words!(BindingTypeAlias, 6);
 assert_words!(BindingAnnotation, 11);
-assert_words!(BindingClass, 11);
-assert_words!(BindingTParams, 9);
+assert_words!(BindingClass, 9);
+assert_words!(BindingTParams, 10);
 assert_words!(BindingClassBaseType, 3);
-assert_words!(BindingClassMetadata, 14);
+assert_words!(BindingClassMetadata, 11);
 assert_words!(BindingDjangoRelations, 2);
 assert_bytes!(BindingClassMro, 4);
 assert_bytes!(BindingClassChecks, 4);
@@ -144,12 +154,12 @@ assert_bytes!(BindingAbstractClassCheck, 4);
 assert_bytes!(BindingClassSubscriptSymmetry, 4);
 assert_words!(BindingClassField, 11);
 assert_words!(BindingClassSynthesizedFields, 2);
-assert_bytes!(BindingLegacyTypeParam, 16);
+assert_bytes!(BindingLegacyTypeParam, 32);
 assert_words!(BindingYield, 4);
 assert_words!(BindingYieldFrom, 4);
-assert_words!(BindingDecorator, 9);
+assert_words!(BindingDecorator, 10);
 assert_bytes!(BindingDecoratedFunction, 24);
-assert_words!(BindingUndecoratedFunction, 18);
+assert_words!(BindingUndecoratedFunction, 16);
 
 #[derive(Clone, Dupe, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AnyIdx {
@@ -170,6 +180,7 @@ pub enum AnyIdx {
     KeyUndecoratedFunctionRange(Idx<KeyUndecoratedFunctionRange>),
     KeyAnnotation(Idx<KeyAnnotation>),
     KeyClassMetadata(Idx<KeyClassMetadata>),
+    KeyClassDeprecation(Idx<KeyClassDeprecation>),
     KeyDjangoRelations(Idx<KeyDjangoRelations>),
     KeyClassMro(Idx<KeyClassMro>),
     KeyClassDisjointBase(Idx<KeyClassDisjointBase>),
@@ -237,6 +248,9 @@ macro_rules! dispatch_anyidx {
             }
             AnyIdx::KeyAnnotation(idx) => {
                 $self.$method::<$crate::binding::binding::KeyAnnotation>(*idx)
+            }
+            AnyIdx::KeyClassDeprecation(idx) => {
+                $self.$method::<$crate::binding::binding::KeyClassDeprecation>(*idx)
             }
             AnyIdx::KeyClassMetadata(idx) => {
                 $self.$method::<$crate::binding::binding::KeyClassMetadata>(*idx)
@@ -314,6 +328,9 @@ macro_rules! dispatch_anyidx {
             AnyIdx::KeyAnnotation(idx) => {
                 $self.$method::<$crate::binding::binding::KeyAnnotation>(*idx, $($args),+)
             }
+            AnyIdx::KeyClassDeprecation(idx) => {
+                $self.$method::<$crate::binding::binding::KeyClassDeprecation>(*idx, $($args),+)
+            }
             AnyIdx::KeyClassMetadata(idx) => {
                 $self.$method::<$crate::binding::binding::KeyClassMetadata>(*idx, $($args),+)
             }
@@ -368,6 +385,7 @@ impl DisplayWith<Bindings> for AnyIdx {
             Self::KeyUndecoratedFunctionRange(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyAnnotation(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassMetadata(idx) => write!(f, "{}", ctx.display(*idx)),
+            Self::KeyClassDeprecation(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyDjangoRelations(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassMro(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassDisjointBase(idx) => write!(f, "{}", ctx.display(*idx)),
@@ -391,6 +409,7 @@ pub enum AnyExportedKey {
     KeyVariance(KeyVariance),
     KeyExport(KeyExport),
     KeyClassMetadata(KeyClassMetadata),
+    KeyClassDeprecation(KeyClassDeprecation),
     KeyDjangoRelations(KeyDjangoRelations),
     KeyClassMro(KeyClassMro),
     KeyClassDisjointBase(KeyClassDisjointBase),
@@ -405,7 +424,14 @@ pub enum AnyExportedKey {
 pub trait Keyed: Hash + Eq + Clone + DisplayWith<ModuleInfo> + Debug + 'static {
     const EXPORTED: bool = false;
     type Value: Debug + DisplayWith<Bindings>;
-    type Answer: Clone + Debug + Display + TypeEq + Visit<Type> + VisitMut<Type> + Send + Sync;
+    type Answer: Clone
+        + Debug
+        + for<'e> DisplayWith<dyn TypeEnv + 'e>
+        + TypeEq
+        + Visit<Type>
+        + VisitMut<Type>
+        + Send
+        + Sync;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx;
 
     /// Resolve the source range for this key, given access to the bindings.
@@ -419,6 +445,24 @@ pub trait Keyed: Hash + Eq + Clone + DisplayWith<ModuleInfo> + Debug + 'static {
     /// Returns None for non-exported keys.
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         None
+    }
+
+    /// Record in `changed` that the answer of this exported key differs between the old and the
+    /// new version of its module, where `None` means that the key does not exist in that version.
+    fn add_changed_answer(
+        &self,
+        old: Option<&Self::Answer>,
+        new: Option<&Self::Answer>,
+        _ctx: &mut TypeEqCtx,
+        changed: &mut ModuleChanges,
+    ) {
+        if let Some(key) = self.try_to_anykey() {
+            if old.is_some() && new.is_some() {
+                changed.add_key(key);
+            } else {
+                changed.add_key_existence(key);
+            }
+        }
     }
 }
 
@@ -470,6 +514,9 @@ impl Keyed for KeyTypeAlias {
             | BindingTypeAlias::Scoped { range, .. }
             | BindingTypeAlias::TypeAliasType { range, .. } => *range,
         }
+    }
+    fn try_to_anykey(&self) -> Option<AnyExportedKey> {
+        Some(AnyExportedKey::KeyTypeAlias(self.clone()))
     }
 }
 impl Exported for KeyTypeAlias {
@@ -585,6 +632,30 @@ impl Keyed for KeyClassSynthesizedFields {
     fn try_to_anykey(&self) -> Option<AnyExportedKey> {
         Some(AnyExportedKey::KeyClassSynthesizedFields(self.clone()))
     }
+    /// Attribute lookup reads synthesized fields by name (`ModuleDep::SynthesizedField`), so
+    /// besides the change to the whole answer, record each name whose field differs.
+    fn add_changed_answer(
+        &self,
+        old: Option<&ClassSynthesizedFields>,
+        new: Option<&ClassSynthesizedFields>,
+        ctx: &mut TypeEqCtx,
+        changed: &mut ModuleChanges,
+    ) {
+        changed.add_key(self.to_anykey());
+        for name in old
+            .into_iter()
+            .chain(new)
+            .flat_map(|fields| fields.fields().map(|(name, _)| name))
+        {
+            let old_field = old.and_then(|fields| fields.get(name));
+            let new_field = new.and_then(|fields| fields.get(name));
+            if !old_field.type_eq(&new_field, ctx) {
+                changed
+                    .0
+                    .add_dep(ModuleDep::SynthesizedField(self.0, name.clone()));
+            }
+        }
+    }
 }
 impl Exported for KeyClassSynthesizedFields {
     fn to_anykey(&self) -> AnyExportedKey {
@@ -676,7 +747,7 @@ impl Keyed for KeyUndecoratedFunction {
 }
 impl Keyed for KeyUndecoratedFunctionRange {
     type Value = BindingUndecoratedFunctionRange;
-    type Answer = UndecoratedFunctionRangeAnswer;
+    type Answer = EmptyAnswer;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
         AnyIdx::KeyUndecoratedFunctionRange(idx)
     }
@@ -700,6 +771,30 @@ impl Keyed for KeyAnnotation {
         bindings.idx_to_key(idx).range()
     }
 }
+impl Keyed for KeyClassDeprecation {
+    const EXPORTED: bool = true;
+    type Value = BindingClassDeprecation;
+    type Answer = ClassDeprecation;
+    fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
+        AnyIdx::KeyClassDeprecation(idx)
+    }
+    fn range_with(idx: Idx<Self>, bindings: &Bindings) -> TextRange
+    where
+        BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
+    {
+        let metadata = bindings.get(bindings.get(idx).class_metadata_idx);
+        bindings.idx_to_key(metadata.class_idx).range()
+    }
+    fn try_to_anykey(&self) -> Option<AnyExportedKey> {
+        Some(AnyExportedKey::KeyClassDeprecation(self.clone()))
+    }
+}
+impl Exported for KeyClassDeprecation {
+    fn to_anykey(&self) -> AnyExportedKey {
+        AnyExportedKey::KeyClassDeprecation(self.clone())
+    }
+}
+
 impl Keyed for KeyClassMetadata {
     const EXPORTED: bool = true;
     type Value = BindingClassMetadata;
@@ -734,6 +829,9 @@ impl Keyed for KeyDjangoRelations {
         BindingTable: TableKeyed<Self, Value = BindingEntry<Self>>,
     {
         TextRange::default()
+    }
+    fn try_to_anykey(&self) -> Option<AnyExportedKey> {
+        Some(AnyExportedKey::KeyDjangoRelations(self.clone()))
     }
 }
 impl Exported for KeyDjangoRelations {
@@ -930,6 +1028,9 @@ pub enum Key {
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
+    /// I am a name after the `finally` body of the `try` statement at this location, which
+    /// assigned some of its attributes or items.
+    FinallyFacets(Box<(Name, TextRange)>),
     /// The type at a specific return point.
     ReturnExplicit(TextRange),
     /// The implicit return type of a function, either Type::None or Type::Never.
@@ -992,6 +1093,9 @@ pub enum Key {
     SuppressedException(TextRange),
     /// A suppression-only query for a narrow view, separate from normal with completion.
     SuppressionNarrow(TextRange),
+    /// The termination of a merged flow whose live branches each ended in a statement that
+    /// may have type `Never`. Solves to `Never` only if every branch does.
+    FlowTermination(TextRange),
     /// One syntactic exception-class expression from an `except` clause. A clause
     /// listing a tuple of classes has one of these per element.
     ExceptionClass(TextRange),
@@ -1018,6 +1122,7 @@ impl Ranged for Key {
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
             Self::FacetAssign(x) => x.range(),
+            Self::FinallyFacets(x) => x.1,
             Self::ReturnExplicit(r) => *r,
             Self::ReturnImplicit(x) => x.range(),
             Self::ReturnType(x) => x.range(),
@@ -1040,6 +1145,7 @@ impl Ranged for Key {
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
             Self::SuppressedException(r) | Self::SuppressionNarrow(r) => *r,
+            Self::FlowTermination(r) => *r,
             Self::ExceptionClass(r) => *r,
             Self::BranchTest(r) => *r,
             Self::BranchEnd(r) | Self::FunctoolsWrapperMutation(r) => *r,
@@ -1058,6 +1164,9 @@ impl DisplayWith<ModuleInfo> for Key {
             Self::Definition(x) => write!(f, "Key::Definition({})", short(x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(x)),
+            Self::FinallyFacets(x) => {
+                write!(f, "Key::FinallyFacets({} {})", x.0, ctx.display(&x.1))
+            }
             Self::BoundName(x) => write!(f, "Key::BoundName({})", short(x)),
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
@@ -1095,6 +1204,7 @@ impl DisplayWith<ModuleInfo> for Key {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
             }
             Self::SuppressionNarrow(r) => write!(f, "Key::SuppressionNarrow({})", ctx.display(r)),
+            Self::FlowTermination(r) => write!(f, "Key::FlowTermination({})", ctx.display(r)),
             Self::ExceptionClass(r) => write!(f, "Key::ExceptionClass({})", ctx.display(r)),
             Self::BranchTest(r) => write!(f, "Key::BranchTest({})", ctx.display(r)),
             Self::BranchEnd(r) => write!(f, "Key::BranchEnd({})", ctx.display(r)),
@@ -1147,6 +1257,8 @@ pub enum KeyExpect {
     ImplicitAliasCheck(TextRange),
     /// Validate an implementation's implicit return against its annotation.
     ValidateImplicitReturn(TextRange),
+    /// Check an overload implementation against its overloads.
+    OverloadImplementation(TextRange),
     /// Reachability of the code following a `with` whose body ended in a jump.
     GatedSuiteReachability(TextRange),
     /// Reachability of all suites in an `if`/`elif`/`else` chain.
@@ -1171,6 +1283,7 @@ impl Ranged for KeyExpect {
             | KeyExpect::ForwardRefUnion(range)
             | KeyExpect::ImplicitAliasCheck(range)
             | KeyExpect::ValidateImplicitReturn(range)
+            | KeyExpect::OverloadImplementation(range)
             | KeyExpect::GatedSuiteReachability(range)
             | KeyExpect::BranchSuiteReachability(range) => *range,
         }
@@ -1195,6 +1308,7 @@ impl DisplayWith<ModuleInfo> for KeyExpect {
             KeyExpect::ForwardRefUnion(r) => ("ForwardRefUnion", r),
             KeyExpect::ImplicitAliasCheck(r) => ("ImplicitAliasCheck", r),
             KeyExpect::ValidateImplicitReturn(r) => ("ValidateImplicitReturn", r),
+            KeyExpect::OverloadImplementation(r) => ("OverloadImplementation", r),
             KeyExpect::GatedSuiteReachability(r) => ("GatedSuiteReachability", r),
             KeyExpect::BranchSuiteReachability(r) => ("BranchSuiteReachability", r),
         };
@@ -1277,6 +1391,18 @@ pub enum ExceptClauseCatches {
     Everything,
 }
 
+/// The earlier cases' effect on a match subject at the point a later case is checked.
+#[derive(Clone, Debug)]
+pub struct MatchCaseNegations {
+    /// Negations from earlier unguarded cases, in the same subject coordinates as
+    /// the current case's narrow op.
+    pub op: NarrowOp,
+    pub range: TextRange,
+    /// The match subject before `op` applies, so diagnostics can name it when
+    /// `op` has already reduced the case subject to `Never`.
+    pub declared_subject_idx: Idx<Key>,
+}
+
 #[derive(Clone, Debug)]
 pub enum BindingExpect {
     /// An expression where we need to check for type errors, but don't need the result type.
@@ -1294,23 +1420,34 @@ pub enum BindingExpect {
         existing: Idx<KeyAnnotation>,
         name: Name,
     },
-    /// Validate a function implementation's implicit return without making the
-    /// published return type depend on the function body.
+    /// Validate a function's return annotation without making the published
+    /// return type depend on the function body.
     ValidateImplicitReturn {
         annotation: Idx<KeyAnnotation>,
         implicit_return: Idx<Key>,
         is_async: bool,
         is_generator: bool,
         has_explicit_return: bool,
+        diverges_without_exit: bool,
+    },
+    /// Check that a function that follows `@overload` definitions is consistent with them, if it
+    /// is their implementation. This is separate from the function's binding so that the
+    /// overloaded type, which is all that callers see, doesn't depend on the implementation's
+    /// type, which includes its inferred return type.
+    OverloadImplementation {
+        implementation: Idx<KeyDecoratedFunction>,
+        predecessor: Idx<Key>,
     },
     /// Expression used in a boolean context (`bool()`, `if`, or `while`)
     Bool(Expr),
+    /// Expression tested by an assertion.
+    Assert(Expr),
     /// A match statement that may be non-exhaustive at runtime.
     /// The solver checks closed subject types by default and all representable subjects when configured.
     MatchExhaustiveness {
         subject_idx: Idx<Key>,
         narrowing_subject: Option<NarrowingSubject>,
-        narrow_ops_for_fall_through: (Box<NarrowOp>, TextRange),
+        narrow_ops_for_fall_through: Box<(NarrowOp, TextRange)>,
         subject_range: TextRange,
         // Should we show the raw expression of the match subject instead of the name?
         show_subject_expr: bool,
@@ -1319,7 +1456,14 @@ pub enum BindingExpect {
     MatchCaseReachability {
         subject_idx: Idx<Key>,
         narrowing_subject: Option<NarrowingSubject>,
-        narrow_ops_for_case: (Box<NarrowOp>, TextRange),
+        narrow_ops_for_case: Box<(NarrowOp, TextRange)>,
+        /// Negations from earlier unguarded cases in the same match, in the
+        /// same subject coordinates as `narrow_ops_for_case`, plus the match
+        /// subject before those negations so diagnostics can name it.
+        /// Reachability narrows by the current pattern first, then applies
+        /// these, so an `Any` subject can first become `bool` and then
+        /// subtract `int`.
+        prev_case_negations: Option<Box<MatchCaseNegations>>,
         case_range: TextRange,
     },
     /// Code following one or more points in a suite that control passes only conditionally, such
@@ -1355,24 +1499,27 @@ pub enum BindingExpect {
     PrivateAttributeAccess(Box<PrivateAttributeAccessCheck>),
     /// Deferred check for uninitialized variables. This is a "dangling" binding
     /// that doesn't affect any other types - it only exists to emit an error at
-    /// solve time if any of the termination keys don't have Never type.
+    /// solve time if some path on which the variable is unset reaches the use.
     UninitializedCheck {
         /// The variable name (for error messages).
         name: Name,
         /// The range of the variable usage (for error location).
         range: TextRange,
-        /// Termination keys from branches that don't define the variable.
-        /// At solve time, we check if ALL of these have Never type.
-        /// If any don't, the variable may be uninitialized.
-        termination_keys: Vec<Idx<Key>>,
+        /// The latest merges on the paths on which the variable is unset. If any of those paths
+        /// reaches the use, the variable may be uninitialized.
+        unset_nodes: Vec<UnsetNodeId>,
     },
-    /// Check whether a class-body attribute is initialized on every completing path.
+    /// Check whether an attribute is initialized on every completing path.
     UninitializedAttributeCheck {
         name: Name,
         range: TextRange,
         class: Idx<KeyClass>,
-        /// All missing paths must terminate. None means a path lacks termination evidence.
-        termination_keys: Option<Vec<Idx<Key>>>,
+        /// Instance attributes can also be provided by `__getattr__`.
+        is_instance: bool,
+        /// The bare class-body annotation that declares the attribute, if any.
+        declared_annotation: Option<Idx<KeyAnnotation>>,
+        /// Any of these flows can establish initialization.
+        initializations: Vec<InitializationStatus>,
     },
     /// Check for forward reference string literal in union type.
     /// At runtime, `type.__or__` cannot handle string literals, so expressions
@@ -1408,6 +1555,9 @@ impl DisplayWith<Bindings> for BindingExpect {
             }
             Self::TypeCheckBaseClassExpr(x) => {
                 write!(f, "TypeCheckBaseClassExpr({})", m.display(x))
+            }
+            Self::Assert(x) => {
+                write!(f, "Assert({})", m.display(x))
             }
             Self::Bool(x) => {
                 write!(f, "Bool({})", m.display(x))
@@ -1457,6 +1607,15 @@ impl DisplayWith<Bindings> for BindingExpect {
                 "ValidateImplicitReturn({}, {})",
                 ctx.display(*annotation),
                 ctx.display(*implicit_return),
+            ),
+            Self::OverloadImplementation {
+                implementation,
+                predecessor,
+            } => write!(
+                f,
+                "OverloadImplementation({}, {})",
+                ctx.display(*implementation),
+                ctx.display(*predecessor),
             ),
             Self::PrivateAttributeAccess(expectation) => write!(
                 f,
@@ -1535,29 +1694,33 @@ impl DisplayWith<Bindings> for BindingExpect {
             Self::UninitializedCheck {
                 name,
                 range,
-                termination_keys,
+                unset_nodes,
             } => {
                 write!(
                     f,
                     "UninitializedCheck({}, {}, {:?})",
                     name,
                     ctx.module().display(range),
-                    termination_keys
+                    unset_nodes
                 )
             }
             Self::UninitializedAttributeCheck {
                 name,
                 range,
                 class,
-                termination_keys,
+                is_instance,
+                declared_annotation,
+                initializations,
             } => {
                 write!(
                     f,
-                    "UninitializedAttributeCheck({}, {}, {:?}, {:?})",
+                    "UninitializedAttributeCheck({}, {}, {:?}, {}, {:?}, {:?})",
                     name,
                     ctx.module().display(range),
                     class,
-                    termination_keys
+                    is_instance,
+                    declared_annotation,
+                    initializations
                 )
             }
             Self::ForwardRefUnion {
@@ -1629,8 +1792,8 @@ impl DisplayWith<Bindings> for BindingTypeAlias {
 #[derive(Debug, Clone, TypeEq, Visit, VisitMut, PartialEq, Eq)]
 pub struct EmptyAnswer;
 
-impl Display for EmptyAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl<'e> DisplayWith<dyn TypeEnv + 'e> for EmptyAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _env: &(dyn TypeEnv + 'e)) -> fmt::Result {
         write!(f, "()")
     }
 }
@@ -1638,13 +1801,13 @@ impl Display for EmptyAnswer {
 #[derive(Debug, Clone, TypeEq, Visit, VisitMut, PartialEq, Eq)]
 pub struct NoneIfRecursive<T>(pub Option<T>);
 
-impl<T> Display for NoneIfRecursive<T>
+impl<'e, T> DisplayWith<dyn TypeEnv + 'e> for NoneIfRecursive<T>
 where
-    T: Display,
+    T: DisplayWith<dyn TypeEnv + 'e>,
 {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, env: &(dyn TypeEnv + 'e)) -> fmt::Result {
         match &self.0 {
-            Some(x) => x.fmt(f),
+            Some(x) => DisplayWith::fmt(x, f, env),
             None => write!(f, "recursive"),
         }
     }
@@ -1724,17 +1887,6 @@ pub struct KeyUndecoratedFunctionRange(pub FuncDefIndex);
 impl DisplayWith<ModuleInfo> for KeyUndecoratedFunctionRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _: &ModuleInfo) -> fmt::Result {
         write!(f, "KeyUndecoratedFunctionRange({})", self.0)
-    }
-}
-
-/// Trivial answer type for KeyUndecoratedFunctionRange — just a copy of the
-/// binding value (the function's ShortIdentifier).
-#[derive(Clone, Debug, Visit, VisitMut, TypeEq, PartialEq, Eq)]
-pub struct UndecoratedFunctionRangeAnswer(pub ShortIdentifier);
-
-impl Display for UndecoratedFunctionRangeAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UndecoratedFunctionRangeAnswer({:?})", self.0.range())
     }
 }
 
@@ -1893,6 +2045,16 @@ impl Ranged for KeyDjangoRelations {
 impl DisplayWith<ModuleInfo> for KeyDjangoRelations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
         write!(f, "KeyDjangoRelations")
+    }
+}
+
+/// Class deprecation can be solved without resolving bases or fields.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeyClassDeprecation(pub ClassDefIndex);
+
+impl DisplayWith<ModuleInfo> for KeyClassDeprecation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &ModuleInfo) -> fmt::Result {
+        write!(f, "KeyClassDeprecation(class{})", self.0)
     }
 }
 
@@ -2060,13 +2222,20 @@ impl IsAsync {
 #[derive(Clone, Debug)]
 pub enum FunctionParameter {
     Annotated(Idx<KeyAnnotation>),
-    Unannotated(Idx<KeyUndecoratedFunction>, AnnotationTarget, Name),
+    /// The final field is the type that the docstring declares for the parameter, if any.
+    Unannotated(
+        Idx<KeyUndecoratedFunction>,
+        AnnotationTarget,
+        Name,
+        Option<Idx<KeyAnnotation>>,
+    ),
 }
 
 #[derive(Clone, Debug)]
 pub struct BindingDecorator {
     pub expr: Expr,
     pub trailing_name: Option<Name>,
+    pub deprecation: Option<Box<Deprecation>>,
 }
 
 impl DisplayWith<Bindings> for BindingDecorator {
@@ -2103,7 +2272,6 @@ impl FunctionDefData {
 #[derive(Clone, Debug)]
 pub struct ClassDefData {
     pub name: Identifier,
-    pub type_params: Option<Box<TypeParams>>,
     pub range: TextRange,
 }
 
@@ -2111,7 +2279,6 @@ impl ClassDefData {
     pub fn new(def: StmtClassDef) -> Self {
         Self {
             name: def.name,
-            type_params: def.type_params,
             range: def.range,
         }
     }
@@ -2121,6 +2288,8 @@ impl ClassDefData {
 pub struct BindingDecoratedFunction {
     pub undecorated_idx: Idx<KeyUndecoratedFunction>,
     pub successor: Option<Idx<KeyDecoratedFunction>>,
+    /// Only the docstring: the `Doc` ranges of the parameters are read from the undecorated
+    /// function's parameters when needed, which keeps this binding small.
     pub docstring_range: Option<TextRange>,
     /// Whether this function definition is contiguous with its predecessor.
     /// Used to enforce that `@overload` signatures are immediately followed by
@@ -2153,15 +2322,8 @@ pub struct BindingUndecoratedFunction {
     pub legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
     pub decorators: Box<[Idx<KeyDecorator>]>,
     pub parent: NestingContext,
-    /// When the function is decorated with `@shape_dsl_function`, this holds the
-    /// parsed DSL IR so the solver can produce `FunctionKind::ShapeDsl`.
-    pub shape_dsl_def: Option<Arc<ShapeDslFunction>>,
     /// Parsed source for a user-defined type-level shape DSL function.
     pub type_shape_dsl_def: Option<Arc<ParsedTypeShapeDslFunction>>,
-    /// Identifier of the IR function passed as the first positional argument to
-    /// `@uses_shape_dsl(ir_fn)`. Extracted at binding time so the solver can
-    /// resolve it to a `FunctionKind::ShapeDsl` type.
-    pub uses_shape_dsl_ir_name: Option<ShortIdentifier>,
 }
 
 impl DisplayWith<Bindings> for BindingUndecoratedFunction {
@@ -2175,13 +2337,10 @@ pub struct ClassBinding {
     pub def: ClassDefData,
     pub def_index: ClassDefIndex,
     pub parent: NestingContext,
-    pub is_protocol: bool,
-    pub deprecation: Option<Box<Deprecation>>,
-    /// Were we able to determine, using only syntactic analysis at bindings time,
-    /// that there can be no legacy tparams? If no, we need a `BindingTParams`, if yes
-    /// we can directly compute the `TParams` from the class def.
-    pub tparams_require_binding: bool,
-    pub docstring_range: Option<TextRange>,
+    /// Whether the class declares any type parameters, decided from syntax alone. A class that
+    /// does has a `KeyTParams` / `BindingTParams` pair, which computes them.
+    pub has_tparams: bool,
+    pub doc_ranges: DocRanges,
 }
 
 #[derive(Clone, Debug)]
@@ -2378,10 +2537,14 @@ pub struct AttrsSpecifier {
 #[derive(Clone, Debug)]
 pub struct NameAssign {
     pub name: Name,
+    /// The assignment target, which can be on a different line from the value.
+    pub name_range: TextRange,
     pub annotation: Option<(AnnotationStyle, Idx<KeyAnnotation>)>,
     pub expr: Box<Expr>,
     pub legacy_tparams: Option<Box<[Idx<KeyLegacyTypeParam>]>>,
     pub is_in_function_scope: bool,
+    /// Known global/nonlocal writes outside module scope cannot take inline annotations.
+    pub is_mutable_capture: bool,
     /// The class whose body directly contains this assignment, if any.
     pub class_key: Option<Idx<KeyClass>>,
     pub first_use: FirstUse,
@@ -2484,8 +2647,14 @@ pub struct ExhaustiveBinding {
 #[derive(Clone, Debug)]
 pub struct SuiteGate {
     pub condition: GateCondition,
-    /// Where this gate's dead region would begin, i.e. the statement following it.
+    /// Where this gate's dead region would begin: the first statement following it that is not a
+    /// `raise` or a failing `assert`.
     pub start: TextSize,
+    /// The expression statement at `start`, if that is what the region begins with. One of type
+    /// `Never` is a divergence marker like a `raise`, the shape `assert_never` takes, and is not
+    /// reported even when the gate is closed. The gate that statement opens covers whatever
+    /// follows it.
+    pub expr_at_start: Option<Idx<Key>>,
 }
 
 /// What must hold for control to pass a [`SuiteGate`].
@@ -2536,8 +2705,8 @@ pub enum LambdaKind {
 #[derive(Clone, Debug)]
 pub struct TypeLevelLambdaParameter {
     /// Retained because the lambda expression can still pass through ordinary callable inference.
+    /// With `identifier`, it determines the synthetic type binder independently of solve order.
     pub id: LambdaParamId,
-    /// Determines the synthetic type binder independently of solve order.
     pub identifier: Identifier,
 }
 
@@ -2593,7 +2762,6 @@ pub struct ClassBodyUnknownName {
     pub class_key: Idx<KeyClass>,
     pub name: Identifier,
     pub suggestion: Option<Name>,
-    pub allow_class_body_forward_reference: bool,
 }
 
 /// Where and how to report a `FindError` for the module of a `Binding::Module`.
@@ -2649,12 +2817,14 @@ pub enum Binding {
     ReturnType(Box<ReturnType>),
     /// A value in an iterable expression from a comprehension.
     /// The `TextRange` is the position of the comprehension target, used for go-to-def.
-    IterableValueComprehension(Box<Expr>, IsAsync, TextRange),
+    /// The boolean indicates whether the target unpacks the iteration value.
+    IterableValueComprehension(Box<Expr>, IsAsync, TextRange, bool),
     /// A value in an iterable expression from a for-loop,
     /// e.g. `for x in items`. Keeps the optional annotation from the loop target.
+    /// The fourth argument indicates whether the target unpacks the iteration value.
     /// The last argument is whether the loop is in a class body, where the target defines a
     /// class attribute.
-    IterableValueLoop(Option<Idx<KeyAnnotation>>, Box<Expr>, IsAsync, bool),
+    IterableValueLoop(Option<Idx<KeyAnnotation>>, Box<Expr>, IsAsync, bool, bool),
     /// A value produced by entering a context manager.
     /// The second argument is the expression of the context manager and its range.
     /// The fourth argument indicates whether the context manager is async or not.
@@ -2814,6 +2984,9 @@ pub enum Binding {
     UsageLink(LinkedKey),
     /// `del` statement
     Delete(Box<Expr>),
+    /// A name with the narrows of these attributes forgotten, or of all its attributes and items
+    /// if `None`.
+    ClearFacets(Box<(Idx<Key>, Option<Box<[Name]>>)>),
     /// A name in the class body that wasn't found in the static scope
     /// It could either be an unbound name or a reference to an inherited attribute
     /// We'll find out which when we solve the class. The boolean records whether a postponed or
@@ -2834,6 +3007,8 @@ pub enum Binding {
     /// Resolves to `Never` when control cannot leave the suite normally: either its test makes
     /// it dead, or its `last` termination key is `Never`. Resolves to `None` otherwise.
     BranchEnd(Box<BranchEnd>),
+    /// Whether the module mutates a `functools` wrapper, solved as a `bool` literal.
+    FunctoolsWrapperMutation(bool),
     Sentinel(
         Box<(
             Option<Idx<KeyAnnotation>>,
@@ -2889,6 +3064,7 @@ impl DisplayWith<Bindings> for Binding {
                 let (a, name, _, call) = x.as_ref();
                 write!(f, "sentinel({}, {name}, {})", ann(a), m.display(call))
             }
+            Self::FunctoolsWrapperMutation(b) => write!(f, "FunctoolsWrapperMutation({b})"),
             Self::ReturnExplicit(x) => {
                 write!(f, "ReturnExplicit({}, ", ann(&x.annot))?;
                 match &x.expr {
@@ -2905,10 +3081,10 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ReturnImplicit(_) => write!(f, "ReturnImplicit(_)"),
             Self::ReturnType(_) => write!(f, "ReturnType(_)"),
-            Self::IterableValueComprehension(x, sync, _) => {
+            Self::IterableValueComprehension(x, sync, _, _) => {
                 write!(f, "IterableValueComprehension({}, {sync:?})", m.display(x))
             }
-            Self::IterableValueLoop(a, x, sync, _) => {
+            Self::IterableValueLoop(a, x, sync, _, _) => {
                 write!(
                     f,
                     "IterableValueLoop({}, {}, {sync:?})",
@@ -3096,7 +3272,7 @@ impl DisplayWith<Bindings> for Binding {
                 "FunctionParameter({})",
                 match x.as_ref() {
                     FunctionParameter::Annotated(k) => ctx.display(*k).to_string(),
-                    FunctionParameter::Unannotated(k, _, _) => ctx.display(*k).to_string(),
+                    FunctionParameter::Unannotated(k, _, _, _) => ctx.display(*k).to_string(),
                 }
             ),
             Self::SuperInstance(x) => match &x.0 {
@@ -3143,19 +3319,18 @@ impl DisplayWith<Bindings> for Binding {
                 write!(f, ")")
             }
             Self::Delete(x) => write!(f, "Delete({})", m.display(x)),
+            Self::ClearFacets(x) => write!(f, "ClearFacets({}, {:?})", ctx.display(x.0), x.1),
             Self::ClassBodyUnknownName(x) => {
                 let ClassBodyUnknownName {
                     class_key,
                     name,
                     suggestion,
-                    allow_class_body_forward_reference,
                 } = x.as_ref();
                 write!(
                     f,
-                    "ClassBodyUnknownName({}, {}, allow_class_body_forward_reference={}",
+                    "ClassBodyUnknownName({}, {}",
                     m.display(ctx.idx_to_key(*class_key)),
                     name,
-                    allow_class_body_forward_reference,
                 )?;
                 if let Some(suggestion) = suggestion {
                     write!(f, ", {suggestion}")?;
@@ -3243,28 +3418,17 @@ impl Binding {
             // decision chose), so present it as a class in IDE metadata
             // rather than a constant/variable assignment.
             Binding::NameAssign(x) if x.receiver_idx.is_some() => Some(SymbolKind::Class),
-            Binding::NameAssign(x) if x.name.as_str() == x.name.to_uppercase() => {
-                Some(SymbolKind::Constant)
-            }
+            Binding::NameAssign(x) if is_constant_name(&x.name) => Some(SymbolKind::Constant),
             Binding::Sentinel(_) => Some(SymbolKind::Constant),
-            Binding::NameAssign(x) => {
-                if x.name
-                    .as_str()
-                    .chars()
-                    .all(|c| c.is_uppercase() || c == '_')
-                {
-                    Some(SymbolKind::Constant)
-                } else {
-                    Some(SymbolKind::Variable)
-                }
-            }
+            Binding::NameAssign(_) => Some(SymbolKind::Variable),
             Binding::LambdaParameter(..)
             | Binding::StaticLambdaParameter(_)
             | Binding::TypeLevelLambdaParameter(_)
             | Binding::FunctionParameter(_) => Some(SymbolKind::Parameter),
             Binding::PatternCapture(_) => Some(SymbolKind::Variable),
-            Binding::IterableValueComprehension(_, _, _)
-            | Binding::IterableValueLoop(_, _, _, _) => Some(SymbolKind::Variable),
+            Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
+                Some(SymbolKind::Variable)
+            }
             Binding::ContextValue(_, _, _, _, _) | Binding::ExceptionHandler(_, _, _) => {
                 Some(SymbolKind::Variable)
             }
@@ -3297,12 +3461,14 @@ impl Binding {
             | Binding::UsageLink(_)
             | Binding::AssignToSubscript(_)
             | Binding::Delete(_)
+            | Binding::ClearFacets(_)
             | Binding::ClassBodyUnknownName(_)
             | Binding::Exhaustive(_)
             | Binding::ExceptionClass(_, _)
             | Binding::SuppressedException(_)
             | Binding::BranchTest(_)
-            | Binding::BranchEnd(_) => None,
+            | Binding::BranchEnd(_)
+            | Binding::FunctoolsWrapperMutation(_) => None,
         }
     }
 }
@@ -3384,7 +3550,7 @@ impl AnnotationWithTarget {
         let annotation_ty = self.annotation.ty.as_ref()?;
         match self.target {
             AnnotationTarget::ArgsParam(_) => {
-                if let Type::Unpack(unpacked) = annotation_ty {
+                if let Type::Unpack(unpacked, ..) = annotation_ty {
                     Some(Type::unpacked_tuple(
                         Vec::new(),
                         (**unpacked).clone(),
@@ -3397,9 +3563,9 @@ impl AnnotationWithTarget {
                 }
             }
             AnnotationTarget::KwargsParam(_) => {
-                if let Type::Unpack(unpacked) = annotation_ty {
+                if let Type::Unpack(unpacked, ..) = annotation_ty {
                     Some((**unpacked).clone())
-                } else if matches!(annotation_ty, Type::Kwargs(_) | Type::Unpack(_)) {
+                } else if matches!(annotation_ty, Type::Kwargs(_) | Type::Unpack(..)) {
                     Some(annotation_ty.clone())
                 } else {
                     Some(heap.mk_class_type(stdlib.dict(
@@ -3413,9 +3579,9 @@ impl AnnotationWithTarget {
     }
 }
 
-impl Display for AnnotationWithTarget {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}: {}", self.target, self.annotation)
+impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, env: &(dyn TypeEnv + 'e)) -> fmt::Result {
+        write!(f, "{}: {}", self.target, self.annotation.display_with(env))
     }
 }
 
@@ -3469,7 +3635,20 @@ impl AnnotationTarget {
 pub enum BindingAnnotation {
     /// The type is annotated to be this key, will have the outer type removed.
     /// Optionally occurring within a class, in which case Self refers to this class.
-    AnnotateExpr(AnnotationTarget, Expr, Option<Idx<KeyClass>>),
+    /// For a parameter/return annotation of an `@override` method, the final field
+    /// identifies the method itself, so the solver can compare against the base
+    /// signature (e.g. to exempt dictated annotations from `explicit-any`); `None`
+    /// otherwise. This implies the class field is `Some`. Name, async-ness and
+    /// parameter shape are read from the function binding, not duplicated here.
+    AnnotateExpr(
+        AnnotationTarget,
+        Expr,
+        Option<Idx<KeyClass>>,
+        Option<Idx<KeyUndecoratedFunction>>,
+    ),
+    /// The type that a docstring declares for the unannotated parameter with this name.
+    /// Docstrings are informal, so a type that does not check is dropped without an error.
+    DocstringParam(Name, Expr),
     /// A special form declaration like `Literal: _SpecialForm`.
     SpecialForm(AnnotationTarget, SpecialForm),
 }
@@ -3477,15 +3656,22 @@ pub enum BindingAnnotation {
 impl DisplayWith<Bindings> for BindingAnnotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
         match self {
-            Self::AnnotateExpr(target, x, class_key) => write!(
+            Self::AnnotateExpr(target, x, class_key, override_func) => write!(
                 f,
-                "AnnotateExpr({target}, {}, {})",
+                "AnnotateExpr({target}, {}, {}, {})",
                 ctx.module().display(x),
                 match class_key {
                     None => "None".to_owned(),
                     Some(t) => ctx.display(*t).to_string(),
-                }
+                },
+                match override_func {
+                    None => "None".to_owned(),
+                    Some(t) => ctx.get(*t).def.name.id.to_string(),
+                },
             ),
+            Self::DocstringParam(name, x) => {
+                write!(f, "DocstringParam({name}, {})", ctx.module().display(x))
+            }
             Self::SpecialForm(target, sf) => write!(f, "SpecialForm({target}, {sf})"),
         }
     }
@@ -3495,14 +3681,14 @@ impl DisplayWith<Bindings> for BindingAnnotation {
 #[derive(Clone, Debug)]
 pub enum BindingClass {
     ClassDef(ClassBinding),
-    FunctionalClassDef(ClassDefIndex, Identifier, NestingContext),
+    FunctionalClassDef(ClassDefIndex, Identifier),
 }
 
 impl DisplayWith<Bindings> for BindingClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Bindings) -> fmt::Result {
         match self {
             Self::ClassDef(c) => write!(f, "ClassDef({})", c.def.name),
-            Self::FunctionalClassDef(_, id, _) => write!(f, "FunctionalClassDef({id})"),
+            Self::FunctionalClassDef(_, id) => write!(f, "FunctionalClassDef({id})"),
         }
     }
 }
@@ -3510,6 +3696,8 @@ impl DisplayWith<Bindings> for BindingClass {
 /// Binding for a class.
 #[derive(Clone, Debug)]
 pub struct BindingTParams {
+    /// The class whose type parameters these are.
+    pub class_idx: Idx<KeyClass>,
     pub name: Identifier,
     pub scoped_type_params: Option<Box<TypeParams>>,
     pub generic_bases: Box<[BaseClassGeneric]>,
@@ -3548,11 +3736,13 @@ pub enum ClassFieldDefinition {
     /// `initialized_in_recognized_method` is true if the field is assigned in a recognized
     /// instance attribute-defining method (e.g., `__init__`), meaning a Final field
     /// declared here is legally initialized even without a class-body value.
+    /// `initialized_in_method` is true if any method of the class assigns the field.
     /// `initialized_on_new_instance` is true if `__new__` assigns the field on the instance
-    /// it creates. Only the `uninitialized-instance-variable` check reads it.
+    /// it creates.
     DeclaredByAnnotation {
         annotation: Idx<KeyAnnotation>,
         initialized_in_recognized_method: bool,
+        initialized_in_method: bool,
         initialized_on_new_instance: bool,
     },
     /// Declared with no annotation or assignment (this is impossible
@@ -3568,17 +3758,25 @@ pub enum ClassFieldDefinition {
     },
     /// Defined by a `def` form. Because of decorators it may not
     /// actually *be* a method, hence the name `MethodLike`.
+    /// `may_be_abstract` is false if the definition alone shows that the field is not an
+    /// abstract method.
     MethodLike {
         definition: Idx<Key>,
         has_return_annotation: bool,
+        may_be_abstract: bool,
         annotation: Option<Idx<KeyAnnotation>>,
     },
     /// A nested class definition within the class body.
     /// The definition field stores the Idx<Key> that points to the class binding.
     NestedClass { definition: Idx<Key> },
     /// Defined in some way other than assignment or a `def` form,
-    /// for example a name imported into a class body.
-    DefinedWithoutAssign { definition: Idx<Key> },
+    /// for example a name imported into a class body, or a sentinel assigned
+    /// under a bare `Final` or `ClassVar` annotation, whose qualifiers
+    /// must still apply to the field.
+    DefinedWithoutAssign {
+        definition: Idx<Key>,
+        annotation: Option<Idx<KeyAnnotation>>,
+    },
     /// Implicitly defined in a method, without any explicit reference
     /// in the class body.
     DefinedInMethod {
@@ -3605,13 +3803,15 @@ impl DisplayWith<Bindings> for ClassFieldDefinition {
             Self::DeclaredByAnnotation {
                 annotation,
                 initialized_in_recognized_method,
+                initialized_in_method,
                 initialized_on_new_instance,
             } => {
                 write!(
                     f,
-                    "ClassFieldDefinition::DeclaredByAnnotation({}, initialized_in_recognized_method={}, initialized_on_new_instance={})",
+                    "ClassFieldDefinition::DeclaredByAnnotation({}, initialized_in_recognized_method={}, initialized_in_method={}, initialized_on_new_instance={})",
                     ctx.display(*annotation),
                     initialized_in_recognized_method,
+                    initialized_in_method,
                     initialized_on_new_instance,
                 )
             }
@@ -3669,6 +3869,38 @@ pub struct BindingClassField {
     pub name: Name,
     pub range: TextRange,
     pub definition: ClassFieldDefinition,
+}
+
+impl BindingClassField {
+    /// Extract literal slot names and their editable content ranges from the checked field.
+    pub fn explicit_slots(&self) -> Option<Vec<(Name, Option<TextRange>)>> {
+        let ClassFieldDefinition::AssignedInBody { value, .. } = &self.definition else {
+            return None;
+        };
+        let ExprOrBinding::Expr(expr) = value.as_ref() else {
+            return None;
+        };
+        let name_of = |expr: &Expr| match expr {
+            Expr::StringLiteral(literal) => Some((
+                Name::new(literal.value.to_str()),
+                literal
+                    .as_single_part_string()
+                    .map(|part| part.content_range()),
+            )),
+            _ => None,
+        };
+        match expr {
+            Expr::Tuple(tuple) => tuple.elts.iter().map(name_of).collect(),
+            Expr::List(list) => list.elts.iter().map(name_of).collect(),
+            Expr::Dict(dict) => dict
+                .items
+                .iter()
+                .map(|item| item.key.as_ref().and_then(name_of))
+                .collect(),
+            Expr::StringLiteral(_) => Some(vec![name_of(expr)?]),
+            _ => None,
+        }
+    }
 }
 
 impl DisplayWith<Bindings> for BindingClassField {
@@ -3783,12 +4015,20 @@ impl DisplayWith<Bindings> for BindingClassChecks {
     }
 }
 
-/// Information about a class that is marked as using array shapes (for shape typing).
+/// Class decorators are read independently of the class's bases and fields.
 #[derive(Clone, Debug)]
-pub struct ShapedArrayMetadata {
-    pub shape_name: Name,
-    pub range: TextRange,
-    pub builtin_indexing: bool,
+pub struct BindingClassDeprecation {
+    pub class_metadata_idx: Idx<KeyClassMetadata>,
+}
+
+impl DisplayWith<Bindings> for BindingClassDeprecation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
+        write!(
+            f,
+            "ClassDeprecation({})",
+            ctx.display(self.class_metadata_idx)
+        )
+    }
 }
 
 /// Binding for the class's metadata (anything obtained directly from base classes,
@@ -3812,11 +4052,6 @@ pub struct BindingClassMetadata {
     pub pydantic_before_validator_fields: Box<[Name]>,
     /// Django-specific field information.
     pub django_field_info: Box<DjangoFieldInfo>,
-    /// `__init__` parameter names to capture for shape inference, extracted from
-    /// `@uses_shape_dsl(..., capture_init=[...])` on a `forward` method.
-    pub capture_init: Option<Box<[Name]>>,
-    /// Shape parameter requested by `@shaped_array(shape="...")`.
-    pub shaped_array_metadata: Option<Box<ShapedArrayMetadata>>,
 }
 
 impl DisplayWith<Bindings> for BindingClassMetadata {
@@ -3909,8 +4144,17 @@ impl DisplayWith<Bindings> for BindingClassSubscriptSymmetry {
 }
 
 #[derive(Clone, Debug)]
-/// A legacy type parameter (`T = typing.TypeVar("T")`).
-pub enum BindingLegacyTypeParam {
+/// A name in the signature or bases of a definition that may be a legacy type parameter
+/// (`T = typing.TypeVar("T")`) of that definition.
+pub struct BindingLegacyTypeParam {
+    /// The definition and the position of the name among the names that the definition's
+    /// collector met, which identify the `Quantified` if the name is a type variable.
+    pub anchor: AnchorIndex,
+    pub source: LegacyTypeParamSource,
+}
+
+#[derive(Clone, Debug)]
+pub enum LegacyTypeParamSource {
     /// The key points directly to an expression that may be a legacy type parameter.
     ParamKeyed(Idx<Key>),
     ModuleKeyed(Box<LegacyTypeParamModule>),
@@ -3932,9 +4176,9 @@ pub struct LegacyTypeParamModule {
 impl DisplayWith<Bindings> for BindingLegacyTypeParam {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
         write!(f, "BindingLegacyTypeParam(")?;
-        match self {
-            Self::ParamKeyed(k) => write!(f, "{}", ctx.display(*k)),
-            Self::ModuleKeyed(module) => {
+        match &self.source {
+            LegacyTypeParamSource::ParamKeyed(k) => write!(f, "{}", ctx.display(*k)),
+            LegacyTypeParamSource::ModuleKeyed(module) => {
                 write!(f, "{}", ctx.display(module.base))?;
                 for attr in module.attrs.iter() {
                     write!(f, ".{}", attr)?;
@@ -3948,16 +4192,20 @@ impl DisplayWith<Bindings> for BindingLegacyTypeParam {
 
 impl BindingLegacyTypeParam {
     pub fn idx(&self) -> Idx<Key> {
-        match self {
-            Self::ParamKeyed(idx) => *idx,
-            Self::ModuleKeyed(module) => module.base,
+        match &self.source {
+            LegacyTypeParamSource::ParamKeyed(idx) => *idx,
+            LegacyTypeParamSource::ModuleKeyed(module) => module.base,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum BindingYield {
-    Yield(Option<Idx<KeyAnnotation>>, ExprYield),
+    Yield {
+        annot: Option<Idx<KeyAnnotation>>,
+        infer_send: bool,
+        expr: ExprYield,
+    },
     Invalid(ExprYield),
     Unreachable(ExprYield),
 }
@@ -3965,7 +4213,7 @@ pub enum BindingYield {
 impl BindingYield {
     fn expr(&self) -> &ExprYield {
         match self {
-            Self::Yield(_, x) => x,
+            Self::Yield { expr, .. } => expr,
             Self::Invalid(x) => x,
             Self::Unreachable(x) => x,
         }

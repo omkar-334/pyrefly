@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePathDetails;
 use pyrefly_python::short_identifier::ShortIdentifier;
@@ -29,12 +30,15 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::smallmap;
 
 use crate::binding::binding::Binding;
+use crate::binding::binding::BindingAnnotation;
 use crate::binding::binding::BindingClass;
 use crate::binding::binding::ClassBinding;
 use crate::binding::binding::Key;
 use crate::binding::bindings::Bindings;
 use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
+use crate::export::definitions::is_final_annotation;
+use crate::export::doc_ranges::doc_ranges_from_parts;
 use crate::export::exports::Export;
 use crate::state::lsp::ImportFormat;
 
@@ -74,7 +78,10 @@ pub fn key_to_intermediate_definition(
 
 /// If `key` is already a definition, return it.
 /// Otherwise, follow the use-def chain in bindings, and return non-None if we could reach a definition.
-fn find_definition_key_from<'a>(bindings: &'a Bindings, key: &'a Key) -> Option<&'a Key> {
+pub(crate) fn find_definition_key_from<'a>(
+    bindings: &'a Bindings,
+    key: &'a Key,
+) -> Option<&'a Key> {
     let mut gas = KEY_TO_DEFINITION_INITIAL_GAS;
     let mut current_idx = bindings.key_to_idx_hashed_opt(Hashed::new(key))?;
     let base_key_of_assign_target = |expr: &Expr| {
@@ -89,8 +96,10 @@ fn find_definition_key_from<'a>(bindings: &'a Bindings, key: &'a Key) -> Option<
     while !gas.stop() {
         let current_key = bindings.idx_to_key(current_idx);
         match current_key {
-            Key::Definition(..) | Key::Import(..) => {
-                // These keys signal that we've reached a definition within the current module
+            Key::Definition(..) | Key::Import(..) | Key::ImplicitGlobal(..) => {
+                // These keys signal that we've reached a definition within the current module.
+                // An implicit global, such as `__name__`, is synthesized, so it has no source
+                // range to go to.
                 return Some(current_key);
             }
             _ => {}
@@ -148,7 +157,7 @@ fn find_definition_key_from<'a>(bindings: &'a Bindings, key: &'a Key) -> Option<
 
 /// Given a `def_key` which is guaranteed to point to a definition, do our best to construct a
 /// `IntermediateDefinition` that holds the most exact information for it.
-fn create_intermediate_definition_from(
+pub(crate) fn create_intermediate_definition_from(
     bindings: &Bindings,
     def_key: &Key,
 ) -> Option<IntermediateDefinition> {
@@ -200,7 +209,10 @@ fn create_intermediate_definition_from(
                 return Some(IntermediateDefinition::Local(Export {
                     location: undecorated.def.name.range,
                     symbol_kind: Some(symbol_kind),
-                    docstring_range: func.docstring_range,
+                    doc_ranges: doc_ranges_from_parts(
+                        func.docstring_range,
+                        &undecorated.def.parameters,
+                    ),
                     deprecation: None,
                     is_final: false,
                     special_export: None,
@@ -212,31 +224,29 @@ fn create_intermediate_definition_from(
                         Some(IntermediateDefinition::Local(Export {
                             location: def_key.range(),
                             symbol_kind: Some(SymbolKind::Class),
-                            docstring_range: None,
+                            doc_ranges: DocRanges::default(),
                             deprecation: None,
                             is_final: false,
                             special_export: None,
                         }))
                     }
                     BindingClass::ClassDef(ClassBinding {
-                        def,
-                        docstring_range,
-                        ..
+                        def, doc_ranges, ..
                     }) => Some(IntermediateDefinition::Local(Export {
                         location: def.name.range,
                         symbol_kind: Some(SymbolKind::Class),
-                        docstring_range: *docstring_range,
+                        doc_ranges: doc_ranges.clone(),
                         deprecation: None,
                         is_final: false,
                         special_export: None,
                     })),
                 };
             }
-            Binding::IterableValueComprehension(_, _, target_range) => {
+            Binding::IterableValueComprehension(_, _, target_range, _) => {
                 return Some(IntermediateDefinition::Local(Export {
                     location: *target_range,
                     symbol_kind: Some(SymbolKind::Variable),
-                    docstring_range: None,
+                    doc_ranges: DocRanges::default(),
                     deprecation: None,
                     is_final: false,
                     special_export: None,
@@ -261,13 +271,31 @@ fn create_intermediate_definition_from(
             Binding::UnpackedValue(value) if let Some(receiver) = &value.receiver => {
                 current_binding = bindings.get(receiver.idx);
             }
+            // An implicit global has no source range, so it has no intermediate definition.
+            Binding::Global(_) => return None,
             _ => {
+                let annotation = match current_binding {
+                    Binding::NameAssign(x) => x.annotation.map(|(_, idx)| idx),
+                    Binding::AnnotatedType(idx, _) => Some(*idx),
+                    _ => None,
+                };
+                let is_final = annotation.is_some_and(|idx| {
+                    matches!(
+                        bindings.get(idx),
+                        BindingAnnotation::AnnotateExpr(_, annotation, ..)
+                            if is_final_annotation(annotation)
+                    )
+                });
                 return Some(IntermediateDefinition::Local(Export {
                     location: def_key.range(),
-                    symbol_kind: current_binding.symbol_kind(),
-                    docstring_range: None,
+                    symbol_kind: if is_final {
+                        Some(SymbolKind::Constant)
+                    } else {
+                        current_binding.symbol_kind()
+                    },
+                    doc_ranges: DocRanges::default(),
                     deprecation: None,
-                    is_final: false,
+                    is_final,
                     special_export: None,
                 }));
             }
@@ -341,12 +369,19 @@ pub fn common_alias_target_module(alias: &str) -> Option<&'static str> {
 }
 
 /// Prepare an import edit after the module docstring and future-import header.
-pub(crate) fn prepare_import_insertion(
+pub(crate) fn prepare_import_insertion(ast: &ModModule, import_text: String) -> (TextSize, String) {
+    prepare_import_insertion_in_range(ast, ast.range, import_text)
+}
+
+/// Prepare an import within a source region, such as a notebook cell, using the existing AST.
+pub(crate) fn prepare_import_insertion_in_range(
     ast: &ModModule,
+    range: TextRange,
     mut import_text: String,
 ) -> (TextSize, String) {
     if let Some(first_stmt) = ast.body.iter().find(|stmt| {
-        !is_docstring_stmt(stmt)
+        range.contains(stmt.range().start())
+            && !is_docstring_stmt(stmt)
             && !matches!(stmt, Stmt::ImportFrom(import)
                 if import.level == 0
                     && import.module.as_ref().is_some_and(|module| module.id.as_str() == "__future__"))
@@ -354,10 +389,10 @@ pub(crate) fn prepare_import_insertion(
         return (first_stmt.range().start(), import_text);
     }
     // Appending after a header needs a line boundary, even without a final newline.
-    if !ast.range.is_empty() {
+    if !range.is_empty() {
         import_text.insert(0, '\n');
     }
-    (ast.range.end(), import_text)
+    (range.end(), import_text)
 }
 
 /// Insert `import <module>` (optionally with an alias) at the top of the file.

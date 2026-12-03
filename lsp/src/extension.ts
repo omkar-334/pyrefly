@@ -258,7 +258,7 @@ export async function activate(
     inferOutputChannel = vscode.window.createOutputChannel('Pyrefly infer');
   }
 
-  pythonEnv = new PythonEnvironment(context);
+  pythonEnv = new PythonEnvironment(context, outputChannel);
   overrideCodeLensProvider = new OverrideCodeLensProvider(() => client);
   context.subscriptions.push(overrideCodeLensProvider);
   const scheduleCodeLensRefresh = () => overrideCodeLensProvider.refresh();
@@ -297,6 +297,7 @@ export async function activate(
       customHoverProvider: supportsHoverVerbosity,
       findFileUsages: true,
       pushTypeErrorDisplayStatus: true,
+      supportsReferencesCodeLens: true,
     },
   };
 

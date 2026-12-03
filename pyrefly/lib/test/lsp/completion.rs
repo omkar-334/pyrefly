@@ -5,14 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::slice;
+
 use lsp_types::CompletionItem;
 use lsp_types::CompletionItemKind;
 use lsp_types::CompletionItemTag;
+use lsp_types::CompletionItemTextEdit;
+use lsp_types::Position;
+use lsp_types::Range;
+use lsp_types::TextEdit;
 use pretty_assertions::assert_eq;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::sys_info::PythonVersion;
 use ruff_text_size::TextSize;
 
+use crate::lsp::wasm::completion::CompletionOptions;
 use crate::state::lsp::ImportFormat;
 use crate::state::require::Require;
 use crate::state::state::State;
@@ -23,6 +30,8 @@ use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
 use crate::test::util::mk_multi_file_state;
+
+mod method_override;
 
 // Some assertions compare literal completion dumps. pretty_assertions decorates
 // diffs with ANSI escapes, so we strip them to keep the expected strings stable.
@@ -55,6 +64,55 @@ fn is_object_attribute(item: &CompletionItem) -> bool {
     item.sort_text
         .as_deref()
         .is_some_and(|sort_text| sort_text.starts_with("3a"))
+}
+
+#[test]
+fn completion_setattr_literal_name_boundaries() {
+    let source = r#"
+class C:
+    def __init__(self) -> None:
+        setattr(self, "x", 1)
+        setattr(self, "foo-bar", 1)
+        setattr(self, "class", 1)
+        setattr(self, "con" "cat", 1)
+        setattr(self, "esca\x70ed", 1)
+        setattr(self, "K", 1)
+        setattr(self, "match", 1)
+
+C().
+"#;
+    let (state, handle) = TestEnv::one("main", source).to_state();
+    let handle = handle("main");
+    let mut transaction = state.transaction();
+    transaction.run(slice::from_ref(&handle), Require::Everything, None);
+    let position = TextSize::try_from(source.rfind("C().").unwrap() + "C().".len()).unwrap();
+    let mut names = transaction
+        .completion(&handle, position, ImportFormat::Absolute, true, None)
+        .into_iter()
+        .map(|item| item.label)
+        .filter(|name| {
+            [
+                "x", "foo-bar", "class", "concat", "escaped", "K", "K", "match",
+            ]
+            .contains(&name.as_str())
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["match", "x"]);
+}
+
+#[test]
+fn completion_setattr_line_continuation_name() {
+    let source = "class C:\n    def __init__(self) -> None:\n        setattr(self, \"\\\ncontinued\", 1)\n\nC().\n";
+    let (handles, state) = mk_multi_file_state(&[("main", source)], Require::Everything, false);
+    let handle = handles.get("main").unwrap();
+    let position = TextSize::try_from(source.rfind("C().").unwrap() + "C().".len()).unwrap();
+    let has_field = state
+        .transaction()
+        .completion(handle, position, ImportFormat::Absolute, true, None)
+        .iter()
+        .any(|item| item.label == "continued");
+    assert!(!has_field);
 }
 
 #[test]
@@ -123,7 +181,7 @@ fn completion_sort_text(code: &str, label: &str) -> Option<String> {
     item.sort_text
 }
 
-// https://github.com/facebook/pyrefly/issues/1211
+// https://github.com/pyrefly-org/pyrefly/issues/1211
 #[test]
 fn completion_dunder_attribute_inherited_from_object() {
     let code = r#"
@@ -383,6 +441,145 @@ Completion Results:
 }
 
 #[test]
+fn dot_complete_from_getattr_literal_parameter() {
+    let code = r#"
+from typing import Literal
+
+class A:
+    def __getattr__(self, item: Literal["A", "B"]) -> object: ...
+
+A().
+#   ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let position = extract_cursors_for_test(code)[0];
+    assert_eq!(
+        dict_field_labels(&state.transaction(), &handles["main"], position),
+        ["A", "B"],
+    );
+}
+
+#[test]
+fn dot_complete_from_getattr_literal_parameter_filters_invalid_identifiers() {
+    let code = r#"
+from typing import Literal
+
+class A:
+    def __getattr__(
+        self, item: Literal["good", "bad-name", "class", ""]
+    ) -> object: ...
+
+A().
+#   ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let position = extract_cursors_for_test(code)[0];
+    assert_eq!(
+        dict_field_labels(&state.transaction(), &handles["main"], position),
+        ["good"],
+    );
+}
+
+#[test]
+fn dot_complete_from_getattr_literal_parameter_union_receivers() {
+    let code = r#"
+from typing import Literal
+
+class A:
+    def __getattr__(self, name: Literal["a", "shared"]) -> int: ...
+
+class B:
+    def __getattr__(self, name: Literal["b", "shared"]) -> str: ...
+
+class C: pass
+
+class Static:
+    @staticmethod
+    def __getattr__(name: Literal["static"]) -> bool: ...
+
+def f(both: A | B, missing: A | C, mixed_binding: A | Static):
+    both.
+#        ^
+    missing.
+#           ^
+    mixed_binding.
+#                 ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let txn = state.transaction();
+    let fields: Vec<Vec<String>> = extract_cursors_for_test(code)
+        .into_iter()
+        .map(|position| {
+            txn.completion(
+                &handles["main"],
+                position,
+                ImportFormat::Absolute,
+                true,
+                None,
+            )
+            .into_iter()
+            .filter(|item| {
+                // The method itself is a union and is classified as a field.
+                item.kind == Some(CompletionItemKind::Field)
+                    && !is_object_attribute(item)
+                    && item.label != "__getattr__"
+            })
+            .map(|item| format!("{}: {}", item.label, item.detail.unwrap()))
+            .collect()
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            vec!["a: int", "b: str", "shared: int | str"],
+            vec!["a: int", "shared: int"],
+            vec!["a: int", "shared: int", "static: bool"],
+        ],
+    );
+}
+
+#[test]
+fn dot_complete_from_getattr_literal_parameter_preserves_defined_fields() {
+    let code = r#"
+from typing import Literal
+
+class A:
+    real: str = ""
+    def __getattr__(self, name: Literal["real", "virtual"]) -> int: ...
+
+class B(A): pass
+
+B().
+#   ^
+B.
+# ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let txn = state.transaction();
+    let positions = extract_cursors_for_test(code);
+    assert_eq!(
+        dict_field_labels(&txn, &handles["main"], positions[0]),
+        ["real", "virtual"],
+    );
+    assert_eq!(
+        dict_field_labels(&txn, &handles["main"], positions[1]),
+        ["real"],
+    );
+    let real = txn
+        .completion(
+            &handles["main"],
+            positions[0],
+            ImportFormat::Absolute,
+            true,
+            None,
+        )
+        .into_iter()
+        .find(|item| item.label == "real")
+        .unwrap();
+    assert_eq!(real.detail.as_deref(), Some("str"));
+}
+
+#[test]
 fn dict_key_completion_from_literal() {
     let code = r#"
 def use_dict():
@@ -615,6 +812,41 @@ item: FooBar = {
     );
     assert!(
         !report.contains("- (Value) 'bar-mode': Literal['bar-mode']"),
+        "{report}"
+    );
+}
+
+// The checker tries the members of a union in order and records the expected type of the value
+// at the cursor from the last member it tried. Here the matching member sorts first, so that
+// record comes from `Bbb`, which the other key's value rules out.
+#[test]
+fn dict_value_completion_narrows_discriminated_typed_dict_union_independent_of_member_order() {
+    let code = r#"
+from typing import Literal, TypedDict
+
+class Aaa(TypedDict):
+    kind: Literal["aaa"]
+    mode: Literal["aaa-mode"]
+
+class Bbb(TypedDict):
+    kind: Literal["bbb"]
+    mode: Literal["bbb-mode"]
+
+item: Aaa | Bbb = {
+    "kind": "aaa",
+    "mode": "|",
+#            ^
+}
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    let report = strip_ansi(&report);
+    assert!(
+        report.contains("- (Value) 'aaa-mode': Literal['aaa-mode']"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("- (Value) 'bbb-mode': Literal['bbb-mode']"),
         "{report}"
     );
 }
@@ -2487,6 +2719,157 @@ def f():
 }
 
 #[test]
+fn completion_after_keyword_prefix_in_function_body() {
+    for (prefix, local, builtin) in [
+        ("as", "assertion", "classmethod"),
+        ("in", "initial", "int"),
+        ("is", "island", "isinstance"),
+    ] {
+        let code = format!("\ndef f({local}: int, unrelated: int):\n    {prefix}\n#     ^\n");
+        let items = completions_at_cursor(&code);
+        for keyword in ["assert", "async", "import", "is"] {
+            assert!(
+                items.iter().any(|item| {
+                    item.kind == Some(CompletionItemKind::Keyword) && item.label == keyword
+                }),
+                "expected keyword `{keyword}` after `{prefix}`, got {items:?}"
+            );
+        }
+        for name in [local, builtin] {
+            assert!(
+                items.iter().any(|item| item.label == name),
+                "expected `{name}` after `{prefix}`, got {items:?}"
+            );
+        }
+        for name in ["unrelated", "len"] {
+            assert!(
+                !items.iter().any(|item| item.label == name),
+                "unexpected `{name}` after `{prefix}`, got {items:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn completion_after_keyword_prefix_preserves_autoimport_behavior() {
+    for (prefix, local, auto_import, expected_incomplete, expected_autoimport) in [
+        ("as", "", true, true, false),
+        ("ass", "", true, false, true),
+        ("and", "", true, false, true),
+        ("and", "andromeda: int", true, true, false),
+        ("and_", "andromeda: int", true, false, true),
+        ("as", "", false, false, false),
+        ("and", "andromeda: int", false, false, false),
+    ] {
+        let code = format!("def f({local}):\n    {prefix}");
+        let (handles, state) = mk_multi_file_state(
+            &[
+                ("main", &code),
+                ("tools", "def and_tool(): pass\ndef assert_tool(): pass"),
+            ],
+            Require::Exports,
+            false,
+        );
+        let (items, is_incomplete) = state.transaction().completion_with_incomplete(
+            &handles["main"],
+            TextSize::of(code.as_str()),
+            ImportFormat::Absolute,
+            CompletionOptions {
+                auto_import,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(!items.is_empty(), "expected completions in {code:?}");
+        assert_eq!(is_incomplete, expected_incomplete, "code: {code:?}");
+        assert_eq!(
+            items
+                .iter()
+                .any(|item| matches!(item.label.as_str(), "and_tool" | "assert_tool")),
+            expected_autoimport,
+            "code: {code:?}"
+        );
+    }
+}
+
+#[test]
+fn completion_after_keyword_prefix_in_inline_suite() {
+    for header in [
+        "def f():\n    if True:",
+        "def f():\n    while True:",
+        "def f():\n    for item in ():",
+        "def f():\n    with open('file'):",
+        "def f():\n    try:",
+        "def f():\n    try: pass\n    except:",
+        "def f():\n    try: pass\n    finally:",
+        "def f():\n    if False: pass\n    elif True:",
+        "def f():\n    if False: pass\n    else:",
+        "class C:\n    def f(self):",
+        "def f():\n    class C:",
+        "def f():\n    match 1:\n        case 1:",
+    ] {
+        let code = format!("{header} as");
+        let (handles, state) = mk_multi_file_state(&[("main", &code)], Require::Exports, false);
+        let items = state.transaction().completion(
+            &handles["main"],
+            TextSize::of(code.as_str()),
+            ImportFormat::Absolute,
+            true,
+            None,
+        );
+        assert!(
+            items.iter().any(|item| {
+                item.kind == Some(CompletionItemKind::Keyword) && item.label == "assert"
+            }),
+            "expected `assert` in {code:?}, got {items:?}"
+        );
+    }
+}
+
+#[test]
+fn completion_after_keyword_prefix_in_other_statement_positions() {
+    for code in [
+        "as\n# ^\n",
+        "class C:\n    as\n#     ^\n",
+        "if True:\n    as\n#     ^\n",
+        "def f():\n    if True:\n        as\n#         ^\n",
+        "def f():\n    # comment\n\n    as\n#     ^\n",
+        "def f():\n    pass; as\n#           ^\n",
+        "def f():\r\n    as\r\n#     ^\r\n",
+    ] {
+        let items = completions_at_cursor(code);
+        assert!(
+            items.iter().any(|item| {
+                item.kind == Some(CompletionItemKind::Keyword) && item.label == "assert"
+            }),
+            "expected `assert` in {code:?}, got {items:?}"
+        );
+    }
+}
+
+#[test]
+fn no_statement_completions_after_keyword_in_expression() {
+    for code in [
+        "def f(item):\n    value = item is\n#                  ^\n",
+        "def f():\n    return as\n#            ^\n",
+        "def f():\n    print(\n        as\n#         ^\n    )\n",
+        "def f():\n    value = {1: as}\n#                 ^\n",
+        "def f(items):\n    value = items[:as]\n#                    ^\n",
+        "def f():\n    value: as\n#            ^\n",
+        "def f():\n    value = lambda: as\n#                     ^\n",
+        "def f():\n    def g(value: as): pass\n#                  ^\n",
+    ] {
+        let items = completions_at_cursor(code);
+        for name in ["assert", "def", "return"] {
+            assert!(
+                !items.iter().any(|item| item.label == name),
+                "unexpected `{name}` in {code:?}, got {items:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn kwargs_completion_with_existing_args() {
     let code = r#"
 def foo(a: int, b: str, c: bool): ...
@@ -2722,6 +3105,40 @@ for article in Article.objects.annotate(extra_title=models.F("title")):
 }
 
 #[test]
+fn completion_django_queryset_manager_methods() {
+    let code = r#"
+from django.db import models
+
+class Q(models.QuerySet["M"]):
+    def active(self) -> int:
+        return 1
+
+    def _private(self) -> int:
+        return 1
+
+class M(models.Model):
+    objects = Q.as_manager()
+
+M.objects.
+#         ^
+"#;
+    let mut env = django_env();
+    env.add("main", code);
+    let (state, handle) = env.with_default_require_level(Require::Exports).to_state();
+    let completions = state.transaction().completion(
+        &handle("main"),
+        extract_cursors_for_test(code)[0],
+        ImportFormat::Absolute,
+        true,
+        None,
+    );
+    assert!(completions.iter().any(|item| item.label == "active"));
+    assert!(completions.iter().any(|item| item.label == "db_manager"));
+    assert!(!completions.iter().any(|item| item.label == "_private"));
+    assert!(!completions.iter().any(|item| item.label == "delete"));
+}
+
+#[test]
 fn kwargs_completion_pydantic_constructor_ignores_inherited_unannotated_new() {
     let sqlmodel = r#"
 from typing import Any
@@ -2915,6 +3332,258 @@ a.zz
             .map(|item| item.label.as_str())
             .collect::<Vec<_>>()
     );
+}
+
+fn completions_at_cursor(code: &str) -> Vec<CompletionItem> {
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let position = extract_cursors_for_test(code)[0];
+    state.transaction().completion(
+        &handles["main"],
+        position,
+        ImportFormat::Absolute,
+        true,
+        None,
+    )
+}
+
+/// The labels of the completions that rewrite the attribute access into a subscript.
+fn subscript_rewrite_labels(code: &str) -> Vec<String> {
+    completions_at_cursor(code)
+        .into_iter()
+        .filter(|item| item.text_edit.is_some())
+        .map(|item| item.label)
+        .collect()
+}
+
+// https://github.com/pyrefly-org/pyrefly/issues/5478
+#[test]
+fn typed_dict_attribute_completion_rewrites_to_subscript() {
+    let code = r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    f1: int
+    f2: str
+
+a: A
+a.
+# ^
+"#;
+    let completions = completions_at_cursor(code);
+    let f1 = completions
+        .iter()
+        .find(|item| item.label == "f1")
+        .expect("missing completion for TypedDict key `f1`");
+    assert_eq!(f1.kind, Some(CompletionItemKind::Field));
+    assert_eq!(f1.detail.as_deref(), Some("int"));
+    assert_eq!(f1.filter_text.as_deref(), Some(".f1"));
+    assert_eq!(
+        f1.text_edit,
+        Some(CompletionItemTextEdit::TextEdit(TextEdit {
+            range: Range::new(Position::new(8, 1), Position::new(8, 2)),
+            new_text: r#"["f1"]"#.to_owned(),
+        }))
+    );
+    assert_eq!(subscript_rewrite_labels(code), vec!["f1", "f2"]);
+    for method in ["get", "keys", "items"] {
+        assert!(
+            completions
+                .iter()
+                .any(|item| item.label == method && item.kind == Some(CompletionItemKind::Method)),
+            "missing dict method `{method}`"
+        );
+    }
+}
+
+#[test]
+fn typed_dict_attribute_completion_replaces_typed_prefix() {
+    let code = r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    field: int
+
+a: A
+a.fi
+#   ^
+"#;
+    let completions = completions_at_cursor(code);
+    let field = completions
+        .iter()
+        .find(|item| item.label == "field")
+        .expect("missing completion for TypedDict key `field`");
+    assert_eq!(field.filter_text.as_deref(), Some(".field"));
+    assert_eq!(
+        field.text_edit,
+        Some(CompletionItemTextEdit::TextEdit(TextEdit {
+            range: Range::new(Position::new(7, 1), Position::new(7, 4)),
+            new_text: r#"["field"]"#.to_owned(),
+        }))
+    );
+}
+
+#[test]
+fn typed_dict_attribute_completion_includes_inherited_and_qualified_keys() {
+    let code = r#"
+from typing_extensions import NotRequired, ReadOnly, TypedDict
+
+class Base(TypedDict):
+    base: int
+
+class Child(Base):
+    child: str
+    optional: NotRequired[int]
+    frozen: ReadOnly[bytes]
+
+c: Child
+c.
+# ^
+"#;
+    assert_eq!(
+        subscript_rewrite_labels(code),
+        vec!["base", "child", "frozen", "optional"]
+    );
+}
+
+#[test]
+fn typed_dict_attribute_completion_quotes_non_identifier_keys() {
+    let code = r#"
+from typing import TypedDict
+
+Weird = TypedDict("Weird", {"two words": int, 'say "hi"': str})
+
+w: Weird
+w.
+# ^
+"#;
+    let new_texts: Vec<_> = completions_at_cursor(code)
+        .into_iter()
+        .filter_map(|item| match item.text_edit {
+            Some(CompletionItemTextEdit::TextEdit(edit)) => Some(edit.new_text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(new_texts, vec![r#"["say \"hi\""]"#, r#"["two words"]"#]);
+}
+
+#[test]
+fn typed_dict_attribute_completion_skips_non_typed_dict_bases() {
+    let code = r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    f1: int
+
+class C:
+    f1: int
+
+c = C()
+c.
+# ^
+A.
+# ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    for position in extract_cursors_for_test(code) {
+        let completions = state.transaction().completion(
+            &handles["main"],
+            position,
+            ImportFormat::Absolute,
+            true,
+            None,
+        );
+        assert!(!completions.is_empty());
+        assert!(
+            completions.iter().all(|item| item.text_edit.is_none()),
+            "{completions:?}"
+        );
+    }
+}
+
+#[test]
+fn typed_dict_attribute_completion_keeps_parentheses_around_the_base() {
+    let code = r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    field: int
+
+a: A
+(a).fi
+#     ^
+"#;
+    let completions = completions_at_cursor(code);
+    let field = completions
+        .iter()
+        .find(|item| item.label == "field")
+        .expect("missing completion for TypedDict key `field`");
+    assert_eq!(field.filter_text.as_deref(), Some(".field"));
+    assert_eq!(
+        field.text_edit,
+        Some(CompletionItemTextEdit::TextEdit(TextEdit {
+            range: Range::new(Position::new(7, 3), Position::new(7, 6)),
+            new_text: r#"["field"]"#.to_owned(),
+        }))
+    );
+}
+
+#[test]
+fn typed_dict_attribute_completion_avoids_enclosing_f_string_quotes() {
+    let code = r#"
+from typing import TypedDict
+
+Keys = TypedDict("Keys", {"field": int, "fi'eld": int, 'fi"eld': int})
+
+k: Keys
+f"{k.fi}"
+#      ^
+f'{k.fi}'
+#      ^
+f"{f'{k.fi}'}"
+#         ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let new_texts: Vec<Vec<String>> = extract_cursors_for_test(code)
+        .into_iter()
+        .map(|position| {
+            state
+                .transaction()
+                .completion(
+                    &handles["main"],
+                    position,
+                    ImportFormat::Absolute,
+                    true,
+                    None,
+                )
+                .into_iter()
+                .filter_map(|item| match item.text_edit {
+                    Some(CompletionItemTextEdit::TextEdit(edit)) => Some(edit.new_text),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        new_texts,
+        vec![vec!["['field']"], vec![r#"["field"]"#], Vec::<&str>::new()]
+    );
+}
+
+#[test]
+fn typed_dict_attribute_completion_skips_value_patterns() {
+    let code = r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    field: int
+
+a: A
+match 0:
+    case a.fi:
+#            ^
+        pass
+"#;
+    assert!(subscript_rewrite_labels(code).is_empty());
 }
 
 #[test]
@@ -3236,6 +3905,134 @@ def f(a: A | list[A] | Box):
         for name in ["AA", "BB"] {
             let item = completions.iter().find(|item| item.label == name).unwrap();
             assert_eq!(item.sort_text.as_deref(), Some("0"), "case {current}");
+        }
+    }
+}
+
+#[test]
+fn completion_match_class_keyword_dataclass() {
+    let code = r#"
+from dataclasses import dataclass
+
+@dataclass
+class A:
+    a: int
+    b: int
+
+x = object()
+match x:
+    case A(  ): ...
+#           ^
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let handle = handles.get("main").unwrap();
+    let position = extract_cursors_for_test(code)[0];
+    let txn = state.transaction();
+    let completions = txn.completion(handle, position, ImportFormat::Absolute, true, None);
+    let completion_labels: Vec<_> = completions.iter().map(|c| c.label.as_str()).collect();
+
+    for expected in ["a=", "b="] {
+        assert!(
+            completion_labels.contains(&expected),
+            "missing {expected} in completions: {:?}",
+            completion_labels
+        );
+    }
+}
+
+#[test]
+fn completion_match_class_argument_positions() {
+    for (pattern, expected, replacement) in [
+        ("A( | )", vec!["alpha=", "beta=", "gamma="], "A( alpha= )"),
+        ("A(al|)", vec!["alpha="], "A(alpha=)"),
+        ("A(be|, alpha=1)", vec!["beta="], "A(beta=, alpha=1)"),
+        ("A(alpha=1, be|)", vec!["beta="], "A(alpha=1, beta=)"),
+        (
+            "A(alpha=1, | )",
+            vec!["beta=", "gamma="],
+            "A(alpha=1, beta= )",
+        ),
+        ("A(1, | )", vec!["beta=", "gamma="], "A(1, beta= )"),
+        ("A(al|, 2)", vec!["alpha="], "A(alpha=, 2)"),
+        ("A(1, al|pha=2)", vec![], ""),
+        ("A(al|=1, beta=2)", vec!["alpha="], "A(alpha=1, beta=2)"),
+        ("A(al|pha=1, beta=2)", vec!["alpha="], "A(alpha=1, beta=2)"),
+        ("A(alpha| = 1)", vec!["alpha="], "A(alpha = 1)"),
+        ("A(beta|=2, alpha=1)", vec!["beta="], "A(beta=2, alpha=1)"),
+        ("C(1, | )", vec!["alpha=", "gamma="], "C(1, alpha= )"),
+        ("C(1, 2, | )", vec!["gamma="], "C(1, 2, gamma= )"),
+        ("A(alpha= | )", vec![], ""),
+        ("A(alpha=[ | ])", vec![], ""),
+        ("A(alpha={ | })", vec![], ""),
+        ("A(alpha=\" | \")", vec![], ""),
+        ("A(alpha=cap|)", vec![], ""),
+        ("A(alpha=( | ))", vec![], ""),
+        ("A(alpha=[cap|])", vec![], ""),
+        ("A([cap|])", vec![], ""),
+        ("A(alpha={\"key\": cap|})", vec![], ""),
+        ("A(_ as cap|)", vec![], ""),
+        ("A(alpha=B( | ))", vec!["inner="], "A(alpha=B( inner= ))"),
+        ("A(alpha=B(inn|))", vec!["inner="], "A(alpha=B(inner=))"),
+    ] {
+        let code = format!(
+            r#"
+from dataclasses import dataclass
+
+@dataclass
+class A:
+    alpha: object
+    beta: int
+    gamma: int
+
+@dataclass
+class B:
+    inner: int
+
+class Base:
+    __match_args__ = ("beta", "alpha")
+    beta: int
+
+class C(Base):
+    alpha: int
+    gamma: int
+
+match object():
+    case {pattern}: ...
+"#
+        );
+        let position = TextSize::try_from(code.find('|').unwrap()).unwrap();
+        let code = code.replacen('|', "", 1);
+        let (handles, state) = mk_multi_file_state(&[("main", &code)], Require::Exports, false);
+        let handle = &handles["main"];
+        let txn = state.transaction();
+        let completions = txn.completion(handle, position, ImportFormat::Absolute, true, None);
+        let mut labels: Vec<_> = completions
+            .iter()
+            .filter(|item| ["alpha=", "beta=", "gamma=", "inner="].contains(&item.label.as_str()))
+            .map(|item| item.label.as_str())
+            .collect();
+        labels.sort();
+        assert_eq!(labels, expected, "pattern: {pattern}");
+        if let Some(label) = expected.first() {
+            let item = completions
+                .iter()
+                .find(|item| item.label == *label)
+                .unwrap();
+            let Some(CompletionItemTextEdit::TextEdit(edit)) = &item.text_edit else {
+                panic!("Class argument completion must have a replacement edit: {pattern}");
+            };
+            let module = txn.get_module_info(handle).unwrap();
+            let range = module.from_lsp_range(edit.range, None);
+            let mut updated = code.clone();
+            updated.replace_range(
+                range.start().to_usize()..range.end().to_usize(),
+                &edit.new_text,
+            );
+            assert_eq!(
+                updated,
+                code.replace(&pattern.replace('|', ""), replacement),
+                "pattern: {pattern}"
+            );
         }
     }
 }
@@ -3890,9 +4687,9 @@ Completion Results:
 
 - (Variable) LiteralString: from typing import LiteralString
 
-- (Variable) AnyOrLiteralStr: from _typeshed import AnyOrLiteralStr
+- (TypeParameter) AnyOrLiteralStr: from _typeshed import AnyOrLiteralStr
 
-- (Variable) StrOrLiteralStr: from _typeshed import StrOrLiteralStr
+- (TypeParameter) StrOrLiteralStr: from _typeshed import StrOrLiteralStr
 "#
         .trim(),
         report.trim(),
@@ -4194,6 +4991,58 @@ T = Iterable
 }
 
 #[test]
+fn autoimport_dunder_all_reexport_suggests_public_package() {
+    let code = "FixtureReq\n#         ^\n";
+    for dunder_all in [
+        "__all__ = ['FixtureRequest']",
+        "__all__ = []\n__all__.append('FixtureRequest')",
+        "__all__ = ['FixtureRequest']\nfor name in []:\n    __all__.append(name)",
+    ] {
+        let mut env = TestEnv::new().with_default_require_level(Require::Exports);
+        env.add("main", code);
+        env.add_with_path(
+            "pytest",
+            "pytest/__init__.py",
+            &format!("from _pytest.fixtures import FixtureRequest\n{dunder_all}\n"),
+        );
+        env.add_with_path(
+            "_pytest.fixtures",
+            "_pytest/fixtures.py",
+            "class FixtureRequest: pass\n",
+        );
+        env.add("consumer", "from _pytest.fixtures import FixtureRequest\n");
+        env.add(
+            "excluded",
+            "from _pytest.fixtures import FixtureRequest\n__all__ = []\n",
+        );
+        let (state, handle_for) = env.to_state();
+        let handle = handle_for("main");
+        let position = extract_cursors_for_test(code)[0];
+        let completions =
+            state
+                .transaction()
+                .completion(&handle, position, ImportFormat::Absolute, true, None);
+        let imports = completions
+            .iter()
+            .filter(|item| item.label == "FixtureRequest")
+            .map(|item| {
+                let edits = item.additional_text_edits.as_ref().unwrap();
+                assert_eq!(edits.len(), 1);
+                edits[0].new_text.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            imports,
+            [
+                "from pytest import FixtureRequest\n",
+                "from _pytest.fixtures import FixtureRequest\n",
+            ],
+            "{dunder_all}",
+        );
+    }
+}
+
+#[test]
 fn autoimport_explicit_reexport_suggests_reexport_path() {
     let code = r#"
 T = Thing
@@ -4298,6 +5147,51 @@ Completion Results:
 # a.b.py
 
 # a.b.c.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// https://github.com/pyrefly-org/pyrefly/issues/5223
+#[test]
+fn autoimport_skips_module_name_with_non_identifier() {
+    let code = r#"
+T = Migration
+#           ^
+x = initial
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[
+            ("main", code),
+            ("pkg.migrations.0001_initial", "class Migration: ...\n"),
+            ("pkg.models", "class Migration: ...\n"),
+            ("pkg.initial_data", ""),
+        ],
+        get_test_report(Default::default(), ImportFormat::Absolute),
+    );
+    assert_eq!(
+        r#"
+# main.py
+2 | T = Migration
+                ^
+Completion Results:
+- (Class) Migration: from pkg.models import Migration
+
+
+4 | x = initial
+              ^
+Completion Results:
+- (Module) pkg.initial_data: import pkg.initial_data
+
+
+
+# pkg.migrations.0001_initial.py
+
+# pkg.models.py
+
+# pkg.initial_data.py
 "#
         .trim(),
         report.trim(),
@@ -4550,34 +5444,35 @@ Completion Results:
 - (Keyword) with
 - (Keyword) yield
 - (Class) zip
-- (Variable) _AddableT1
-- (Variable) _AddableT2
-- (Variable) _AwaitableT
-- (Variable) _AwaitableT_co
-- (Variable) _BaseExceptionT
-- (Variable) _BaseExceptionT_co
+- (TypeParameter) _AddableT1
+- (TypeParameter) _AddableT2
+- (TypeParameter) _AwaitableT
+- (TypeParameter) _AwaitableT_co
+- (TypeParameter) _BaseExceptionT
+- (TypeParameter) _BaseExceptionT_co
 - (Variable) _ClassInfo
-- (Variable) _E_contra
-- (Variable) _ExceptionT
-- (Variable) _ExceptionT_co
+- (TypeParameter) _E_contra
+- (TypeParameter) _ExceptionT
+- (TypeParameter) _ExceptionT_co
 - (Class) _FormatMapMapping
 - (Class) _GetItemIterable
-- (Variable) _I
+- (TypeParameter) _I
 - (Variable) _IntegerFormats
-- (Variable) _KT
+- (TypeParameter) _KT
 - (Variable) _LiteralInteger
-- (Variable) _M_contra
+- (TypeParameter) _M_contra
 - (Variable) _NegativeInteger
 - (Variable) _Opener
-- (Variable) _P
+- (TypeParameter) _P
 - (Variable) _PositiveInteger
-- (Variable) _R_co
-- (Variable) _S
-- (Variable) _StartT_co
-- (Variable) _StepT_co
-- (Variable) _StopT_co
-- (Variable) _SupportsAnextT_co
-- (Variable) _SupportsNextT_co
+- (TypeParameter) _R
+- (TypeParameter) _R_co
+- (TypeParameter) _S
+- (TypeParameter) _StartT_co
+- (TypeParameter) _StepT_co
+- (TypeParameter) _StopT_co
+- (TypeParameter) _SupportsAnextT_co
+- (TypeParameter) _SupportsNextT_co
 - (Class) _SupportsPow2
 - (Class) _SupportsPow3
 - (Class) _SupportsPow3NoneOnly
@@ -4585,20 +5480,22 @@ Completion Results:
 - (Class) _SupportsRound1
 - (Class) _SupportsRound2
 - (Variable) _SupportsSomeKindOfPow
-- (Variable) _SupportsSumNoDefaultT
+- (TypeParameter) _SupportsSumNoDefaultT
 - (Class) _SupportsSumWithNoDefaultGiven
 - (Class) _SupportsSynchronousAnext
 - (Class) _SupportsWriteAndFlush
-- (Variable) _T
-- (Variable) _T1
-- (Variable) _T2
-- (Variable) _T3
-- (Variable) _T4
-- (Variable) _T5
-- (Variable) _T_co
-- (Variable) _T_contra
+- (TypeParameter) _T
+- (TypeParameter) _T1
+- (TypeParameter) _T2
+- (TypeParameter) _T3
+- (TypeParameter) _T4
+- (TypeParameter) _T5
+- (TypeParameter) _T_co
+- (TypeParameter) _T_contra
 - (Class) _TranslateTable
-- (Variable) _VT
+- (Variable) _TypeNamespace
+- (TypeParameter) _VT
+- (TypeParameter) _VT_co
 - (Constant) __annotations__
 - (Function) __build_class__
 - (Constant) __builtins__
@@ -4744,6 +5641,67 @@ F
 Completion Results:
 - (Class) Foo: type[Foo]
 This is a Foo class with useful functionality.
+
+
+# lib.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn completion_with_annotated_doc_parameter_documentation() {
+    let lib = r#"
+from typing import Annotated
+
+class Doc:
+    def __init__(self, documentation: str, /) -> None: ...
+
+class App:
+    """The application."""
+    def __init__(self, title: Annotated[str, Doc("The title of the app.")]) -> None: ...
+    def route(self, path: Annotated[str, Doc("The URL path.")]) -> None: ...
+"#;
+    let main = r#"
+from lib import App
+A
+#^
+App("x").ro
+#          ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(
+        &[("main", main), ("lib", lib)],
+        get_default_test_report(),
+    );
+    assert_eq!(
+        r#"
+# main.py
+3 | A
+     ^
+Completion Results:
+- (Class) App: type[App]
+The application.
+
+---
+**Parameter `title`**
+The title of the app.
+
+5 | App("x").ro
+               ^
+Completion Results:
+- (Method) route: def route(
+    self: App,
+    path: str
+) -> None: ...
+**Parameter `path`**
+The URL path.
+- (Method) __init__: def __init__(
+    self: App,
+    title: str
+) -> None: ...
+**Parameter `title`**
+The title of the app.
 
 
 # lib.py
@@ -4962,7 +5920,7 @@ This has documentation.
     );
 }
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1257.
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1257.
 // Completion takes its base type from the type trace, and hover rendering of a bound method
 // shows the `self` parameter that ordinary display strips. Both the detail string and the
 // property's type therefore expose whatever the trace holds, so this pins that no solver
@@ -5197,7 +6155,7 @@ needs_base(val)
 #[test]
 fn bound_method_completions_include_descriptor_attributes() {
     // Make sure completions work for bound methods from custom descriptors.
-    // See: https://github.com/facebook/pyrefly/issues/821
+    // See: https://github.com/pyrefly-org/pyrefly/issues/821
     let code = r#"
 from __future__ import annotations
 from typing import Callable

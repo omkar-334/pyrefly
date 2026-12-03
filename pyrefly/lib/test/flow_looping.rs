@@ -5,7 +5,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use ruff_text_size::TextSize;
+
+use crate::binding::binding::Binding;
+use crate::binding::binding::Key;
+use crate::state::require::Require;
 use crate::test::util::TestEnv;
+use crate::test::util::mk_multi_file_state;
 use crate::testcase;
 
 testcase!(
@@ -103,7 +109,7 @@ assert_type(z, int | str)
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/683
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/683
 testcase!(
     test_loop_with_sized_in_inner_iteration,
     r#"
@@ -114,7 +120,7 @@ def f(xs: list[list]):
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/812
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/812
 testcase!(
     test_loop_with_set_and_len,
     r#"
@@ -153,7 +159,7 @@ def f(condition) -> None:
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1701
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1701
 testcase!(
     test_while_condition_is_in_loop,
     r#"
@@ -492,6 +498,26 @@ def literal() -> int:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5566
+testcase!(
+    test_possibly_unbound_after_loop_with_conditional_break,
+    r#"
+def f(xs: list[int]) -> int:
+    for x in xs:
+        y = x
+        if y == 0:
+            break
+    return y  # E: `y` may be uninitialized
+
+def g(xs: list[int]) -> int:
+    for x in [1, 2, 3]:
+        y = x
+        if y == 0:
+            break
+    return y
+"#,
+);
+
 testcase!(
     test_for_with_reassign,
     r#"
@@ -673,7 +699,7 @@ assert_type(f(True, True, True, True), int)
 testcase!(
     test_loop_defaulting,
     r#"
-# From https://github.com/facebook/pyrefly/issues/104
+# From https://github.com/pyrefly-org/pyrefly/issues/104
 from typing import assert_type
 class Foo:
     pass
@@ -690,7 +716,7 @@ def test(b: bool, x: Foo) -> None:
 testcase!(
     test_loop_enumerate,
     r#"
-# From https://github.com/facebook/pyrefly/issues/267
+# From https://github.com/pyrefly-org/pyrefly/issues/267
 def foo() -> list[int]:
     results: list[int] = [1, 2, 3]
     for i, x in enumerate(results):
@@ -749,7 +775,7 @@ else:
 "#,
 );
 
-// Test for https://github.com/facebook/pyrefly/issues/726
+// Test for https://github.com/pyrefly-org/pyrefly/issues/726
 testcase!(
     test_reassign_literal_str_to_str_in_loop,
     r#"
@@ -761,7 +787,7 @@ for x in ['home', 'other']:
     "#,
 );
 
-// Test for https://github.com/facebook/pyrefly/issues/747
+// Test for https://github.com/pyrefly-org/pyrefly/issues/747
 testcase!(
     test_benign_reassign_and_narrow_in_loop,
     r#"
@@ -795,7 +821,7 @@ while condition():
 "#,
 );
 
-// Test for https://github.com/facebook/pyrefly/issues/1505
+// Test for https://github.com/pyrefly-org/pyrefly/issues/1505
 testcase!(
     test_dict_get_self_assignment,
     r#"
@@ -806,7 +832,7 @@ for i in range(10):
     "#,
 );
 
-// Test for https://github.com/facebook/pyrefly/issues/1453
+// Test for https://github.com/pyrefly-org/pyrefly/issues/1453
 testcase!(
     test_against_regression_on_1453,
     r#"
@@ -823,7 +849,7 @@ def remove_common(x: int, g: int) -> int:
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1565
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1565
 testcase!(
     test_nested_while_int_assignment,
     r#"
@@ -989,7 +1015,7 @@ def foo(cond: bool):
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/714
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/714
 testcase!(
     test_loop_variable_type_with_cross_branch_reassignment,
     r#"
@@ -1011,7 +1037,7 @@ for part in ['a', 'b', 'c', 'd']:
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1561
+// https://github.com/pyrefly-org/pyrefly/issues/1561
 testcase!(
     test_divmod_loop_inference,
     r#"
@@ -1074,5 +1100,162 @@ def f() -> int:
         while True:
             raise ValueError()
     return 1
+"#,
+);
+
+// The loop-head phis of nested loops must not forward to each other.
+testcase!(
+    test_nested_loops_assigning_in_branch_terminate,
+    r#"
+def foo(bar: list[int]) -> int:
+    for x in bar:
+        for y in (x,):
+            if y:
+                z = y
+        return z  # E: `z` may be uninitialized
+    return 0
+"#,
+);
+
+testcase!(
+    test_walrus_in_and_in_loop_is_assigned_in_body,
+    r#"
+from typing import assert_type
+
+class Foo:
+    bar: str
+
+class Baz:
+    meta: Foo | None
+
+def f(xs: list[Baz], k: int) -> str | None:
+    for c in xs:
+        if k == 1 and (m := c.meta) is not None:
+            assert_type(m.bar, str)
+            return m.bar
+    return None
+"#,
+);
+
+/// The loop-head phis a module's bindings have, as `name: binding kind`, in source order.
+fn loop_head_phis(code: &str) -> Vec<String> {
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, true);
+    let answers = state
+        .transaction()
+        .get_answers(handles.get("main").unwrap())
+        .unwrap();
+    let bindings = answers.bindings();
+    let mut phis: Vec<(TextSize, String)> = bindings
+        .keys::<Key>()
+        .filter_map(|idx| match (bindings.idx_to_key(idx), bindings.get(idx)) {
+            (Key::Phi(phi), binding) => {
+                let kind = match binding {
+                    Binding::LoopPhi(..) => "loop phi",
+                    Binding::Forward(..) => "forward",
+                    Binding::Phi(..) => "phi",
+                    _ => "other",
+                };
+                Some((
+                    phi.1.start(),
+                    format!(
+                        "{}@{}: {kind}",
+                        phi.0,
+                        bindings.module().display_pos(phi.1.start())
+                    ),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    phis.sort();
+    phis.into_iter().map(|(_, phi)| phi).collect()
+}
+
+#[test]
+fn test_loop_head_phis_only_for_names_the_loop_uses() {
+    // `unused` is neither read nor changed in the loop, so it gets no phi; `read` is read but not
+    // changed, so its phi forwards to its value before the loop; `changed` gets a loop phi.
+    let phis = loop_head_phis(
+        r#"
+def f(xs: list[int]) -> None:
+    unused = 0
+    read = 0
+    changed = 0
+    for x in xs:
+        changed = read + x
+"#,
+    );
+    assert_eq!(phis, vec!["changed@6:5: loop phi", "read@6:5: forward"]);
+}
+
+#[test]
+fn test_loop_mentions_cover_nested_scopes() {
+    // A name read only inside a function, a lambda, a comprehension or a nested loop in the loop's
+    // body is still one the loop mentions, so it gets its phi key when the loop starts.
+    let phis = loop_head_phis(
+        r#"
+def f(xs: list[int]) -> None:
+    in_def = 0
+    in_lambda = 0
+    in_comprehension = 0
+    in_nested_loop = 0
+    for x in xs:
+        def g() -> int:
+            return in_def
+        h = lambda: in_lambda
+        ys = [in_comprehension for _ in xs]
+        for y in xs:
+            print(in_nested_loop)
+"#,
+    );
+    assert_eq!(
+        phis,
+        vec![
+            "in_comprehension@7:5: forward",
+            "in_def@7:5: forward",
+            "in_lambda@7:5: forward",
+            "in_nested_loop@7:5: forward",
+            "xs@7:5: forward",
+            "in_nested_loop@12:9: forward",
+        ]
+    );
+}
+
+// A `break` leaves a name the loop does not mention with its value entering the loop, and a narrow
+// made before the loop still holds after it.
+testcase!(
+    test_break_keeps_names_the_loop_does_not_mention,
+    r#"
+from typing import assert_type
+
+def f(xs: list[int], c: bool, maybe: int | None) -> None:
+    plain = len(xs)
+    if maybe is not None:
+        for x in xs:
+            if c:
+                break
+        assert_type(plain, int)
+        assert_type(maybe, int)
+"#,
+);
+
+// A `return` or `raise` that leaves a loop inside a `try` statement runs the `finally` body after
+// the loop, with the values of names the loop does not mention.
+testcase!(
+    test_finally_after_leaving_loop_keeps_names_the_loop_does_not_mention,
+    r#"
+from typing import assert_type
+
+def f(xs: list[int], c: bool) -> int:
+    plain = len(xs)
+    try:
+        for x in xs:
+            if c:
+                return x
+            if x:
+                raise ValueError()
+    finally:
+        assert_type(plain, int)
+    return 0
 "#,
 );

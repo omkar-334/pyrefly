@@ -21,6 +21,7 @@ use pyrefly_types::callable::Param;
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
 use pyrefly_types::facet::FacetKind;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::type_info::TypeInfo;
 use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::Type;
@@ -50,6 +51,7 @@ use crate::report::cinderx::types::LocatedType;
 use crate::report::cinderx::types::TypeTable;
 use crate::report::cinderx::types::TypeTableEntry;
 use crate::state::state::Transaction;
+use crate::state::state::TransactionTypeEnv;
 
 /// Collected per-module type data for the CinderX report.
 pub(crate) struct ModuleTypeData {
@@ -77,6 +79,7 @@ pub(crate) fn collect_module_types(
     let ast = transaction.get_ast(handle)?;
     let module_info = transaction.get_module_info(handle)?;
     let answers = transaction.get_answers(handle)?;
+    let type_env = transaction.type_env(handle);
 
     let mut contextual_types = build_contextual_types(&ast, &answers, transaction, handle);
     collect_call_contextual_types(&ast, &answers, &mut contextual_types);
@@ -85,6 +88,7 @@ pub(crate) fn collect_module_types(
         module_info: &module_info,
         answers: &answers,
         transaction,
+        type_env: &type_env,
         handle,
         contextual_types: &contextual_types,
         table: TypeTable::new(),
@@ -107,24 +111,33 @@ pub(crate) fn collect_module_types(
     })
 }
 
-/// Known CinderX primitive type names from `__static__`.
+/// Known CinderX primitive types from `__static__`.
 ///
 /// These are simple subclasses of `int` or `float` that map to C-level
 /// primitives in the CinderX compiler. Other classes exported by the
 /// `__static__` module (e.g. `chkdict`, `StaticGeneric`, `Array`) are
 /// not primitives and should not receive contextual typing.
-const STATIC_PRIMITIVE_NAMES: &[&str] = &[
-    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "cbool", "char",
-    "double", "single",
+const STATIC_PRIMITIVES: &[KnownClass] = &[
+    KnownClass::StaticInt8,
+    KnownClass::StaticInt16,
+    KnownClass::StaticInt32,
+    KnownClass::StaticInt64,
+    KnownClass::StaticUint8,
+    KnownClass::StaticUint16,
+    KnownClass::StaticUint32,
+    KnownClass::StaticUint64,
+    KnownClass::StaticCbool,
+    KnownClass::StaticChar,
+    KnownClass::StaticDouble,
+    KnownClass::StaticSingle,
 ];
 
 /// Check whether a type is a `__static__` primitive (CinderX C-level type).
 fn is_static_primitive(ty: &Type) -> bool {
     match ty {
-        Type::ClassType(ct) => {
-            ct.class_object().module_name().as_str() == "__static__"
-                && STATIC_PRIMITIVE_NAMES.contains(&ct.class_object().name().as_str())
-        }
+        Type::ClassType(ct) => ct
+            .known()
+            .is_some_and(|known| STATIC_PRIMITIVES.contains(&known)),
         _ => false,
     }
 }
@@ -134,7 +147,9 @@ fn is_static_primitive(ty: &Type) -> bool {
 /// Given an `ExprAttribute` (e.g. `self.x`), looks up the type of the base
 /// expression from the trace, extracts the class, and resolves the attribute
 /// via `KeyClassField`. Returns `None` if any step fails (e.g. the base is
-/// not a class instance, or the attribute is not a known class field).
+/// not a class instance, or the attribute is not a known class field). The
+/// class's module is looked up as `handle`'s module imports it, which can be
+/// a copy checked in that module's Python environment.
 fn lookup_attr_type(
     attr: &ExprAttribute,
     answers: &Answers,
@@ -146,11 +161,8 @@ fn lookup_attr_type(
         Type::ClassType(ct) | Type::SelfType(ct) => ct.class_object(),
         _ => return None,
     };
-    let class_handle = Handle::new(
-        class.module_name(),
-        class.module_path().dupe(),
-        handle.sys_info().dupe(),
-    );
+    let class_handle =
+        transaction.imported_handle(handle, class.module_name(), class.module_path().dupe());
     let class_answers = transaction.get_answers(&class_handle)?;
     let class_bindings = class_answers.bindings();
     let key = KeyClassField(class.index(), attr.attr.id.clone());
@@ -426,6 +438,7 @@ struct ExpressionCollector<'a> {
     module_info: &'a ModuleInfo,
     answers: &'a Answers,
     transaction: &'a Transaction<'a>,
+    type_env: &'a TransactionTypeEnv<'a>,
     handle: &'a Handle,
     contextual_types: &'a HashMap<TextRange, Type>,
     table: TypeTable,
@@ -483,8 +496,12 @@ impl<'a> ExpressionCollector<'a> {
                 .module_info
                 .lined_buffer()
                 .python_ast_range_for_expr(range, x, parent);
-            let type_index =
-                type_to_structured(&ty, &mut self.table, &mut self.pending_class_traits);
+            let type_index = type_to_structured(
+                self.type_env,
+                &ty,
+                &mut self.table,
+                &mut self.pending_class_traits,
+            );
 
             // Detect facet narrows on attribute/subscript chains (x.attr, x[0], etc.).
             // When any level in the chain has a facet narrow, re-resolve the full
@@ -546,6 +563,7 @@ impl<'a> ExpressionCollector<'a> {
                 match unnarrowed_ty {
                     Some(unnarrowed_ty) => {
                         let unnarrowed_idx = type_to_structured(
+                            self.type_env,
                             &unnarrowed_ty,
                             &mut self.table,
                             &mut self.pending_class_traits,
@@ -564,7 +582,12 @@ impl<'a> ExpressionCollector<'a> {
             // Check if this expression flows into a slot with a contextual type
             // (e.g. a literal assigned to a `__static__` primitive variable).
             let contextual_type = self.contextual_types.get(&x.range()).map(|ctx_ty| {
-                type_to_structured(ctx_ty, &mut self.table, &mut self.pending_class_traits)
+                type_to_structured(
+                    self.type_env,
+                    ctx_ty,
+                    &mut self.table,
+                    &mut self.pending_class_traits,
+                )
             });
 
             self.locations.push(LocatedType {

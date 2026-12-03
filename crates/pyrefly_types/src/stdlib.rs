@@ -41,7 +41,6 @@ const SPECIAL_FORM_NAMES: &[&str] = &[
 
 #[derive(Debug, Clone)]
 struct StdlibError {
-    bootstrapping: bool,
     name: &'static str,
 }
 
@@ -91,6 +90,8 @@ pub struct Stdlib {
     async_generator: StdlibResult<(Class, Arc<TParams>)>,
     awaitable: StdlibResult<(Class, Arc<TParams>)>,
     coroutine: StdlibResult<(Class, Arc<TParams>)>,
+    hashable: StdlibResult<ClassType>,
+    coroutine_type: StdlibResult<(Class, Arc<TParams>)>,
     type_var: StdlibResult<ClassType>,
     /// Defined in `typing_extensions` util 3.13, defined in `typing` since 3.10.
     /// After 3.13, `typing_extensions` reexports from `typing`.
@@ -166,17 +167,15 @@ impl Stdlib {
         let collections_abc = ModuleName::collections_abc();
         let string_templatelib = ModuleName::string_templatelib();
 
-        let lookup_generic =
-            |module: ModuleName, name: &'static str, args: usize| match lookup_class(
-                module,
-                &Name::new_static(name),
-            ) {
+        let lookup_generic = |module: ModuleName, name: &'static str, args: usize| {
+            match lookup_class(module, &Name::new_static(name)) {
                 Some((cls, Some(tparams))) if tparams.len() == args => Ok((cls, tparams)),
-                _ => Err(StdlibError {
-                    bootstrapping,
-                    name,
-                }),
-            };
+                _ if bootstrapping => Err(StdlibError { name }),
+                _ => panic!(
+                    "Stdlib class `{module}.{name}` is missing or does not have {args} type parameters"
+                ),
+            }
+        };
         let lookup_concrete = |module: ModuleName, name: &'static str| match lookup_class(
             module,
             &Name::new_static(name),
@@ -196,10 +195,8 @@ impl Stdlib {
                 });
                 Ok(ClassType::new(cls, targs))
             }
-            _ => Err(StdlibError {
-                bootstrapping,
-                name,
-            }),
+            _ if bootstrapping => Err(StdlibError { name }),
+            _ => panic!("Stdlib class `{module}.{name}` is missing or generic"),
         };
 
         let none_location = if version.at_least(3, 10) {
@@ -277,6 +274,8 @@ impl Stdlib {
             async_generator: lookup_generic(typing, "AsyncGenerator", 2),
             awaitable: lookup_generic(typing, "Awaitable", 1),
             coroutine: lookup_generic(typing, "Coroutine", 3),
+            hashable: lookup_concrete(typing, "Hashable"),
+            coroutine_type: lookup_generic(types, "CoroutineType", 3),
             type_var: lookup_concrete(typing, "TypeVar"),
             param_spec: lookup_concrete(standardised(3, 10), "ParamSpec"),
             param_spec_args: lookup_concrete(standardised(3, 10), "ParamSpecArgs"),
@@ -327,15 +326,7 @@ impl Stdlib {
         match x {
             Ok(x) => x,
             Err(err) => {
-                unreachable!(
-                    "Stdlib missing class `{}`{}",
-                    err.name,
-                    if err.bootstrapping {
-                        " (while bootstrapping)"
-                    } else {
-                        ""
-                    },
-                )
+                unreachable!("Stdlib missing class `{}` while bootstrapping", err.name)
             }
         }
     }
@@ -574,6 +565,10 @@ impl Stdlib {
         Self::apply(&self.generator, vec![yield_ty, send_ty, return_ty])
     }
 
+    pub fn generator_object(&self) -> &Class {
+        &Self::unwrap(&self.generator).0
+    }
+
     pub fn async_generator(&self, yield_ty: Type, send_ty: Type) -> ClassType {
         Self::apply(&self.async_generator, vec![yield_ty, send_ty])
     }
@@ -592,6 +587,19 @@ impl Stdlib {
 
     pub fn coroutine_object(&self) -> &Class {
         &Self::unwrap(&self.coroutine).0
+    }
+
+    pub fn hashable(&self) -> &ClassType {
+        Self::primitive(&self.hashable)
+    }
+
+    /// The runtime type of the object returned by calling an `async def` function.
+    pub fn coroutine_type(&self, yield_ty: Type, send_ty: Type, return_ty: Type) -> ClassType {
+        Self::apply(&self.coroutine_type, vec![yield_ty, send_ty, return_ty])
+    }
+
+    pub fn coroutine_type_object(&self) -> &Class {
+        &Self::unwrap(&self.coroutine_type).0
     }
 
     pub fn type_var(&self) -> &ClassType {
@@ -668,37 +676,16 @@ impl Stdlib {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use pyrefly_python::module_path::ModulePath;
-    use ruff_text_size::TextSize;
-
     use super::*;
-    use crate::class::ClassDefIndex;
-    use crate::class::PrecomputedTParams;
-
-    fn fake_class(module_name: ModuleName, name: &Name) -> Class {
-        let module = Module::new(
-            module_name,
-            ModulePath::filesystem(PathBuf::from("stdlib.pyi")),
-            Arc::new(String::new()),
-        );
-        Class::new(
-            ClassDefIndex(0),
-            Identifier::new(name.clone(), TextRange::empty(TextSize::new(0))),
-            NestingContext::toplevel(),
-            module,
-            PrecomputedTParams::NotGeneric,
-            false,
-            None,
-        )
-    }
+    use crate::test_type_env::TestTypeEnv;
 
     #[test]
     fn none_tparams_are_empty_for_stdlib_lookup() {
-        let stdlib = Stdlib::new(
+        let env = TestTypeEnv::new();
+        let stdlib = Stdlib::new_with_bootstrapping(
+            true,
             PythonVersion::default(),
-            &|module, name| Some((fake_class(module, name), None)),
+            &|module, name| Some((env.class(module.as_str(), name.as_str()), None)),
             &|_, _| None,
         );
 
@@ -709,6 +696,25 @@ mod tests {
         assert!(
             stdlib.list.is_err(),
             "A generic class should require its expected tparams"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Stdlib class `builtins.str` is missing or generic")]
+    fn normal_stdlib_fails_eagerly_when_a_class_is_missing() {
+        Stdlib::new(PythonVersion::default(), &|_, _| None, &|_, _| None);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Stdlib class `builtins.slice` is missing or does not have 3 type parameters"
+    )]
+    fn normal_stdlib_fails_eagerly_when_a_generic_is_invalid() {
+        let env = TestTypeEnv::new();
+        Stdlib::new(
+            PythonVersion::default(),
+            &|module, name| Some((env.class(module.as_str(), name.as_str()), None)),
+            &|_, _| None,
         );
     }
 }

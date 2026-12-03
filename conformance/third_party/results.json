@@ -1,9 +1,9 @@
 {
-  "total": 145,
-  "pass": 140,
-  "fail": 5,
-  "pass_rate": 0.97,
-  "differences": 23,
+  "total": 146,
+  "pass": 146,
+  "fail": 0,
+  "pass_rate": 1.0,
+  "differences": 0,
   "passing": [
     "aliases_explicit.py",
     "aliases_implicit.py",
@@ -13,6 +13,8 @@
     "aliases_typealiastype.py",
     "aliases_variance.py",
     "annotations_coroutines.py",
+    "annotations_forward_refs.py",
+    "annotations_future_import.py",
     "annotations_generators.py",
     "annotations_methods.py",
     "annotations_typeexpr.py",
@@ -72,6 +74,7 @@
     "generics_paramspec_components.py",
     "generics_paramspec_semantics.py",
     "generics_paramspec_specialization.py",
+    "generics_paramspec_variance.py",
     "generics_scoping.py",
     "generics_self_advanced.py",
     "generics_self_attributes.py",
@@ -90,6 +93,7 @@
     "generics_typevartuple_overloads.py",
     "generics_typevartuple_specialization.py",
     "generics_typevartuple_unpack.py",
+    "generics_typevartuple_variance.py",
     "generics_upper_bound.py",
     "generics_variance.py",
     "generics_variance_inference.py",
@@ -107,6 +111,7 @@
     "overloads_basic.py",
     "overloads_consistency.py",
     "overloads_definitions.py",
+    "overloads_definitions_stub.pyi",
     "overloads_evaluation.py",
     "protocols_class_objects.py",
     "protocols_definition.py",
@@ -118,6 +123,7 @@
     "protocols_runtime_checkable.py",
     "protocols_self.py",
     "protocols_subtyping.py",
+    "protocols_variance.py",
     "qualifiers_annotated.py",
     "qualifiers_final_annotation.py",
     "qualifiers_final_decorator.py",
@@ -146,12 +152,6 @@
     "typeddicts_usage.py",
     "typeforms_typeform.py"
   ],
-  "failing": {
-    "annotations_forward_refs.py": 2,
-    "annotations_future_import.py": 2,
-    "generics_paramspec_variance.py": 9,
-    "generics_typevartuple_variance.py": 9,
-    "protocols_variance.py": 1
-  },
+  "failing": {},
   "comment": "@generated"
 }

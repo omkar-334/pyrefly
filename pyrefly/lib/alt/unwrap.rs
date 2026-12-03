@@ -8,6 +8,7 @@
 use std::slice;
 
 use pyrefly_python::module_name::ModuleName;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::types::TArgs;
 use pyrefly_types::types::TParams;
 use ruff_python_ast::name::Name;
@@ -19,6 +20,7 @@ use crate::error::collector::ErrorCollector;
 use crate::types::callable::Param;
 use crate::types::callable::Required;
 use crate::types::class::ClassType;
+use crate::types::literal::Lit;
 use crate::types::tuple::Tuple;
 use crate::types::types::Type;
 use crate::types::types::Var;
@@ -63,6 +65,11 @@ impl<'a, 'b> HintRef<'a, 'b> {
 
     pub fn errors(&self) -> Option<&ErrorCollector> {
         self.1
+    }
+
+    /// Retains the hint members while directing diagnostics to another attempt.
+    pub fn with_errors<'c>(self, errors: Option<&'c ErrorCollector>) -> HintRef<'c, 'b> {
+        HintRef(self.0, errors)
     }
 
     pub fn filter_for_call(hint: Option<Self>, tparams: Option<&TParams>) -> Option<Self> {
@@ -130,7 +137,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match ty {
             Type::Any(style) => self.heap.mk_any(*style),
             Type::Never(style) => self.heap.mk_never_style(*style),
-            _ => self.solver().expand_unwrap(var),
+            _ => self.solver().expand_unwrap(var, self),
         }
     }
 
@@ -155,7 +162,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Extract key and value types for dictionary unpacking, including structural mappings.
     pub fn unwrap_mapping_for_unpacking(&self, ty: &Type) -> Option<(Type, Type)> {
-        self.unwrap_mapping(ty).or_else(|| {
+        let ordinary = self.unwrap_mapping(ty).or_else(|| {
             let key = self.fresh_var();
             let value = self.fresh_var();
             let Type::ClassDef(mapping_class) = self.try_get_from_export(
@@ -176,7 +183,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else {
                 None
             }
-        })
+        });
+        if let Some(pair) = ordinary {
+            return Some(pair);
+        }
+        // Some unions of mappings are not recognized by the extraction above. Unpack those as
+        // the union of each member's key and value types, instead of reporting a non-mapping.
+        let Type::Union(union) = ty else {
+            return None;
+        };
+        let mut keys = Vec::with_capacity(union.members.len());
+        let mut values = Vec::with_capacity(union.members.len());
+        for member in &union.members {
+            let (key, value) = self.unwrap_mapping_for_unpacking(member)?;
+            keys.push(key);
+            values.push(value);
+        }
+        Some((self.unions(keys), self.unions(values)))
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
@@ -227,12 +250,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // for pattern matching per PEP 634
         match ty {
             Type::ClassType(cls)
-                if cls.is_builtin("str")
-                    || cls.is_builtin("bytes")
-                    || cls.is_builtin("bytearray") =>
+                if cls.is(KnownClass::Str)
+                    || cls.is(KnownClass::Bytes)
+                    || cls.is(KnownClass::ByteArray) =>
             {
                 return false;
             }
+            Type::Literal(lit) if matches!(lit.value, Lit::Str(_) | Lit::Bytes(_)) => return false,
             Type::LiteralString(_) => return false,
             // Tuples are always sequences for pattern matching
             Type::Tuple(_) => return true,
@@ -427,7 +451,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .chain([&mut vararg_hint, &mut kwarg_hint, &mut return_hint])
             .flatten()
         {
-            self.solver().expand_with_bounds(ty);
+            self.solver().expand_with_bounds(ty, self);
         }
         self.solver().restore_vars(snapshot);
         (param_hints, vararg_hint, kwarg_hint, return_hint)

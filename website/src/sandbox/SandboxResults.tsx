@@ -43,6 +43,8 @@ interface SandboxResultsProps {
     goToDef: GoToDefFromError;
     errors?: ReadonlyArray<PyreflyErrorMessage> | null;
     internalError: string;
+    /** Why the sandbox fell back to the bundled pyrefly build, if it did. */
+    fallbackWarning: string;
     pythonOutput: string;
     pyodideStatus: PyodideStatus;
     activeTab: string;
@@ -91,15 +93,10 @@ function ErrorMessage({
         >
             {
                 // We intentionally add a leading space to HINT, INFO and WARN so they visually line up with ERROR
-                error.severity == 1 ? (
+                error.severity <= 2 ? (
                     <span {...stylex.props(styles.ErrorMessageInfo)}>
                         {' '}
-                        HINT{' '}
-                    </span>
-                ) : error.severity == 2 ? (
-                    <span {...stylex.props(styles.ErrorMessageInfo)}>
-                        {' '}
-                        INFO{' '}
+                        {error.severity == 1 ? 'HINT' : 'INFO'}{' '}
                     </span>
                 ) : error.severity == 4 ? (
                     <span {...stylex.props(styles.ErrorMessageWarning)}>
@@ -137,6 +134,7 @@ export default function SandboxResults({
     goToDef,
     errors,
     internalError,
+    fallbackWarning,
     pythonOutput,
     pyodideStatus,
     activeTab,
@@ -185,6 +183,9 @@ export default function SandboxResults({
                 {!loading && activeToolbarTab === 'errors' && (
                     <pre {...stylex.props(styles.resultBody)}>
                         <ul {...stylex.props(styles.errorsList)}>
+                            {fallbackWarning ? (
+                                <li>{fallbackWarning}</li>
+                            ) : null}
                             {hasTypecheckErrors ? (
                                 errors
                                     .filter((error) => error.severity > 1)

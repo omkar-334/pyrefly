@@ -33,9 +33,7 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::bindings::Bindings;
-use crate::state::ide::import_module_name;
-use crate::state::ide::prepare_import_insertion;
-use crate::state::import_tracker::ImportTracker;
+use crate::state::annotation_renderer::AnnotationRenderer;
 use crate::state::lsp::AllOffPartial;
 use crate::state::lsp::AnnotationKind;
 use crate::state::lsp::DefinitionMetadata;
@@ -45,7 +43,6 @@ use crate::state::lsp::ReferenceOptions;
 use crate::state::state::CancellableTransaction;
 use crate::state::state::Transaction;
 use crate::types::callable::Param;
-use crate::types::stdlib::Stdlib;
 use crate::types::types::Type;
 
 pub struct InlayHintData {
@@ -59,121 +56,6 @@ pub struct InlayHintData {
 pub struct InlayHintEdits {
     pub annotation: String,
     pub imports: Vec<(TextSize, String)>,
-}
-
-struct DirectImport {
-    handle: Handle,
-    heads: Vec<String>,
-}
-
-struct TypeHintRenderer<'a, 'state> {
-    transaction: &'a Transaction<'state>,
-    handle: &'a Handle,
-    tracker: ImportTracker,
-    ast: Arc<ModModule>,
-    stdlib: &'a Stdlib,
-    import_format: ImportFormat,
-}
-
-impl TypeHintRenderer<'_, '_> {
-    fn render(&self, prefix: &str, ty: &Type) -> InlayHintEdits {
-        let parts = ty.get_annotation_parts(Some(self.stdlib));
-
-        let mut direct = Vec::<DirectImport>::new();
-        for (module, head) in self
-            .tracker
-            .direct_import_candidates(&parts, self.handle.module())
-        {
-            let Some(module_handle) = self
-                .transaction
-                .import_handle(self.handle, module, None)
-                .finding()
-            else {
-                continue;
-            };
-            let name = Name::new(&head);
-            if !self
-                .transaction
-                .get_exports(&module_handle)
-                .contains_key(&name)
-                || self
-                    .transaction
-                    .builtin_module_for_name(self.handle, &name)
-                    .is_some()
-            {
-                continue;
-            }
-            match direct
-                .iter_mut()
-                .find(|import| import.handle.module() == module)
-            {
-                Some(import) => import.heads.push(head),
-                None => direct.push(DirectImport {
-                    handle: module_handle,
-                    heads: vec![head],
-                }),
-            }
-        }
-        direct.sort_by(|left, right| {
-            left.handle
-                .module()
-                .as_str()
-                .cmp(right.handle.module().as_str())
-        });
-        for import in &mut direct {
-            import.heads.sort();
-        }
-
-        let direct_imports = direct
-            .iter()
-            .flat_map(|import| {
-                import
-                    .heads
-                    .iter()
-                    .map(|head| (import.handle.module(), head.as_str()))
-            })
-            .collect::<Vec<_>>();
-        let (text, missing) =
-            self.tracker
-                .resolve_annotation(&parts, self.handle.module(), &direct_imports);
-
-        let mut missing = missing.into_iter().collect::<Vec<_>>();
-        missing.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-        // Inlay hints apply all imports as one edit, so every import must be a
-        // complete line at the same legal insertion point rather than a merge suffix.
-        let mut import_text = String::new();
-        for module in missing {
-            if self
-                .transaction
-                .import_handle(self.handle, module, None)
-                .finding()
-                .is_some()
-            {
-                import_text.push_str(&format!("import {module}\n"));
-            }
-        }
-        for import in direct {
-            let module = import_module_name(
-                self.transaction.config_finder(),
-                self.handle,
-                &import.handle,
-                self.import_format,
-            );
-            import_text.push_str(&format!(
-                "from {module} import {}\n",
-                import.heads.join(", ")
-            ));
-        }
-        let imports = if import_text.is_empty() {
-            Vec::new()
-        } else {
-            vec![prepare_import_insertion(self.ast.as_ref(), import_text)]
-        };
-        InlayHintEdits {
-            annotation: format!("{prefix}{text}"),
-            imports,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -237,6 +119,31 @@ impl<'a> Transaction<'a> {
         inlay_hint_config: InlayHintConfig,
         import_format: ImportFormat,
     ) -> Option<Vec<InlayHintData>> {
+        self.inlay_hints_impl(handle, inlay_hint_config, import_format, None)
+    }
+
+    /// Inlay hints whose annotated declaration overlaps `range`.
+    ///
+    /// Types outside `range` are not rendered. Code actions use this so a cursor
+    /// request does not format every hint in the file.
+    pub fn inlay_hints_in_range(
+        &self,
+        handle: &Handle,
+        inlay_hint_config: InlayHintConfig,
+        import_format: ImportFormat,
+        range: TextRange,
+    ) -> Option<Vec<InlayHintData>> {
+        self.inlay_hints_impl(handle, inlay_hint_config, import_format, Some(range))
+    }
+
+    fn inlay_hints_impl(
+        &self,
+        handle: &Handle,
+        inlay_hint_config: InlayHintConfig,
+        import_format: ImportFormat,
+        limit: Option<TextRange>,
+    ) -> Option<Vec<InlayHintData>> {
+        let type_env = self.type_env(handle);
         let is_interesting = |e: &Expr, ty: &Type, class_name: Option<&Name>| {
             !ty.is_any()
                 && match e {
@@ -264,11 +171,11 @@ impl<'a> Transaction<'a> {
                         // Exclude enum literals
                         match &**value {
                             Expr::Name(object) => {
-                                *object.id() != *lit_enum.class.name()
+                                *object.id() != *lit_enum.class.name(&type_env)
                                     || *attr.id() != *lit_enum.member
                             }
                             Expr::Attribute(ExprAttribute { attr: object, .. }) => {
-                                *object.id() != *lit_enum.class.name()
+                                *object.id() != *lit_enum.class.name(&type_env)
                                     || *attr.id() != *lit_enum.member
                             }
                             _ => true,
@@ -279,28 +186,21 @@ impl<'a> Transaction<'a> {
         };
         let answers = self.get_answers(handle)?;
         let bindings = answers.bindings();
-        let stdlib = self.get_stdlib(handle);
-        let renderer = self.get_ast(handle).map(|ast| TypeHintRenderer {
-            transaction: self,
-            handle,
-            tracker: ImportTracker::from_ast(
-                ast.as_ref(),
-                handle.module(),
-                handle.path().is_init(),
-                *handle.sys_info(),
-            ),
-            ast,
-            stdlib: &stdlib,
-            import_format,
-        });
+        let renderer = self
+            .get_ast(handle)
+            .map(|ast| AnnotationRenderer::new(self, handle, ast, import_format));
         let make_type_hint =
             |prefix: &str, position: TextSize, ty: &Type, insertable: bool| -> InlayHintData {
-                let type_parts = ty.get_types_with_locations(Some(&stdlib));
+                let type_parts = ty.get_types_with_locations(&type_env);
                 let label_parts = once((prefix.to_owned(), None)).chain(type_parts).collect();
                 let edits = if insertable {
-                    renderer
-                        .as_ref()
-                        .map(|renderer| renderer.render(prefix, ty))
+                    renderer.as_ref().and_then(|renderer| {
+                        let rendered = renderer.render(ty)?;
+                        Some(InlayHintEdits {
+                            annotation: format!("{prefix}{}", rendered.text),
+                            imports: renderer.import_lines(&rendered).into_iter().collect(),
+                        })
+                    })
                 } else {
                     None
                 };
@@ -310,40 +210,49 @@ impl<'a> Transaction<'a> {
                     edits,
                 }
             };
+        // `None` keeps every hint. An empty cursor includes the insertion point at
+        // the end of the declaration. A nonempty selection uses half-open overlap,
+        // so a declaration that only touches the selection's exclusive end is left out.
+        let in_selection = |target: TextRange| match limit {
+            None => true,
+            Some(selection) if selection.is_empty() => {
+                selection.start() >= target.start() && selection.start() <= target.end()
+            }
+            Some(selection) => selection.start() < target.end() && target.start() < selection.end(),
+        };
         let mut res = Vec::new();
         for idx in bindings.keys::<Key>() {
             match bindings.idx_to_key(idx) {
                 Key::ReturnType(id) if inlay_hint_config.function_return_types => {
-                    match bindings.get(bindings.key_to_idx(&Key::Definition(*id))) {
-                        Binding::Function { decorated_idx, .. } => {
-                            if matches!(&bindings.get(idx), Binding::ReturnType(ret) if !ret.kind.has_return_annotation())
-                                && let Some(mut ty) = answers.get_type_at(idx)
-                                && !ty.is_any()
+                    if let Binding::Function { decorated_idx, .. } =
+                        bindings.get(bindings.key_to_idx(&Key::Definition(*id)))
+                    {
+                        let fun = bindings.get(bindings.get(*decorated_idx).undecorated_idx);
+                        let is_async = fun.def.is_async;
+                        let position = fun.def.parameters.range.end();
+                        // The header runs from the name through the parameter list, so a
+                        // cursor in the body does not offer the return annotation.
+                        let header = TextRange::new(fun.def.name.range.start(), position);
+                        if in_selection(header)
+                            && matches!(&bindings.get(idx), Binding::ReturnType(ret) if !ret.kind.has_return_annotation())
+                            && let Some(mut ty) = answers.get_type_at(idx)
+                            && !ty.is_any()
+                        {
+                            if is_async
+                                && let Some(Some((_, _, return_ty))) =
+                                    self.ad_hoc_solve(handle, "inlay_hint_coroutine", |solver| {
+                                        solver.unwrap_coroutine(&ty)
+                                    })
                             {
-                                let fun =
-                                    bindings.get(bindings.get(*decorated_idx).undecorated_idx);
-                                if fun.def.is_async
-                                    && let Some(Some((_, _, return_ty))) = self.ad_hoc_solve(
-                                        handle,
-                                        "inlay_hint_coroutine",
-                                        |solver| solver.unwrap_coroutine(&ty),
-                                    )
-                                {
-                                    ty = return_ty;
-                                }
-                                res.push(make_type_hint(
-                                    " -> ",
-                                    fun.def.parameters.range.end(),
-                                    &ty,
-                                    true,
-                                ));
+                                ty = return_ty;
                             }
+                            res.push(make_type_hint(" -> ", position, &ty, true));
                         }
-                        _ => {}
                     }
                 }
                 key @ Key::Definition(_)
                     if inlay_hint_config.variable_types
+                        && in_selection(key.range())
                         && let Some(ty) = answers.get_type_at(idx) =>
                 {
                     let declaration_type = answers.get_class_field_type_at_definition(idx);
@@ -371,8 +280,18 @@ impl<'a> Transaction<'a> {
                         // receiver case, could mislead users into
                         // annotating with the RHS-derived type. The same
                         // applies to receiver-bearing unpacked rebinds.
-                        Binding::NameAssign(x) if !x.is_pinned() => (Some(&*x.expr), false),
-                        Binding::Expr(None, e) => (Some(&**e), false),
+                        Binding::NameAssign(x) if !x.is_pinned() => {
+                            // `global` and `nonlocal` names cannot take an annotated assignment.
+                            if x.is_mutable_capture {
+                                insertable = false;
+                            }
+                            (Some(&*x.expr), false)
+                        }
+                        Binding::Expr(None, e) => {
+                            // Expression-bound names, such as walrus targets, cannot be annotated inline.
+                            insertable = false;
+                            (Some(&**e), false)
+                        }
                         Binding::UnpackedValue(value)
                             if value.annotation.is_none() && value.receiver.is_none() =>
                         {
@@ -392,7 +311,7 @@ impl<'a> Transaction<'a> {
                     let class_name = if let Type::ClassType(cls) = &ty
                         && cls.targs().is_empty()
                     {
-                        Some(cls.name())
+                        Some(cls.name(&type_env))
                     } else {
                         None
                     };
@@ -423,6 +342,9 @@ impl<'a> Transaction<'a> {
         if inlay_hint_config.variable_types {
             for field_idx in bindings.keys::<KeyClassField>() {
                 let field = bindings.get(field_idx);
+                if !in_selection(field.range) {
+                    continue;
+                }
                 if let ClassFieldDefinition::DefinedInMethod {
                     values,
                     annotation: None,
@@ -455,7 +377,7 @@ impl<'a> Transaction<'a> {
                     let class_name = if let Type::ClassType(cls) = &ty
                         && cls.targs().is_empty()
                     {
-                        Some(cls.name())
+                        Some(cls.name(&type_env))
                     } else {
                         None
                     };
@@ -474,6 +396,7 @@ impl<'a> Transaction<'a> {
             res.extend(
                 self.add_inlay_hints_for_positional_function_args(handle)
                     .into_iter()
+                    .filter(|(pos, _)| in_selection(TextRange::empty(*pos)))
                     .map(|(pos, text)| InlayHintData {
                         position: pos,
                         label_parts: vec![(text.clone(), None)],
@@ -555,7 +478,7 @@ impl<'a> Transaction<'a> {
                         // If we have overload information, use the chosen overload
                         overloads
                             .get(chosen_idx.unwrap_or_default())
-                            .map(|c| Type::Callable(Box::new(c.clone())))
+                            .map(|c| Type::Callable(Box::new(c.callable.clone())))
                     } else {
                         // Otherwise, try to get the type of the callee directly
                         answers.get_type_trace(call.func.range())
@@ -735,7 +658,10 @@ impl<'a> Transaction<'a> {
                 *handle.sys_info(),
                 definition_kind,
                 TextRangeWithModule::new(module_info, id.range()),
-                ReferenceOptions::all(true),
+                ReferenceOptions {
+                    include_reassignments: false,
+                    ..ReferenceOptions::all(true)
+                },
             ) {
                 return references;
             }

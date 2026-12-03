@@ -14,10 +14,13 @@ use std::num::NonZeroUsize;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::path::is_separator;
 use std::thread::available_parallelism;
 
 use anyhow::Context;
+use glob::MatchOptions;
 use glob::Pattern;
+use glob::glob_with;
 use ignore::Match;
 use ignore::WalkBuilder;
 use ignore::WalkState;
@@ -30,6 +33,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de;
 use serde::de::Visitor;
+use tracing::warn;
 
 use crate::absolutize::Absolutize as _;
 use crate::includes::Includes;
@@ -132,7 +136,23 @@ impl Glob {
         Ok(Self::from_base_pattern(Self::base_pattern(pattern)?))
     }
 
-    fn base_pattern(mut pattern: String) -> anyhow::Result<Pattern> {
+    fn base_pattern(pattern: String) -> anyhow::Result<Pattern> {
+        // The `glob` crate accepts `**` only as a whole path component. Like Pyright and
+        // gitignore, we treat any other run of `*` as a single `*`. Components are split on the
+        // platform's separators, because an absolutized pattern uses `\` on Windows.
+        let mut pattern: String = pattern
+            .split_inclusive(is_separator)
+            .map(|piece| {
+                if piece.trim_end_matches(is_separator) == "**" {
+                    piece.to_owned()
+                } else {
+                    piece
+                        .chars()
+                        .dedup_by(|a, b| *a == '*' && *b == '*')
+                        .collect()
+                }
+            })
+            .collect();
         if pattern.ends_with("**") {
             pattern.push_str("/*");
         } else if pattern.ends_with("**/") {
@@ -188,7 +208,11 @@ impl Glob {
     /// named a concrete path rather than a pattern. Says nothing about whether
     /// the path exists on disk.
     fn has_no_wildcards(&self) -> bool {
-        self.as_path().components().all(|comp| match comp {
+        Self::path_has_no_wildcards(self.as_path())
+    }
+
+    fn path_has_no_wildcards(path: &Path) -> bool {
+        path.components().all(|comp| match comp {
             Component::Normal(part) => !Self::contains_glob_char(part),
             _ => true,
         })
@@ -433,6 +457,51 @@ impl Globs {
         self.0.len()
     }
 
+    /// Splits off the patterns without wildcards that name existing directories. Returns those
+    /// patterns and the remaining ones.
+    pub fn partition_explicit_dirs(self) -> (Vec<Glob>, Globs) {
+        let (dirs, rest) = self
+            .0
+            .into_iter()
+            .partition(|pattern| pattern.has_no_wildcards() && pattern.as_path().is_dir());
+        (dirs, Globs(rest))
+    }
+
+    /// Parses `patterns` after it expands each pattern with wildcards to the directories and
+    /// Python files that it matches, as a shell expands a glob, so that a glob is checked the same
+    /// as the paths that it matches. A pattern that matches nothing is kept, so that the check
+    /// reports it.
+    pub fn new_expanded(patterns: Vec<String>) -> anyhow::Result<Self> {
+        let options = MatchOptions {
+            require_literal_leading_dot: true,
+            ..MatchOptions::new()
+        };
+        let mut expanded = Vec::new();
+        for pattern in patterns {
+            if Glob::path_has_no_wildcards(Path::new(&pattern)) {
+                expanded.push(pattern);
+                continue;
+            }
+            let pattern = Glob::base_pattern(pattern)?;
+            let matched_before = expanded.len();
+            let entries = glob_with(pattern.as_str(), options)
+                .with_context(|| format!("While constructing glob pattern from {pattern}"))?;
+            for entry in entries {
+                match entry {
+                    Ok(path) if path.is_dir() || Glob::is_python_extension(path.extension()) => {
+                        expanded.push(Pattern::escape(&path.to_string_lossy()));
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!("While expanding `{pattern}`: {error}"),
+                }
+            }
+            if expanded.len() == matched_before {
+                expanded.push(pattern.as_str().to_owned());
+            }
+        }
+        Self::new(expanded)
+    }
+
     pub fn append(&mut self, patterns: &[Glob]) {
         self.0.extend_from_slice(patterns);
     }
@@ -560,7 +629,7 @@ impl Globs {
         // off the walker's built-in filtering and use it only to enumerate files.
         builder.standard_filters(false);
         builder.hidden(false);
-        builder.follow_links(true);
+        builder.follow_links(false);
         builder.types(Self::python_file_types()?);
 
         // `filter_entry` requires a `Fn + Send + Sync + 'static` predicate for both
@@ -597,8 +666,26 @@ impl Globs {
                 Self::should_skip_walk_error(filter, err, path)
             }
             ignore::Error::Loop { child, .. } => Self::should_skip_path_error(filter, child),
-            ignore::Error::Io(_)
-            | ignore::Error::Glob { .. }
+            // Ignore broken symlinks for files unrelated to Python.
+            ignore::Error::Io(_) => path.is_some_and(|path| {
+                if Self::should_skip_path_error(filter, path) {
+                    return true;
+                }
+                if Glob::is_python_extension(path.extension()) {
+                    return false;
+                }
+                let Some((link, target)) = Self::broken_symlink_walk_error(error, Some(path))
+                else {
+                    return false;
+                };
+                warn!(
+                    "Skipping broken symlink when walking project files: `{}` points to {:?}",
+                    link.display(),
+                    target,
+                );
+                true
+            }),
+            ignore::Error::Glob { .. }
             | ignore::Error::UnrecognizedFileType(_)
             | ignore::Error::InvalidDefinition => {
                 path.is_some_and(|path| Self::should_skip_path_error(filter, path))
@@ -753,7 +840,8 @@ impl Globs {
         Ok(result.into_inner())
     }
 
-    fn no_matched_files_error(&self) -> anyhow::Error {
+    /// The error for globs that match no Python files.
+    pub fn no_matched_files_error(&self) -> anyhow::Error {
         if self.0.is_empty() {
             return anyhow::anyhow!("There are no patterns to match Python files.");
         }
@@ -785,26 +873,7 @@ impl Globs {
         if limit == Some(0) {
             return Ok(Box::new(std::iter::empty()));
         }
-        let mut active_patterns = Vec::new();
-        let mut explicit_files = Vec::new();
-        for pattern in &self.0 {
-            active_patterns.push(pattern);
-            // An explicit concrete file is included directly, bypassing the
-            // extension filter that wildcard matches must satisfy.
-            if pattern.is_explicit_file_pattern()
-                && Glob::should_include_file(pattern.as_path(), true)
-                && !filter.is_excluded(pattern.as_path())
-            {
-                explicit_files.push(pattern.as_path().to_path_buf());
-            }
-        }
-
-        let roots = Self::sorted_walk_roots(&active_patterns);
-        let walked_files = if let Some(limit) = limit {
-            self.walk_files_sorted(&roots, filter, limit)?
-        } else {
-            self.walk_files_parallel(&roots, filter)?
-        };
+        let (explicit_files, walked_files) = self.matched_files(filter, limit)?;
         if explicit_files.is_empty() && walked_files.is_empty() {
             let was_filtered = (!filter.excludes.is_empty() || !filter.ignore_paths.is_empty())
                 && self
@@ -829,6 +898,36 @@ impl Globs {
         Ok(Box::new(
             Self::merged_files_iter(explicit_files, walked_files).take(limit.unwrap_or(usize::MAX)),
         ))
+    }
+
+    /// The explicit files and the walked files that these globs match after `filter`. Both are
+    /// empty if nothing matches.
+    fn matched_files(
+        &self,
+        filter: &GlobFilter,
+        limit: Option<usize>,
+    ) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut active_patterns = Vec::new();
+        let mut explicit_files = Vec::new();
+        for pattern in &self.0 {
+            active_patterns.push(pattern);
+            // An explicit concrete file is included directly, bypassing the
+            // extension filter that wildcard matches must satisfy.
+            if pattern.is_explicit_file_pattern()
+                && Glob::should_include_file(pattern.as_path(), true)
+                && !filter.is_excluded(pattern.as_path())
+            {
+                explicit_files.push(pattern.as_path().to_path_buf());
+            }
+        }
+
+        let roots = Self::sorted_walk_roots(&active_patterns);
+        let walked_files = if let Some(limit) = limit {
+            self.walk_files_sorted(&roots, filter, limit)?
+        } else {
+            self.walk_files_parallel(&roots, filter)?
+        };
+        Ok((explicit_files, walked_files))
     }
 
     pub fn files_iter(&self) -> anyhow::Result<Box<dyn Iterator<Item = PathBuf>>> {
@@ -1069,6 +1168,54 @@ impl FilteredGlobs {
         Self {
             includes,
             filter: GlobFilter::new(excludes, ignorefile_search_start, hidden_dir_filter),
+        }
+    }
+
+    /// Adds `excludes` to the excludes of this [`FilteredGlobs`].
+    pub fn add_excludes(&mut self, excludes: &[Glob]) {
+        self.filter.excludes.append(excludes);
+    }
+
+    /// Whether the excludes, hidden-directory filter, or ignore files of these globs exclude
+    /// `path`, whether or not the includes match it.
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.filter.is_excluded(path)
+    }
+
+    /// The files that these globs include, sorted. Unlike [`Includes::files_iter`], returns no
+    /// files instead of an error when nothing matches.
+    pub fn matched_files(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let (explicit_files, walked_files) = self.includes.matched_files(&self.filter, None)?;
+        Ok(Globs::merged_files_iter(explicit_files, walked_files).collect())
+    }
+
+    /// The files under `dir` that these globs include, sorted. Only `dir` is walked, so an include
+    /// outside of it is never walked. Returns no files when nothing matches.
+    pub fn matched_files_under(&self, dir: &Glob) -> anyhow::Result<Vec<PathBuf>> {
+        let (explicit_files, walked_files) =
+            Globs(vec![dir.clone()]).matched_files(&self.filter, None)?;
+        Ok(Globs::merged_files_iter(explicit_files, walked_files)
+            .filter(|path| self.includes.covers(path))
+            .collect())
+    }
+
+    /// These globs without the excludes that match `dir` or one of its parents. The other
+    /// excludes still apply to the files under `dir`.
+    pub fn without_excludes_of(&self, dir: &Path) -> Self {
+        let excludes = self
+            .filter
+            .excludes
+            .globs()
+            .iter()
+            .filter(|exclude| !exclude.matches(dir))
+            .cloned()
+            .collect();
+        Self {
+            includes: self.includes.clone(),
+            filter: GlobFilter {
+                excludes: Globs(excludes),
+                ..self.filter.for_walk()
+            },
         }
     }
 }
@@ -1314,6 +1461,8 @@ mod tests {
         glob_matches("path/to/my/", true);
         glob_matches("path/to/m", false);
         glob_matches("path/to/m*", true);
+        glob_matches("path/to/m**", true);
+        glob_matches("path/to/x**", false);
 
         glob_matches("path/to/my/file.py", true);
         glob_matches("path/to/my/file.py/", true);
@@ -1336,6 +1485,26 @@ mod tests {
         glob_matches("**/*", true);
         glob_matches("**/*.py", true);
         glob_matches("**/*.pyi", false);
+    }
+
+    // Pyright and gitignore treat a `**` that is not a whole path component as `*`.
+    // https://github.com/pyrefly-org/pyrefly/issues/1471
+    #[test]
+    fn test_recursive_wildcard_within_component() {
+        let normalized = |pattern: &str| Glob::new(pattern.to_owned()).unwrap().to_string();
+        assert_eq!(normalized("env-**"), "env-*");
+        assert_eq!(normalized("a**b/***/c"), "a*b/*/c");
+        assert_eq!(normalized("**/x**/**"), "**/x*/**/*");
+    }
+
+    // On Windows, `\` is also a path separator, so a `**` component bounded by `\` is kept.
+    #[cfg(windows)]
+    #[test]
+    fn test_recursive_wildcard_with_windows_separator() {
+        let normalized = |pattern: &str| Glob::new(pattern.to_owned()).unwrap().to_string();
+        assert_eq!(normalized(r"C:\a\**/*.py"), r"C:\a\**/*.py");
+        assert_eq!(normalized(r"C:\a\**\*.py"), r"C:\a\**\*.py");
+        assert_eq!(normalized(r"C:\a\x**\*.py"), r"C:\a\x*\*.py");
     }
 
     #[test]
@@ -1990,6 +2159,25 @@ mod tests {
     }
 
     #[test]
+    fn test_expand_matches_paths_with_glob_characters() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        TestPath::setup_test_directory(
+            root,
+            vec![TestPath::file("a1.py"), TestPath::file("a[1].py")],
+        );
+        let pattern = root.join("*.py").to_string_lossy().into_owned();
+        let mut files = Globs::new_expanded(vec![pattern])
+            .unwrap()
+            .files_iter()
+            .unwrap()
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        assert_eq!(files, vec![root.join("a1.py"), root.join("a[1].py")]);
+    }
+
+    #[test]
     fn test_excluded_directory_is_pruned_from_walk() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = tempdir.path();
@@ -2338,46 +2526,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_dangling_symlink_errors() {
-        fn check(link_name: &str, target: &str) {
-            let tempdir = tempfile::tempdir().unwrap();
-            let root = tempdir.path();
-            TestPath::setup_test_directory(root, vec![TestPath::file("ok.py")]);
+    fn test_dangling_non_python_symlinks_are_skipped() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        TestPath::setup_test_directory(
+            root,
+            vec![
+                TestPath::file("ok.py"),
+                TestPath::dir("sub", vec![TestPath::file("nested.py")]),
+            ],
+        );
+        let missing_dir = root.join("missing-dir");
+        for (link_name, target) in [
+            (".eslintignore", Path::new("missing-target")),
+            ("generated.txt", Path::new("missing-target")),
+            ("sub/LICENSE", Path::new("../LICENSE")),
+            ("sub/package", missing_dir.as_path()),
+        ] {
             std::os::unix::fs::symlink(target, root.join(link_name)).unwrap();
-
-            let filtered = FilteredGlobs::new(
-                Globs::new_with_root(root, vec!["**".to_owned()]).unwrap(),
-                Globs::empty(),
-                None,
-                HiddenDirFilter::Disabled,
-            );
-
-            let err = filtered.files_iter().err().unwrap();
-            assert!(
-                format!("{err:#}").contains("Broken symlink when walking project files"),
-                "got: {err:#}",
-            );
-            assert!(format!("{err:#}").contains(link_name), "got: {err:#}");
-            assert!(
-                format!("{err:#}").contains(&format!("{:?}", PathBuf::from(target))),
-                "got: {err:#}",
-            );
-            let err = filtered.files_iter_with_limit(10).err().unwrap();
-            assert!(
-                format!("{err:#}").contains("Broken symlink when walking project files"),
-                "got: {err:#}",
-            );
-            assert!(format!("{err:#}").contains(link_name), "got: {err:#}");
-            assert!(
-                format!("{err:#}").contains(&format!("{:?}", PathBuf::from(target))),
-                "got: {err:#}",
-            );
         }
 
-        check(".eslintignore", "missing-target");
-        check("generated.txt", "missing-target");
-        check("broken.py", "missing-target\n");
-        check("package", "missing-target");
+        let filtered = FilteredGlobs::new(
+            Globs::new_with_root(root, vec!["**".to_owned()]).unwrap(),
+            Globs::empty(),
+            None,
+            HiddenDirFilter::Disabled,
+        );
+
+        let expected = vec![root.join("ok.py"), root.join("sub/nested.py")];
+        assert_eq!(filtered.files_iter().unwrap().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            filtered
+                .files_iter_with_limit(10)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     /// An excluded dangling symlink is not part of the Python file set and
@@ -2407,6 +2591,53 @@ mod tests {
                 .unwrap()
                 .collect::<Vec<_>>(),
             vec![root.join("ok.py")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_are_not_followed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        TestPath::setup_test_directory(
+            tempdir.path(),
+            vec![
+                TestPath::dir("outside", vec![TestPath::file("sibling.py")]),
+                TestPath::dir(
+                    "proj",
+                    vec![
+                        TestPath::file("ok.py"),
+                        TestPath::dir("sub", vec![TestPath::file("nested.py")]),
+                    ],
+                ),
+            ],
+        );
+        let root = tempdir.path().join("proj");
+        std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+        std::os::unix::fs::symlink("../outside", root.join("ext")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("sub/self")).unwrap();
+        std::os::unix::fs::symlink("ok.py", root.join("linked.py")).unwrap();
+        std::os::unix::fs::symlink("missing.py", root.join("broken.py")).unwrap();
+
+        let filtered = FilteredGlobs::new(
+            Globs::new_with_root(&root, vec!["**".to_owned()]).unwrap(),
+            Globs::empty(),
+            None,
+            HiddenDirFilter::Disabled,
+        );
+
+        let expected = vec![
+            root.join("broken.py"),
+            root.join("linked.py"),
+            root.join("ok.py"),
+            root.join("sub/nested.py"),
+        ];
+        assert_eq!(filtered.files_iter().unwrap().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            filtered
+                .files_iter_with_limit(10)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            expected
         );
     }
 
@@ -2464,7 +2695,7 @@ mod tests {
     /// A lone non-existent concrete path now reports a clear "does not exist"
     /// error instead of the generic "no files matched". A non-existent path
     /// alongside a real one is still silently skipped, so tools that pass a mix
-    /// of paths keep working. https://github.com/facebook/pyrefly/issues/3647
+    /// of paths keep working. https://github.com/pyrefly-org/pyrefly/issues/3647
     #[test]
     fn test_explicit_nonexistent_path() {
         let tempdir = tempfile::tempdir().unwrap();

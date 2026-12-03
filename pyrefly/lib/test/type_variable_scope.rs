@@ -175,7 +175,7 @@ from typing import Any
 def decorate(f) -> Any: ...
 class A[T]:
     @decorate
-    def __init__(self: A[T]): ...  # E: self type cannot reference class type parameter `T`
+    def __init__(self: "A[T]"): ...  # E: self type cannot reference class type parameter `T`
     "#,
 );
 
@@ -212,6 +212,85 @@ class B[S = T]: pass # E: out-of-scope type parameter `T`
 def f(a1: A[int], a2: A):
     assert_type(a1, A[int, int])
     assert_type(a2, A[float, float])
+    "#,
+);
+
+testcase!(
+    test_typevar_default_self_preserves_generic_scope,
+    r#"
+from typing import Generic, Self, TypeVar
+
+class Scoped[T]:
+    def method[R = Self](self) -> R: ...
+
+T = TypeVar("T")
+class Legacy(Generic[T]):
+    def method[R = Self](self) -> R: ...
+"#,
+);
+
+// Keep declaration-scoped Self consistent across defaults, bounds, and access paths.
+testcase!(
+    test_self_scope_consistency,
+    r#"
+from typing import Generic, Self, TypeVar, assert_type, reveal_type
+
+class Desc[R]:
+    def __get__(self, obj: object, owner: type) -> R: ...
+
+class Outer:
+    # Headers use the enclosing Self. Reading an inner member must not retarget it.
+    class C[T, U = Self]:
+        attr: Desc[U] = Desc()
+        def value(self) -> U: ...
+        # A method's own Self still follows the inner receiver.
+        def clone[R = Self](self) -> R: ...
+
+    class Bound[T: Self]:
+        attr: Desc[T] = Desc()
+
+    def verify_legacy(self) -> None:
+        T = TypeVar("T")
+        U = TypeVar("U", default=Self)
+        class Legacy(Generic[T, U]):
+            attr: Desc[U] = Desc()
+        assert_type(Legacy.attr, Self)
+        assert_type(Legacy[int]().attr, Self)
+
+# Class and instance reads agree on the declaration's Self; method Self is distinct.
+reveal_type(Outer.C.attr)  # E: revealed type: Self@Outer
+reveal_type(Outer.C[int].attr)  # E: revealed type: U
+reveal_type(Outer.C[int]().attr)  # E: revealed type: Self@Outer
+reveal_type(Outer.C[int]().value())  # E: revealed type: Self@Outer
+reveal_type(Outer.C[int]().clone())  # E: revealed type: Self@Outer.C
+
+# Preserve the enclosing bound so the descriptor result is assignable to Outer.
+def read() -> Outer:
+    return Outer.Bound.attr
+"#,
+);
+
+testcase!(
+    test_scoped_typevar_default_is_outer_scoped_typevar,
+    r#"
+from typing import Any, Callable, Concatenate, assert_type
+
+class A[K]:
+    def m[T = dict[int, K]](self) -> T: ...  # E: Default of type parameter `T` refers to out-of-scope type parameter `K`
+    type Alias[T = K] = list[T]  # E: Default of type parameter `T` refers to out-of-scope type parameter `K`
+
+def outer[T]() -> None:
+    def inner[X = T]() -> X: ...  # E: Default of type parameter `X` refers to out-of-scope type parameter `T`
+    assert_type(inner(), Any)
+
+class B[**P]:
+    def apply[T = Callable[Concatenate[int, P], int]](self) -> None: ...  # E: Default of type parameter `T` refers to out-of-scope type parameter `P`
+
+class C[T]:
+    class D[V = T]: ...  # E: Type variable `T` is not in scope
+
+def f(a: A[str]):
+    assert_type(a.m(), dict[int, Any])
     "#,
 );
 
@@ -264,7 +343,7 @@ testcase!(
     bug = "We model tparam intercepts in static scope, which shadows parents and can lead to edge case bugs involving mutable captures",
     test_shadowing_interaction_with_mutable_capture,
     r#"
-def f(x: A):
+def f(x: A):  # E: `A` is uninitialized
     nonlocal A  # Should error, but it finds the annotation scope with a fake entry for `A` as a potential tparam.
 
 class A:
@@ -652,5 +731,19 @@ testcase!(
     r#"
 import foo
 class Bar(foo.One[foo.T]): ...
+    "#,
+);
+
+// A comprehension in a type parameter's bound or in an annotation is no type, but its targets are
+// bound in a scope of its own, as at runtime.
+testcase!(
+    test_comprehension_in_type_parameter_bound,
+    r#"
+type Alias[T: ([T for T in (int, str)], int)] = list[T]  # E: Expected a type form, got instance of `list[type[int] | type[str]]`
+class Box[U: [u for u in (1, 2)]]:  # E: Expected a type form, got instance of `list[int]`
+    pass
+def foo[V: {k: k for k in "ab"}](v: V) -> V:  # E: Expected a type form, got instance of `dict[str, LiteralString]`
+    return v
+x: [y for y in (1, 2)] = []  # E: List comprehension cannot be used in annotations
     "#,
 );

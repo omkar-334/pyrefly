@@ -24,6 +24,7 @@ site-packages-path = ["venv/lib/python3.12/site-packages"]
 python-platform = "linux"
 python-version = "3.12.0"
 skip-interpreter-query = false
+disable-pythonpath-warning = false
 python-interpreter-path = "venv/bin/python3"
 python-interpreter-find-command = ["poetry", "env", "info", "-e"]
 conda-environment = "myenv"
@@ -33,6 +34,8 @@ typeshed-path = "/path/to/typeshed"
 # Type checking behavior
 untyped-def-behavior = "check-and-infer-return-type"
 infer-with-first-use = true
+legacy-generator-send-type = true
+use-shape-comments-and-stubs = false
 ignore-errors-in-generated-code = false
 disable-type-errors-in-ide = false
 strict-callable-subtyping = false
@@ -50,6 +53,7 @@ permissive-ignores = false
 enabled-ignores = ["type", "pyrefly"]
 
 skip-lsp-config-indexing = false
+django-model-modules = ["accounts.models", "articles.models"]
 
 # Baseline
 baseline = "baseline.json"
@@ -57,6 +61,9 @@ baseline-error-level = "warn"
 baseline-matching-mode = "concise-description"
 baseline-format = "minimal"
 baseline-auto-update = true
+
+# Diagnostics filtering
+only = ["bad-assignment", "bad-return"]
 
 # Error configuration
 [errors]
@@ -82,6 +89,7 @@ assert-type = true
 # SubConfig example 2: Generated code
 [[sub-config]]
 matches = "**/*_pb2.py"
+preset = "basic"
 ignore-errors-in-generated-code = true
 replace-imports-with-any = ["google.protobuf.*"]
 

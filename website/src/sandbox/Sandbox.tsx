@@ -35,6 +35,7 @@ import {
     setSemanticTokensLegendForMonaco,
 } from './configured-monaco';
 import { editor } from 'monaco-editor';
+import { gotoDefinition, type PyreflyLocation } from './gotoDefinition';
 import type { PyreflyErrorMessage } from './SandboxResults';
 import { DEFAULT_SANDBOX_PROGRAM } from './DefaultSandboxProgram';
 import { usePythonWorker } from './usePythonWorker';
@@ -47,6 +48,8 @@ import {
     encodeSandboxProject,
     SandboxProject,
 } from './generateSandboxUrl';
+import PyreflyVersionSelector from './PyreflyVersionSelector';
+import { loadPyrefly, type LoadedPyrefly } from './pyreflyWasmLoader';
 
 // Import type for Pyrefly State
 export interface PyreflyState {
@@ -58,32 +61,23 @@ export interface PyreflyState {
     setActiveFile: (filename: string) => void;
     getErrors: () => ReadonlyArray<PyreflyErrorMessage>;
     autoComplete: (line: number, column: number) => any;
-    gotoDefinition: (line: number, column: number) => monaco.IRange[] | null;
+    gotoDefinition: (
+        line: number,
+        column: number,
+        withContents: boolean
+    ) => ReadonlyArray<PyreflyLocation> | null;
     hover: (line: number, column: number) => any;
     inlayHint: (callArgumentNames: boolean) => any;
     semanticTokens: (range: any) => any;
     semanticTokensLegend: () => any;
 }
 
-// Lazy initialization function that will only be called when needed
-export async function initializePyreflyWasm(): Promise<any> {
-    const pyreflyWasmUninitializedPromise =
-        typeof window !== 'undefined'
-            ? import('../sandbox/pyrefly_wasm')
-            : new Promise<any>((_resolve) => {});
-
-    try {
-        const mod = await pyreflyWasmUninitializedPromise;
-        await mod.default();
-        return await mod;
-    } catch (e) {
-        console.error(e);
-        throw e;
-    }
+interface ActivePyrefly {
+    releaseVersion: string | null;
+    reportedVersion: string;
+    build: LoadedPyrefly;
+    service: PyreflyState;
 }
-
-// This will be used in the component
-let pyreflyWasmInitializedPromise: Promise<any> | null = null;
 
 interface SandboxProps {
     sampleFilename: string;
@@ -110,8 +104,20 @@ export default function Sandbox({
     const [errors, setErrors] =
         useState<ReadonlyArray<PyreflyErrorMessage> | null>([]);
     const [internalError, setInternalError] = useState('');
+    // Why the sandbox fell back to the bundled build. Kept apart from
+    // `internalError`, which every successful check clears, so that the
+    // explanation survives the successful bundled load it causes.
+    const [fallbackWarning, setFallbackWarning] = useState('');
+    // Increases when the module is ready again after a crash.
+    const [wasmRestarts, setWasmRestarts] = useState(0);
     const [loading, setLoading] = useState(true);
-    const [pyreService, setPyreService] = useState<PyreflyState | null>(null);
+    // A pending selection must not change the identity of the running checker.
+    const [activePyrefly, setActivePyrefly] = useState<ActivePyrefly | null>(
+        null
+    );
+    const pyreService = activePyrefly?.service ?? null;
+    const pyreflyVersion = activePyrefly?.reportedVersion ?? null;
+    const activePyreflySource = activePyrefly?.releaseVersion ?? null;
     const [editorHeightforCodeSnippet, setEditorHeightforCodeSnippet] =
         useState<number | null>(null);
     const [models, setModels] = useState<Map<string, editor.ITextModel>>(
@@ -128,8 +134,10 @@ export default function Sandbox({
     const [isHovered, setIsHovered] = useState(false);
     const [pythonVersion, setPythonVersion] = useState('3.12');
     const [showParameterHints, setShowParameterHints] = useState(false);
-    const [pyreflyVersion, setPyreflyVersion] = useState<string | null>(null);
-    const pyreflyCommit = process.env.PYREFLY_COMMIT;
+    // The requested build can differ from the running checker while it loads.
+    const [pyreflySource, setPyreflySource] = useState<string | null>(() =>
+        isCodeSnippet ? null : getPyreflySourceFromURL()
+    );
     // Absolute pixel height for the editor pane (null = not yet initialized)
     const [editorHeight, setEditorHeight] = useState<number | null>(null);
     const [isResizing, setIsResizing] = useState(false);
@@ -139,9 +147,9 @@ export default function Sandbox({
     const createNewFile = useCallback(
         (fileName: string, content: string = '') => {
             // Lets see if model already exists in Monaco
-            const existingModel = monaco.editor
-                .getModels()
-                .find((m) => m.uri.path === `/${fileName}`);
+            const existingModel = monaco.editor.getModel(
+                monaco.Uri.file(`/${fileName}`)
+            );
 
             let newModel;
             if (existingModel) {
@@ -164,24 +172,36 @@ export default function Sandbox({
         []
     );
 
-    // Switch to a different file
+    // Switch to a different file. Returns whether `fileName` is a sandbox file.
     const switchToFile = useCallback(
         (fileName: string) => {
-            if (models.has(fileName)) {
-                setActiveFileName(fileName);
-                // If editor exists, immediately switch the model
-                const editor = editorRef.current;
-                const targetModel = models.get(fileName);
-                if (editor && targetModel) {
-                    editor.setModel(targetModel);
-                }
-                if (pyreService) {
-                    pyreService.setActiveFile(fileName);
-                }
+            if (!models.has(fileName)) {
+                return false;
             }
+            setActiveFileName(fileName);
+            // If editor exists, immediately switch the model
+            const editor = editorRef.current;
+            const targetModel = models.get(fileName);
+            if (editor && targetModel) {
+                editor.setModel(targetModel);
+            }
+            if (pyreService) {
+                pyreService.setActiveFile(fileName);
+            }
+            return true;
         },
         [models, pyreService]
     );
+    // The editor opener, which `onEditorMount` registers once, calls the
+    // current `switchToFile` through this ref.
+    const switchToFileRef = useRef(switchToFile);
+    switchToFileRef.current = switchToFile;
+
+    // The URL is committed only after the requested checker initializes.
+    const handlePyreflyVersionSelect = useCallback((version: string | null) => {
+        setPyreflySource(version);
+        setFallbackWarning('');
+    }, []);
 
     // Create a new temporary file
     const createNewTempFile = useCallback(() => {
@@ -277,6 +297,11 @@ export default function Sandbox({
             }
 
             const finalName = inputValue.trim();
+            // Monaco reads a backslash in a file URI as a path separator on
+            // Windows, so the model path would differ from the file name.
+            if (finalName.includes('\\')) {
+                return false;
+            }
             if (
                 !finalName.endsWith('.py') &&
                 !finalName.endsWith('.pyi') &&
@@ -451,7 +476,10 @@ export default function Sandbox({
         };
     }, [isResizing]);
 
-    const TabBar = () => (
+    // Rendered as a direct call rather than `<TabBar />`: a component
+    // defined here would get a new type on every render, remounting the
+    // version selector (and its catalog fetch) on ordinary UI updates.
+    const renderTabBar = () => (
         <div {...stylex.props(styles.tabBar)}>
             {Array.from(models.keys()).map((fileName) => (
                 <div key={fileName} {...stylex.props(styles.tabContainer)}>
@@ -555,29 +583,27 @@ export default function Sandbox({
                     </button>
                 )}
             </div>
-            <label {...stylex.props(styles.parameterHintToggle)}>
-                <input
-                    id="parameter-hints-toggle"
-                    type="checkbox"
-                    checked={showParameterHints}
-                    onChange={(event) =>
-                        setShowParameterHints(event.target.checked)
-                    }
-                />
-                Parameter hints
-            </label>
-            {pyreflyVersion && pyreflyCommit && (
-                <a
-                    id="pyrefly-build"
-                    href={`https://github.com/facebook/pyrefly/commit/${pyreflyCommit}`}
-                    title={`Pyrefly ${pyreflyVersion}, commit ${pyreflyCommit}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    {...stylex.props(styles.commit)}
+            <div {...stylex.props(styles.settingsGroup)}>
+                <label
+                    {...stylex.props(styles.parameterHintToggle)}
+                    title="Show parameter names at call sites"
                 >
-                    {`Pyrefly ${pyreflyVersion} (commit ${pyreflyCommit.slice(0, 9)})`}
-                </a>
-            )}
+                    <input
+                        id="parameter-hints-toggle"
+                        type="checkbox"
+                        checked={showParameterHints}
+                        onChange={(event) =>
+                            setShowParameterHints(event.target.checked)
+                        }
+                    />
+                    Parameter hints
+                </label>
+                <PyreflyVersionSelector
+                    selected={pyreflySource}
+                    onSelect={handlePyreflyVersionSelect}
+                    disabled={false}
+                />
+            </div>
         </div>
     );
 
@@ -585,7 +611,7 @@ export default function Sandbox({
         if (models.size === 0) {
             // Respect legacy ?version= from URL for backward compatibility
             let initialVersion: string;
-            const versionFromURL = getVersionFromURL();
+            const versionFromURL = isCodeSnippet ? null : getVersionFromURL();
             if (versionFromURL) {
                 setPythonVersion(versionFromURL);
                 initialVersion = versionFromURL;
@@ -675,34 +701,80 @@ export default function Sandbox({
             return;
         }
 
-        setLoading(true);
-        // Initialize the WebAssembly module only when the component is mounted
-        if (!pyreflyWasmInitializedPromise) {
-            pyreflyWasmInitializedPromise = initializePyreflyWasm();
-        }
+        // A load outlives the effect that started it, so an obsolete or
+        // unmounted activation must not publish state or write the URL: a
+        // slow rejection would otherwise erase the param of whatever loaded
+        // after it.
+        let cancelled = false;
 
-        pyreflyWasmInitializedPromise
-            .then((pyrefly) => {
+        // A fetched build that fails falls back to the bundled build and
+        // records why, in state that the successful bundled load does not
+        // clear.
+        const fallBack = (message: string) => {
+            setFallbackWarning(`${message}. Using the bundled build.`);
+            setPyreflySource(null);
+        };
+
+        setLoading(true);
+        loadPyrefly(pyreflySource)
+            .then((loaded) => {
+                if (cancelled) {
+                    return;
+                }
                 try {
-                    setPyreflyVersion(pyrefly.version());
-                    setPyreService(new pyrefly.State(pythonVersion));
+                    // Construct the candidate before committing any of the
+                    // identity state: if `State` rejects this build, the
+                    // version, URL and service must keep describing the
+                    // checker that is actually running.
+                    const reported = loaded.mod.version();
+                    const service = new loaded.mod.State(pythonVersion);
+                    setActivePyrefly({
+                        releaseVersion: pyreflySource,
+                        reportedVersion: reported,
+                        build: loaded,
+                        service,
+                    });
+                    if (!isCodeSnippet) {
+                        updatePyreflyVersionParam(pyreflySource);
+                    }
                     setLoading(false);
                     setInternalError('');
                 } catch (e) {
-                    setLoading(false);
-                    setInternalError(
-                        `Failed to initialize with Python ${pythonVersion}: ${e}`
-                    );
+                    if (pyreflySource !== null) {
+                        fallBack(
+                            `Failed to initialize pyrefly ${pyreflySource}: ${e}`
+                        );
+                    } else {
+                        setLoading(false);
+                        setInternalError(
+                            `Failed to initialize with Python ${pythonVersion}: ${e}`
+                        );
+                    }
                 }
             })
             .catch((e) => {
-                setLoading(false);
-                setInternalError(JSON.stringify(e));
+                if (cancelled) {
+                    return;
+                }
+                if (pyreflySource === null) {
+                    setLoading(false);
+                    setInternalError(JSON.stringify(e));
+                } else {
+                    // A fetched version may be incompatible with the
+                    // sandbox; fall back to the bundled build.
+                    fallBack(`Failed to load pyrefly ${pyreflySource}: ${e}`);
+                }
             });
-    }, [isInViewport, pythonVersion]); // Re-run when isInViewport or pythonVersion changes
+        return () => {
+            cancelled = true;
+        };
+    }, [isInViewport, isCodeSnippet, pythonVersion, pyreflySource]);
 
     // Need to add createModel handler in case monaco model was not created at mount time
-    monaco.editor.onDidCreateModel((_newModel) => {
+    monaco.editor.onDidCreateModel((newModel) => {
+        if (newModel.uri.scheme !== 'file') {
+            return;
+        }
         const curModel = fetchCurMonacoModelAndTriggerUpdate(activeFileName);
         if (curModel) {
             setModels((prev) => new Map(prev).set(activeFileName, curModel));
@@ -722,7 +794,7 @@ export default function Sandbox({
     // Recheck when pyre service or model changes
     useEffect(() => {
         forceRecheck();
-    }, [pyreService, model, showParameterHints]);
+    }, [pyreService, model, showParameterHints, wasmRestarts]);
 
     function updateAllFiles(forceUpdate: boolean): boolean {
         if (models.size > 0 && pyreService && model) {
@@ -760,7 +832,7 @@ export default function Sandbox({
             pyreService.autoComplete(l, c)
         );
         setGetDefFunction(model, (l: number, c: number) =>
-            pyreService.gotoDefinition(l, c)
+            gotoDefinition(pyreService, l, c)
         );
         setHoverFunctionForMonaco(model, (l: number, c: number) =>
             pyreService.hover(l, c)
@@ -828,8 +900,18 @@ export default function Sandbox({
             setErrors(errors);
         } catch (e) {
             console.error(e);
-            setInternalError(JSON.stringify(e));
+            setInternalError(String(e));
             setErrors([]);
+            // An edit while the module replaces an instance that crashed
+            // throws `not ready`. Check again when the module is ready, so that
+            // the results do not wait for the next edit. A check that crashes
+            // is not run again, because it would crash again.
+            if (String(e).includes('not ready')) {
+                activePyrefly?.build.mod
+                    .default(activePyrefly.build.wasmSource)
+                    .then(() => setWasmRestarts((count) => count + 1))
+                    .catch((initError) => setInternalError(String(initError)));
+            }
         }
     }
 
@@ -869,6 +951,27 @@ export default function Sandbox({
             );
         }
         editorRef.current = editor;
+
+        // Go to a definition in another sandbox file.
+        const opener = monaco.editor.registerEditorOpener({
+            openCodeEditor(source, resource, selectionOrPosition) {
+                if (
+                    source !== editor ||
+                    resource.scheme !== 'file' ||
+                    !switchToFileRef.current(resource.path.slice(1))
+                ) {
+                    return false;
+                }
+                if (monaco.Range.isIRange(selectionOrPosition)) {
+                    editor.setSelection(selectionOrPosition);
+                    editor.revealRangeInCenterIfOutsideViewport(
+                        selectionOrPosition
+                    );
+                }
+                return true;
+            },
+        });
+        editor.onDidDispose(() => opener.dispose());
 
         // Add keyboard shortcut for Command+Enter (Mac) or Ctrl+Enter (Windows/Linux)
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
@@ -929,7 +1032,9 @@ export default function Sandbox({
         models,
         activeFileName,
         setModels,
-        setActiveFileName
+        setActiveFileName,
+        pyreflyVersion,
+        activePyreflySource
     );
 
     // Calculate heights based on stored editor height (only used in sandbox mode)
@@ -966,7 +1071,7 @@ export default function Sandbox({
                 !isCodeSnippet && !isMobile() && styles.sandboxPadding
             )}
         >
-            {!isCodeSnippet && <TabBar />}
+            {!isCodeSnippet && renderTabBar()}
             <div
                 ref={sandboxContainerRef}
                 {...stylex.props(
@@ -1024,10 +1129,11 @@ export default function Sandbox({
                             onMouseDown={handleResizeStart}
                         />
                         <SandboxResults
-                            loading={loading}
+                            loading={loading && activePyrefly === null}
                             goToDef={handleGoToDefFromErrors}
                             errors={errors}
                             internalError={internalError}
+                            fallbackWarning={fallbackWarning}
                             pythonOutput={pythonOutput}
                             pyodideStatus={pyodideStatus}
                             activeTab={activeTab}
@@ -1043,16 +1149,23 @@ export default function Sandbox({
 
 type ProjectState = SandboxProject;
 
-function updateURL(allFiles: Record<string, string>, activeFile: string): void {
+function updateURL(
+    allFiles: Record<string, string>,
+    activeFile: string,
+    pyreflySource: string | null
+): void {
     const projectState: ProjectState = {
         files: allFiles,
         activeFile: activeFile,
     };
     const compressed = encodeSandboxProject(projectState);
+    // Shared links describe the active checker, not a pending selection.
     const params = new URLSearchParams();
     params.set('project', compressed);
-    const newURL = `${window.location.pathname}?${params.toString()}`;
-    window.history.replaceState({}, '', newURL);
+    if (pyreflySource !== null) {
+        params.set('pyrefly', pyreflySource);
+    }
+    replaceURLWith(params);
 }
 
 function getProjectFromURL(): ProjectState | null {
@@ -1091,12 +1204,40 @@ function getVersionFromURL(): string | null {
     return params.get('version');
 }
 
+// The selected pyrefly build from the `pyrefly` URL parameter, `null` when
+// absent, which selects the bundled build.
+function getPyreflySourceFromURL(): string | null {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('pyrefly') || null;
+}
+
+// Mirrors the selected pyrefly build in the `pyrefly` URL parameter, keeping
+// the rest of the URL.
+function updatePyreflyVersionParam(version: string | null): void {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('pyrefly') === version) {
+        return;
+    }
+    if (version === null) {
+        params.delete('pyrefly');
+    } else {
+        params.set('pyrefly', version);
+    }
+    replaceURLWith(params);
+}
+
+function replaceURLWith(params: URLSearchParams): void {
+    const query = params.toString();
+    const url = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
+    window.history.replaceState(window.history.state, '', url);
+}
+
 function fetchCurMonacoModelAndTriggerUpdate(
     fileName: string
 ): editor.ITextModel | null {
-    const model = monaco.editor
-        .getModels()
-        .filter((model) => model?.uri?.path === `/${fileName}`)[0];
+    const model = monaco.editor.getModel(monaco.Uri.file(`/${fileName}`));
 
     if (model == null) {
         return null;
@@ -1236,7 +1377,9 @@ function getMonacoButtons(
     setModels: React.Dispatch<
         React.SetStateAction<Map<string, editor.ITextModel>>
     >,
-    setActiveFileName: (fileName: string) => void
+    setActiveFileName: (fileName: string) => void,
+    pyreflyVersion: string | null,
+    pyreflySource: string | null
 ): ReadonlyArray<React.ReactElement> {
     let buttons: ReadonlyArray<React.ReactElement> = [];
     if (isCodeSnippet) {
@@ -1264,7 +1407,7 @@ function getMonacoButtons(
                 pyodideStatus,
                 setPyodideStatus
             ),
-            getShareUrlButton(models, activeFileName),
+            getShareUrlButton(models, activeFileName, pyreflySource),
             getResetButton(
                 model,
                 forceRecheck,
@@ -1275,7 +1418,13 @@ function getMonacoButtons(
                 setModels,
                 setActiveFileName
             ),
-            getGitHubIssuesButton(models, activeFileName, pythonVersion),
+            getGitHubIssuesButton(
+                models,
+                activeFileName,
+                pythonVersion,
+                pyreflyVersion,
+                pyreflySource
+            ),
         ];
     }
 
@@ -1295,7 +1444,8 @@ function getMonacoButtons(
 // Monaco Editor Buttons
 function getShareUrlButton(
     models: Map<string, editor.ITextModel>,
-    activeFileName: string
+    activeFileName: string,
+    pyreflySource: string | null
 ): React.ReactElement {
     return (
         <MonacoEditorButton
@@ -1306,7 +1456,7 @@ function getShareUrlButton(
                 models.forEach((model, filename) => {
                     allFiles[filename] = model.getValue();
                 });
-                updateURL(allFiles, activeFileName);
+                updateURL(allFiles, activeFileName, pyreflySource);
 
                 const currentURL = window.location.href;
                 return navigator.clipboard.writeText(currentURL);
@@ -1321,7 +1471,9 @@ function getShareUrlButton(
 function getGitHubIssuesButton(
     models: Map<string, editor.ITextModel>,
     activeFileName: string,
-    pythonVersion: string
+    pythonVersion: string,
+    pyreflyVersion: string | null,
+    pyreflySource: string | null
 ): React.ReactElement {
     return (
         <MonacoEditorButton
@@ -1332,7 +1484,7 @@ function getGitHubIssuesButton(
                 models.forEach((model, filename) => {
                     allFiles[filename] = model.getValue();
                 });
-                updateURL(allFiles, activeFileName);
+                updateURL(allFiles, activeFileName, pyreflySource);
 
                 const sandboxURL = window.location.href;
                 const model = models.get(activeFileName);
@@ -1346,12 +1498,13 @@ function getGitHubIssuesButton(
                     '```',
                     '',
                     `Python: ${pythonVersion}`,
+                    `Pyrefly: ${pyreflyVersion ?? 'unknown'}`,
                     '',
                     '<!-- Describe your bug -->',
                 ].join('\n');
 
                 const baseIssueURL =
-                    'https://github.com/facebook/pyrefly/issues/new' +
+                    'https://github.com/pyrefly-org/pyrefly/issues/new' +
                     `?template=issue_template.yml` +
                     `&labels=bug` +
                     `&title=${encodeURIComponent(title)}` +
@@ -1656,6 +1809,14 @@ const styles = stylex.create({
         borderTopLeftRadius: '0.25rem',
         borderTopRightRadius: '0.25rem',
         alignItems: 'center',
+        // On narrow screens, the settings group moves below the file tabs.
+        flexWrap: 'wrap',
+    },
+    settingsGroup: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        marginLeft: 'auto',
     },
     tabButton: {
         borderRight: '1px solid var(--color-background-secondary)',
@@ -1685,22 +1846,11 @@ const styles = stylex.create({
         display: 'flex',
         alignItems: 'center',
         gap: '6px',
-        marginLeft: 'auto',
         padding: '0 12px',
         color: 'var(--color-text)',
         cursor: 'pointer',
         whiteSpace: 'nowrap',
         userSelect: 'none',
-    },
-    commit: {
-        color: 'var(--color-text-secondary)',
-        fontSize: '12px',
-        padding: '7px 15px',
-        textDecoration: 'none',
-        whiteSpace: 'nowrap',
-        ':hover': {
-            textDecoration: 'underline',
-        },
     },
     actionButton: {
         border: 'none',

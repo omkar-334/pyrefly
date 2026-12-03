@@ -270,7 +270,9 @@ def get_mypy_primer_projects() -> list[Project]:
             location="https://github.com/we-like-parsers/pegen",
             mypy_cmd="{mypy} src/pegen",
             pyright_cmd="{pyright} src/pegen",
-            pyrefly_cmd="{pyrefly} src/pegen",
+            # The mypy `files` (`pegen`, `scripts`, `tests`) do not include
+            # `src/pegen`, so a project-mode check of `src/pegen` finds no files.
+            pyrefly_cmd="{pyrefly} 'src/pegen/**'",
             expected_mypy_success=True,
         ),
         Project(
@@ -1551,8 +1553,15 @@ def get_mypy_primer_projects() -> list[Project]:
             pyright_cmd="{pyright}",
             pyrefly_cmd="{pyrefly}",
             deps=[
+                # The CPU-only build of torch has the same Python code as the
+                # default CUDA build without its gigabytes of CUDA wheels. Its
+                # version carries a `+cpu` local label, so pip prefers it over the
+                # PyPI build. Only the CUDA build depends on Triton, so Triton is
+                # listed explicitly.
+                "--extra-index-url=https://download.pytorch.org/whl/cpu",
                 "torch",
-                "{repo}[dev,surrogate]",
+                "triton",
+                "{repo}[dev]",
             ],
         ),
         Project(

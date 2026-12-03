@@ -36,11 +36,11 @@ members = [
   "pyrefly",
   "pyrefly_wasm",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 license = "MIT"
-repository = "https://github.com/facebook/pyrefly"
+repository = "https://github.com/pyrefly-org/pyrefly"
 
 [workspace.lints.clippy]
 dbg_macro = { level = "deny" }

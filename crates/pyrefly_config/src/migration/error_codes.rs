@@ -9,10 +9,13 @@ use configparser::ini::Ini;
 
 use crate::base::Preset;
 use crate::config::ConfigFile;
+use crate::error_kind::ErrorKind;
+use crate::error_kind::Severity;
 use crate::migration::config_option_migrater::ConfigOptionMigrater;
 use crate::migration::mypy::util;
 use crate::migration::mypy::util::MypyErrorConfigFlags;
 use crate::migration::pyright::PyrightConfig;
+use crate::migration::pyright::TypeCheckingMode;
 
 /// Configuration option for error codes
 pub struct ErrorCodes;
@@ -51,15 +54,15 @@ impl ConfigOptionMigrater for ErrorCodes {
         };
         let disable_error_code = util::string_to_array(&mypy_cfg.get("mypy", "disable_error_code"));
         let enable_error_code = util::string_to_array(&mypy_cfg.get("mypy", "enable_error_code"));
-        let error_config =
-            util::make_error_config(Some(mypy_flags), disable_error_code, enable_error_code);
+        let mut error_config =
+            util::make_error_config(Some(mypy_flags), disable_error_code, enable_error_code)
+                .unwrap_or_default();
+        error_config.set_default_severity(ErrorKind::VarianceMismatch, Severity::Error);
         // Use the `legacy` preset as the base. The preset handles defaults
         // like disabling mutable-override and param-name-override. Any explicit
         // error code overrides from the mypy config are added on top.
-        pyrefly_cfg.preset = Some(Preset::Legacy);
-        if let Some(error_config) = error_config {
-            pyrefly_cfg.root.errors = Some(error_config);
-        }
+        pyrefly_cfg.root.preset = Some(Preset::Legacy);
+        pyrefly_cfg.root.errors = Some(error_config);
         Ok(())
     }
 
@@ -70,10 +73,18 @@ impl ConfigOptionMigrater for ErrorCodes {
     ) -> anyhow::Result<()> {
         // In pyright, error settings are specified in various "report*" fields
         // The PyrightConfig struct already has a method to convert these to an ErrorDisplayConfig
-        let error_config = pyright_cfg
-            .errors
-            .to_config()
-            .ok_or_else(|| anyhow::anyhow!("No error settings found in pyright config"))?;
+        let mut error_config = pyright_cfg.errors.to_config().unwrap_or_default();
+        let advice_default = match pyright_cfg.type_checking_mode {
+            Some(TypeCheckingMode::Off) => Severity::Ignore,
+            Some(TypeCheckingMode::Strict | TypeCheckingMode::All) => Severity::Error,
+            None
+            | Some(
+                TypeCheckingMode::Basic
+                | TypeCheckingMode::Standard
+                | TypeCheckingMode::Recommended,
+            ) => Severity::Warn,
+        };
+        error_config.set_default_severity(ErrorKind::VarianceMismatch, advice_default);
 
         pyrefly_cfg.root.errors = Some(error_config);
         Ok(())
@@ -82,12 +93,311 @@ impl ConfigOptionMigrater for ErrorCodes {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use configparser::ini::IniDefault;
+    use pyrefly_python::module_path::ModulePath;
+    use pyrefly_util::fs_anyhow;
 
     use super::*;
     use crate::error_kind::ErrorKind;
     use crate::error_kind::Severity;
+    use crate::migration::mypy::ini::parse_mypy_config;
+    use crate::migration::mypy::parse_pyproject_config;
+    use crate::migration::pyright::parse_pyproject_toml;
     use crate::migration::test_util::default_pyright_config;
+
+    #[test]
+    fn test_pyright_variance_advice_source_modes() -> anyhow::Result<()> {
+        let cases = [
+            (false, None, Severity::Warn),
+            (false, Some("basic"), Severity::Warn),
+            (false, Some("standard"), Severity::Warn),
+            (false, Some("strict"), Severity::Error),
+            (false, Some("all"), Severity::Error),
+            (false, Some("off"), Severity::Ignore),
+            (true, None, Severity::Warn),
+            (true, Some("basic"), Severity::Warn),
+            (true, Some("standard"), Severity::Warn),
+            (true, Some("recommended"), Severity::Warn),
+            (true, Some("all"), Severity::Error),
+            (true, Some("strict"), Severity::Error),
+            (true, Some("off"), Severity::Ignore),
+        ];
+        for (basedpyright, mode, expected) in cases {
+            let mode_json = mode
+                .map(|mode| format!(r#""typeCheckingMode": "{mode}""#))
+                .unwrap_or_default();
+            let mode_toml = mode
+                .map(|mode| format!("typeCheckingMode = \"{mode}\"\n"))
+                .unwrap_or_default();
+            let mut json: PyrightConfig = serde_json::from_str(&format!("{{{mode_json}}}"))?;
+            json.is_basedpyright = basedpyright;
+            let section = if basedpyright {
+                "basedpyright"
+            } else {
+                "pyright"
+            };
+            let source = format!("[tool.{section}]\n{mode_toml}");
+            for source in [json, parse_pyproject_toml(&source)?] {
+                let written = toml::to_string(&source.convert())?;
+                let mut config: ConfigFile = toml::from_str(&written)?;
+                config.configure();
+                let errors = config.errors(&ModulePath::filesystem(PathBuf::from("outside.py")));
+                assert_eq!(errors.severity(ErrorKind::VarianceMismatch), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pyright_variance_advice_explicit_overrides() -> anyhow::Result<()> {
+        for (level, severity) in [
+            ("false", Severity::Ignore),
+            (r#""none""#, Severity::Ignore),
+            (r#""information""#, Severity::Info),
+            (r#""hint""#, Severity::Info),
+            (r#""warning""#, Severity::Warn),
+            ("true", Severity::Error),
+            (r#""error""#, Severity::Error),
+        ] {
+            for (basedpyright, mode) in [
+                (false, None),
+                (false, Some("strict")),
+                (false, Some("off")),
+                (true, None),
+                (true, Some("strict")),
+                (true, Some("off")),
+            ] {
+                let mode_json = mode
+                    .map(|mode| format!(r#", "typeCheckingMode": "{mode}""#))
+                    .unwrap_or_default();
+                let mode_toml = mode
+                    .map(|mode| format!("typeCheckingMode = \"{mode}\"\n"))
+                    .unwrap_or_default();
+                let mut json: PyrightConfig = serde_json::from_str(&format!(
+                    r#"{{"reportInvalidTypeVarUse": {level}{mode_json}}}"#
+                ))?;
+                json.is_basedpyright = basedpyright;
+                let section = if basedpyright {
+                    "basedpyright"
+                } else {
+                    "pyright"
+                };
+                let source =
+                    format!("[tool.{section}]\n{mode_toml}reportInvalidTypeVarUse = {level}\n");
+                for source in [json, parse_pyproject_toml(&source)?] {
+                    let mut config = source.convert();
+                    let overrides = config
+                        .root
+                        .errors
+                        .as_mut()
+                        .expect("explicit source override");
+                    overrides.set_error_severity(ErrorKind::UnnecessaryTypeVar, Severity::Info);
+                    overrides
+                        .set_error_severity(ErrorKind::PossiblyUnsolvedTypeVar, Severity::Ignore);
+                    overrides.set_error_severity(ErrorKind::InvalidVariance, Severity::Ignore);
+                    overrides
+                        .set_error_severity(ErrorKind::InvalidVarianceDataField, Severity::Warn);
+                    let written = toml::to_string(&config)?;
+                    let mut config: ConfigFile = toml::from_str(&written)?;
+                    config.configure();
+                    let errors =
+                        config.errors(&ModulePath::filesystem(PathBuf::from("outside.py")));
+                    assert_eq!(errors.severity(ErrorKind::VarianceMismatch), severity);
+                    assert_eq!(errors.severity(ErrorKind::InvalidTypeVar), severity);
+                    assert_eq!(
+                        errors.severity(ErrorKind::UnnecessaryTypeVar),
+                        Severity::Info
+                    );
+                    assert_eq!(
+                        errors.severity(ErrorKind::PossiblyUnsolvedTypeVar),
+                        Severity::Ignore
+                    );
+                    assert_eq!(
+                        errors.severity(ErrorKind::InvalidVariance),
+                        Severity::Ignore
+                    );
+                    assert_eq!(
+                        errors.severity(ErrorKind::InvalidVarianceDataField),
+                        Severity::Warn
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pyright_variance_advice_execution_environments() -> anyhow::Result<()> {
+        for (root_level, root_severity, env_level, env_severity) in [
+            (r#""none""#, Severity::Ignore, r#""error""#, Severity::Error),
+            (r#""error""#, Severity::Error, r#""none""#, Severity::Ignore),
+        ] {
+            for mode in ["standard", "strict", "off"] {
+                let json = format!(
+                    r#"{{
+                        "typeCheckingMode": "{mode}",
+                        "reportInvalidTypeVarUse": {root_level},
+                        "executionEnvironments": [
+                            {{"root": "inherit"}},
+                            {{"root": "unrelated", "reportMissingImports": false}},
+                            {{"root": "override", "reportInvalidTypeVarUse": {env_level}}}
+                        ]
+                    }}"#
+                );
+                let source = format!(
+                    r#"[tool.pyright]
+                        typeCheckingMode = "{mode}"
+                        reportInvalidTypeVarUse = {root_level}
+                        executionEnvironments = [
+                            {{ root = "inherit" }},
+                            {{ root = "unrelated", reportMissingImports = false }},
+                            {{ root = "override", reportInvalidTypeVarUse = {env_level} }}
+                        ]
+                    "#
+                );
+                for source in [
+                    serde_json::from_str::<PyrightConfig>(&json)?,
+                    parse_pyproject_toml(&source)?,
+                ] {
+                    let config = source.convert();
+                    assert_eq!(config.sub_configs.len(), 3);
+                    assert!(config.sub_configs[0].settings.errors.is_none());
+                    assert!(
+                        config.sub_configs[1]
+                            .settings
+                            .errors
+                            .as_ref()
+                            .expect("unrelated override")
+                            .iter()
+                            .all(|(kind, _)| kind != ErrorKind::VarianceMismatch)
+                    );
+                    let written = toml::to_string(&config)?;
+                    let mut config: ConfigFile = toml::from_str(&written)?;
+                    config.configure();
+                    for (path, expected_typevar) in [
+                        ("outside.py", root_severity),
+                        ("inherit/module.py", root_severity),
+                        ("unrelated/module.py", root_severity),
+                        ("override/module.py", env_severity),
+                    ] {
+                        let errors = config.errors(&ModulePath::filesystem(PathBuf::from(path)));
+                        let expected_advice = if path == "override/module.py" {
+                            env_severity
+                        } else {
+                            root_severity
+                        };
+                        assert_eq!(
+                            errors.severity(ErrorKind::VarianceMismatch),
+                            expected_advice
+                        );
+                        assert_eq!(errors.severity(ErrorKind::InvalidTypeVar), expected_typevar);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mypy_variance_advice_formats_and_modules() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("mypy.ini");
+        for (disabled, enabled, expected_root) in [
+            ("", "", Severity::Error),
+            ("misc", "", Severity::Ignore),
+            ("", "misc", Severity::Error),
+            ("misc", "misc", Severity::Error),
+            ("misc", "type-var", Severity::Ignore),
+            ("type-var", "misc", Severity::Error),
+        ] {
+            for strict in [false, true] {
+                let ini = format!(
+                    r#"[mypy]
+strict = {strict}
+disable_error_code = {disabled}
+enable_error_code = {enabled}
+[mypy-inherit.*]
+disable_error_code = union-attr
+[mypy-disabled.*]
+disable_error_code = misc
+[mypy-enabled.*]
+enable_error_code = misc
+[mypy-both.*]
+disable_error_code = misc
+enable_error_code = misc
+"#
+                );
+                let source = format!(
+                    r#"[tool.mypy]
+strict = {strict}
+disable_error_code = "{disabled}"
+enable_error_code = "{enabled}"
+[[tool.mypy.overrides]]
+module = "inherit.*"
+disable_error_code = "union-attr"
+[[tool.mypy.overrides]]
+module = "disabled.*"
+disable_error_code = "misc"
+[[tool.mypy.overrides]]
+module = "enabled.*"
+enable_error_code = "misc"
+[[tool.mypy.overrides]]
+module = "both.*"
+disable_error_code = "misc"
+enable_error_code = "misc"
+"#
+                );
+                fs_anyhow::write(&path, ini)?;
+                for config in [parse_mypy_config(&path)?, parse_pyproject_config(&source)?] {
+                    assert_eq!(config.sub_configs.len(), 4);
+                    let inherited = config
+                        .sub_configs
+                        .iter()
+                        .filter_map(|sub| sub.settings.errors.as_ref())
+                        .find(|errors| {
+                            errors
+                                .iter()
+                                .any(|(kind, _)| kind == ErrorKind::MissingAttribute)
+                        })
+                        .expect("unrelated union-attr override");
+                    assert!(
+                        inherited
+                            .iter()
+                            .all(|(kind, _)| kind != ErrorKind::VarianceMismatch)
+                    );
+                    assert!(config.root.errors.as_ref().is_none_or(|errors| {
+                        errors.iter().all(|(kind, _)| {
+                            !matches!(
+                                kind,
+                                ErrorKind::InvalidVariance | ErrorKind::InvalidVarianceDataField
+                            )
+                        })
+                    }));
+                    let written = toml::to_string(&config)?;
+                    let mut config: ConfigFile = toml::from_str(&written)?;
+                    config.configure();
+                    for (path, expected) in [
+                        ("outside.py", expected_root),
+                        ("inherit/module.py", expected_root),
+                        ("disabled/module.py", Severity::Ignore),
+                        ("enabled/module.py", Severity::Error),
+                        ("both/module.py", Severity::Error),
+                    ] {
+                        let errors = config.errors(&ModulePath::filesystem(PathBuf::from(path)));
+                        assert_eq!(errors.severity(ErrorKind::VarianceMismatch), expected);
+                        assert_eq!(errors.severity(ErrorKind::InvalidVariance), Severity::Error);
+                        assert_eq!(
+                            errors.severity(ErrorKind::InvalidVarianceDataField),
+                            Severity::Warn
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_migrate_from_mypy_with_both_error_codes() {
@@ -184,13 +494,22 @@ mod tests {
             .migrate_from_mypy(&mypy_cfg, &mut pyrefly_cfg)
             .expect("migration should succeed");
 
-        // Empty mypy config sets the `legacy` preset; no explicit error overrides
-        assert_eq!(pyrefly_cfg.preset, Some(Preset::Legacy));
-        assert!(pyrefly_cfg.root.errors.is_none());
+        // Migration adds protocol advice beneath explicit source overrides.
+        assert_eq!(pyrefly_cfg.root.preset, Some(Preset::Legacy));
+        let errors = pyrefly_cfg
+            .root
+            .errors
+            .as_ref()
+            .expect("root migration defaults");
+        assert_eq!(errors.iter().count(), 1);
+        assert_eq!(
+            errors.severity(ErrorKind::VarianceMismatch),
+            Severity::Error
+        );
 
         // After configure(), the preset disables mutable-override and unbound-name
         pyrefly_cfg.configure();
-        let errors = pyrefly_cfg.root.errors.as_ref().unwrap();
+        let errors = pyrefly_cfg.errors(&ModulePath::filesystem(PathBuf::from("foo.py")));
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideMutableAttribute),
             Severity::Ignore
@@ -216,7 +535,7 @@ mod tests {
 
         // Explicit enable overrides the preset's default after configure()
         pyrefly_cfg.configure();
-        let errors = pyrefly_cfg.root.errors.as_ref().unwrap();
+        let errors = pyrefly_cfg.errors(&ModulePath::filesystem(PathBuf::from("foo.py")));
         assert_eq!(
             errors.severity(ErrorKind::BadOverrideMutableAttribute),
             Severity::Error
@@ -241,7 +560,7 @@ mod tests {
 
         // Explicit enable overrides the legacy preset's Ignore after configure()
         pyrefly_cfg.configure();
-        let errors = pyrefly_cfg.root.errors.as_ref().unwrap();
+        let errors = pyrefly_cfg.errors(&ModulePath::filesystem(PathBuf::from("foo.py")));
         assert_eq!(errors.severity(ErrorKind::UnboundName), Severity::Error);
     }
 
@@ -410,6 +729,10 @@ mod tests {
         assert!(result.is_ok());
         let errors = pyrefly_cfg.root.errors.as_ref().unwrap();
         assert_eq!(errors.severity(ErrorKind::ExplicitAnyUse), Severity::Error);
+        assert_eq!(
+            errors.severity(ErrorKind::AnyFunctionDecorator),
+            Severity::Error
+        );
     }
 
     #[test]
@@ -468,15 +791,14 @@ mod tests {
         let pyright_cfg = default_pyright_config();
 
         let mut pyrefly_cfg = ConfigFile::default();
-        let default_errors = pyrefly_cfg.root.errors.clone();
 
         let error_codes = ErrorCodes;
         let result = error_codes.migrate_from_pyright(&pyright_cfg, &mut pyrefly_cfg);
 
-        // If RuleOverrides.to_config() returns None when all fields are None,
-        // this should fail with an error
-        assert!(result.is_err());
-        assert_eq!(pyrefly_cfg.root.errors, default_errors);
+        result.expect("migration defaults should be available");
+        let errors = pyrefly_cfg.root.errors.expect("root migration defaults");
+        assert_eq!(errors.iter().count(), 1);
+        assert_eq!(errors.severity(ErrorKind::VarianceMismatch), Severity::Warn);
     }
 
     #[test]

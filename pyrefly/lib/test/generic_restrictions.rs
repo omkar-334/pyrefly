@@ -9,6 +9,19 @@ use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
+    test_specialization_identifies_call_parameter,
+    r#"
+def bounded[T: int](first: T, second: T) -> None: ...
+def constrained[T: (int, str)](value: T) -> None: ...
+
+bounded(1, "bad second")  # E: While checking parameter `second`: `str` is not assignable to upper bound `int` of type variable `T`
+bounded(1, *("bad second",))  # E: While checking parameter `second`: `str` is not assignable to upper bound `int` of type variable `T`
+bounded(*("bad first", 1))  # E: `str` is not assignable to upper bound `int` of type variable `T`
+constrained(1.5)  # E: While checking parameter `value`: `float` is not assignable to any of constraints `int`, `str` of type variable `T`
+"#,
+);
+
+testcase!(
     test_quantified_subtyping_no_constraint,
     r#"
 def test[T](x: T) -> None:
@@ -76,7 +89,7 @@ def test[T: B](x: T) -> None:
     b: B = x  # OK
     c: C = x  # E: `T` is not assignable to `C`
 
-test(A())  # E: `A` is not assignable to upper bound `B` of type variable `T`
+test(A())  # E: While checking parameter `x`: `A` is not assignable to upper bound `B` of type variable `T`
 test(B())
 test(C())
  "#,
@@ -96,13 +109,13 @@ class Container[T: B]:
     def __init__(self, x: T) -> None: ...
 
 def bare(x: A) -> Container:  # implicitly Container[Any]
-    return Container(x)  # E: `A` is not assignable to upper bound `B` of type variable `T`
+    return Container(x)  # E: While checking parameter `x`: `A` is not assignable to upper bound `B` of type variable `T`
 
 def explicit_any(x: A) -> Container[Any]:
-    return Container(x)  # E: `A` is not assignable to upper bound `B` of type variable `T`
+    return Container(x)  # E: While checking parameter `x`: `A` is not assignable to upper bound `B` of type variable `T`
 
 def unrelated(x: str) -> Container[Any]:
-    return Container(x)  # E: `str` is not assignable to upper bound `B` of type variable `T`
+    return Container(x)  # E: While checking parameter `x`: `str` is not assignable to upper bound `B` of type variable `T`
  "#,
 );
 
@@ -157,10 +170,10 @@ class Container[T: (int, str)]:
     def __init__(self, x: T) -> None: ...
 
 def returned(x: float) -> Container[Any]:
-    return Container(x)  # E: `float` is not assignable to any of constraints `int`, `str`
+    return Container(x)  # E: While checking parameter `x`: `float` is not assignable to any of constraints `int`, `str` of type variable `T`
 
 def assigned(x: float) -> None:
-    y: Container[Any] = Container(x)  # E: `float` is not assignable to any of constraints `int`, `str`
+    y: Container[Any] = Container(x)  # E: While checking parameter `x`: `float` is not assignable to any of constraints `int`, `str` of type variable `T`
 
 def valid(x: int) -> Container[Any]:
     assert_type(Container(x), Container[int])
@@ -168,7 +181,7 @@ def valid(x: int) -> Container[Any]:
  "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5269
+// https://github.com/pyrefly-org/pyrefly/issues/5269
 testcase!(
     test_bound_with_nested_optional_argument,
     r#"
@@ -246,7 +259,7 @@ class Series[S: int | str]:
     @overload
     def __new__(cls, data: S, dtype: str | None = None) -> Self: ...
     @overload
-    def __new__(cls, data: NA, dtype: str | None = None) -> Series: ...
+    def __new__(cls, data: NA, dtype: str | None = None) -> "Series": ...
     def __new__(cls, data: Any, dtype: Any = None) -> Any: ...
 
 def unhinted() -> None:
@@ -268,10 +281,10 @@ class Pair[T: (int, str)]:
     def __init__(self, left: T, right: T) -> None: ...
 
 def unhinted(left: int | str, right: int | str | bytes) -> None:
-    Pair(left, right)  # E: `int | str` is not assignable to any of constraints `int`, `str`  # E: Argument `bytes | int | str` is not assignable to parameter `right`
+    Pair(left, right)  # E: While checking parameter `left`: `int | str` is not assignable to any of constraints `int`, `str` of type variable `T`  # E: Argument `bytes | int | str` is not assignable to parameter `right`
 
 def hinted(left: int | str, right: int | str | bytes) -> Pair[Any]:
-    return Pair(left, right)  # E: `int | str` is not assignable to any of constraints `int`, `str`  # E: Argument `bytes | int | str` is not assignable to parameter `right`
+    return Pair(left, right)  # E: While checking parameter `left`: `int | str` is not assignable to any of constraints `int`, `str` of type variable `T`  # E: Argument `bytes | int | str` is not assignable to parameter `right`
  "#,
 );
 
@@ -289,7 +302,7 @@ class Box[S: int]:
     def __new__(cls, data: S, extra: int = 0) -> Self: ...
 
 def hinted() -> Box:
-    return Box("s")  # E: `str` is not assignable to upper bound `int` of type variable `S`
+    return Box("s")  # E: While checking parameter `data`: `str` is not assignable to upper bound `int` of type variable `S`
  "#,
 );
 
@@ -368,7 +381,7 @@ def test[T: (B, C)](x: T) -> None:
     c: C = x  # E: `T` is not assignable to `C`
     d: B | C = x  # OK
 
-test(A())  # E: `A` is not assignable to any of constraints `B`, `C` of type variable `T`
+test(A())  # E: While checking parameter `x`: `A` is not assignable to any of constraints `B`, `C` of type variable `T`
 test(B())
 test(C())
 test(D())
@@ -689,7 +702,7 @@ class Foo[T: (A, B)]:
 testcase!(
     test_union_bounded_typevar_with_property_get,
     r#"
-# https://github.com/facebook/pyrefly/issues/869
+# https://github.com/pyrefly-org/pyrefly/issues/869
 from collections import defaultdict
 from typing import assert_type
 
@@ -833,6 +846,176 @@ def not_subscriptable[S: int](x: S) -> None:
 );
 
 testcase!(
+    test_constrained_typevar_method_arguments,
+    r#"
+# https://github.com/pyrefly-org/pyrefly/issues/3621
+from typing import TypeVar, assert_type
+
+class DataFrame:
+    def join(self, other: "DataFrame") -> "DataFrame": ...
+
+class LazyFrame:
+    def join(self, other: "LazyFrame") -> "LazyFrame": ...
+
+Frame = TypeVar("Frame", DataFrame, LazyFrame)
+
+def join_legacy(df1: Frame, df2: Frame) -> Frame:
+    return df1.join(df2)
+
+def join_modern[T: (DataFrame, LazyFrame)](df1: T, df2: T) -> T:
+    assert_type(df1.join(df2), T)
+    assert_type(df1.join(other=df2), T)
+    join = df1.join
+    return join(df2)
+
+assert_type(join_legacy(DataFrame(), DataFrame()), DataFrame)
+assert_type(join_modern(LazyFrame(), LazyFrame()), LazyFrame)
+    "#,
+);
+
+testcase!(
+    test_constrained_typevar_method_arguments_union,
+    r#"
+class A:
+    def merge(self, other: "A | None") -> None: ...
+
+class B:
+    def merge(self, other: "A | B | None") -> None: ...
+
+def merge[T: (A, B)](x: T, y: T) -> None:
+    x.merge(y)
+    x.merge(A())
+    x.merge(None)
+    "#,
+);
+
+testcase!(
+    test_constrained_typevar_method_arguments_invalid,
+    r#"
+class A:
+    def merge(self, other: "A") -> None: ...
+
+class B:
+    def merge(self, other: "B") -> None: ...
+
+def independent[T: (A, B), U: (A, B)](x: T, y: U) -> None:
+    x.merge(y)  # E: Argument `U` is not assignable # E: Argument `U` is not assignable
+
+def concrete[T: (A, B)](x: T, y: A, z: B, union: A | B) -> None:
+    x.merge(y)  # E: Argument `A` is not assignable
+    x.merge(z)  # E: Argument `B` is not assignable
+    x.merge(union)  # E: Argument `A | B` is not assignable # E: Argument `A | B` is not assignable
+
+def bounded[T: A | B](x: T, y: T) -> None:
+    x.merge(y)  # E: Argument `T` is not assignable # E: Argument `T` is not assignable
+    "#,
+);
+
+testcase!(
+    test_constrained_typevar_method_arguments_overload,
+    r#"
+from typing import assert_type, overload
+
+class A:
+    @overload
+    def merge(self, other: "A") -> "A": ...
+    @overload
+    def merge(self, other: None) -> None: ...
+    def merge(self, other: "A | None") -> "A | None": ...
+
+class B:
+    @overload
+    def merge(self, other: "B") -> "B": ...
+    @overload
+    def merge(self, other: None) -> None: ...
+    def merge(self, other: "B | None") -> "B | None": ...
+
+def merge[T: (A, B)](x: T, y: T) -> None:
+    assert_type(x.merge(y), T)
+    assert_type(x.merge(None), None)
+    "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5452
+// `f1` uses final classes, so its constraints are provably disjoint, and checks that a generic
+// method called with an argument of type `T` returns `T`. `h` shows the parameter types printed
+// when an argument is rejected.
+testcase!(
+    test_constrained_typevar_argument_shares_receiver_constraint,
+    r#"
+from typing import AnyStr, assert_type, final
+
+def f(a: AnyStr, b: AnyStr) -> bool:
+    a += b
+    return a.startswith(b)
+
+def g(a: AnyStr, b: AnyStr) -> None:
+    if isinstance(a, bytes):
+        a.startswith(b)
+
+@final
+class A:
+    def pick[S](self, x: S) -> S: ...
+
+@final
+class B:
+    def pick[S](self, x: S) -> S: ...
+
+def f1[T: (A, B)](a: T, b: T) -> None:
+    assert_type(a.pick(b), T)
+
+def h(a: AnyStr) -> None:
+    a.startswith(1)  # E: Argument `Literal[1]` is not assignable to parameter `prefix` with type `Buffer | tuple[Buffer, ...] | AnyStr` # E: Argument `Literal[1]` is not assignable to parameter `prefix` with type `str | tuple[str, ...] | AnyStr`
+    "#,
+);
+
+// `a` and `b` are values of the same constraint, but narrowing `a` to a subclass doesn't narrow
+// `b`: `subclass(MyStr(), "")` is legal, so `b` can be a plain `str`. The parameters have type
+// `Tag` because a parameter of the receiver's own class hits the bug in
+// `test_constrained_typevar_argument_of_receiver_class`.
+testcase!(
+    test_constrained_typevar_argument_rejected_when_receiver_does_not_determine_constraint,
+    r#"
+from typing import AnyStr
+
+class Tag:
+    def tag(self, other: "Tag") -> None: ...
+
+class MyStr(str, Tag): ...
+
+class MyBytes(bytes, Tag): ...
+
+def subclass(a: AnyStr, b: AnyStr) -> None:
+    if isinstance(a, (MyStr, MyBytes)):
+        a.tag(b)  # E: Argument `AnyStr` is not assignable to parameter `other` with type `Tag`
+
+class P: ...
+
+class Q(P, Tag): ...
+
+def overlapping[T: (P, Q)](a: T, b: T) -> None:
+    if isinstance(a, Q):
+        a.tag(b)  # E: Argument `T` is not assignable to parameter `other` with type `Tag`
+    "#,
+);
+
+// `f(MyStr(), "")` is legal, so `b` can be a plain `str` where `m` expects a `MyStr`.
+testcase!(
+    bug = "`a.m(b)` should error because `b` can be a plain `str`",
+    test_constrained_typevar_argument_of_receiver_class,
+    r#"
+from typing import AnyStr
+
+class MyStr(str):
+    def m(self, other: "MyStr") -> None: ...
+
+def f(a: AnyStr, b: AnyStr) -> None:
+    if isinstance(a, MyStr):
+        a.m(b)
+    "#,
+);
+
+testcase!(
     test_typevar_single_constraint_is_error,
     r#"
 from typing import TypeVar
@@ -849,7 +1032,7 @@ def f[T: Literal["foo"]](x: T) -> T: ...
 def g[T: LiteralString](x: T) -> T: ...
 
 assert_type(f("foo"), Literal["foo"])
-assert_type(f("bar"), str) # E: `str` is not assignable to upper bound `Literal['foo']`
+assert_type(f("bar"), str) # E: While checking parameter `x`: `str` is not assignable to upper bound `Literal['foo']` of type variable `T`
 
 assert_type(g("foo"), Literal["foo"])
 assert_type(g("bar"), Literal["bar"])
@@ -919,7 +1102,7 @@ class X: ...
 def f[T: (int, str)](x: T) -> T: ...
 
 # X is not assignable to int or str, so this should error.
-f(X())  # E: `X` is not assignable to any of constraints `int`, `str` of type variable `T`
+f(X())  # E: While checking parameter `x`: `X` is not assignable to any of constraints `int`, `str` of type variable `T`
     "#,
 );
 
@@ -1033,7 +1216,7 @@ testcase!(
 from typing import Callable, Iterable
 def reduce[_S](function: Callable[[_S, _S], _S], iterable: Iterable[_S]) -> _S: ...
 def f[_T: str](arg1: _T, arg2: _T) -> _T: ...
-reduce(f, [1])  # E: `int` is not assignable to upper bound `str` of type variable `_T`
+reduce(f, [1])  # E: While checking parameter `iterable`: `int` is not assignable to upper bound `str` of type variable `_T`
 reduce(f, ["ok"])
     "#,
 );
@@ -1387,12 +1570,12 @@ def go() -> None:
 
     # Case 2: Only got (first) has restriction
     # bounded_str returns T: str, matched against unbounded U from outer unbounded()
-    bounded_str(1)  # E: `int` is not assignable to upper bound `str` of type variable `T`
-    unbounded("1", bounded_str(1))  # E: `int` is not assignable to upper bound `str` of type variable `T`
+    bounded_str(1)  # E: While checking parameter `x`: `int` is not assignable to upper bound `str` of type variable `T`
+    unbounded("1", bounded_str(1))  # E: While checking parameter `x`: `int` is not assignable to upper bound `str` of type variable `T`
 
     # Case 3: Only want (second) has restriction
     # unbounded returns unbounded T, but when passed to bounded_str, must satisfy str bound
-    bounded_str(unbounded(1, 2))  # E: `int` is not assignable to upper bound `str` of type variable `T`
+    bounded_str(unbounded(1, 2))  # E: While checking parameter `a`: `int` is not assignable to upper bound `str` of type variable `T`
 
     # Case 4a: Both have restrictions, compatible (int <: object, str <: object)
     # When bounded_str's T: str is unified with bounded_int's T: int in a context,
@@ -1407,7 +1590,7 @@ def go() -> None:
     # Case 4c: Both have restrictions, incompatible (str and int are not subtypes of each other)
     # bounded_str returns T: str, which must match U: int from apply_both_bounded
     # The bounds str and int are incompatible, so hint matching fails and error is reported
-    apply_both_bounded("a", bounded_str("ok"))  # E: `str` is not assignable to upper bound `int` of type variable `U`
+    apply_both_bounded("a", bounded_str("ok"))  # E: While checking parameter `g`: `str` is not assignable to upper bound `int` of type variable `U`
     "#,
 );
 
@@ -1426,7 +1609,7 @@ def bounded_str[T: str](x: T) -> T:
     return x
 
 def go() -> None:
-    bounded_str(unbounded(1, 2))  # E: `int` is not assignable to upper bound `str` of type variable `T`
+    bounded_str(unbounded(1, 2))  # E: While checking parameter `a`: `int` is not assignable to upper bound `str` of type variable `T`
     "#,
 );
 
@@ -1543,11 +1726,11 @@ f(0, "wrong")  # E: `Literal['wrong']` is not assignable to parameter `y` with t
 );
 
 testcase!(
-    bug = "TODO(https://github.com/facebook/pyrefly/issues/105): error message should also flag `Literal['oops']`",
+    bug = "TODO(https://github.com/pyrefly-org/pyrefly/issues/105): error message should also flag `Literal['oops']`",
     test_multiple_bad_specialization,
     r#"
 def f[T: int](x: T, y: T): ...
-f("oops", None)  # E: `None` is not assignable to upper bound `int`
+f("oops", None)  # E: While checking parameter `y`: `None` is not assignable to upper bound `int` of type variable `T`
     "#,
 );
 
@@ -1562,7 +1745,7 @@ FrameType = TypeVar("FrameType", bound="DataFrame")
 def main(left: DataFrame, right: DataFrame) -> None:
     def func(*a: Iterable[FrameType]) -> None:
         return None
-    func(left, right)  # E: `Series` is not assignable to upper bound `DataFrame`
+    func(left, right)  # E: While checking parameter `a`: `Series` is not assignable to upper bound `DataFrame` of type variable `FrameType`
     "#,
 );
 
@@ -1764,20 +1947,42 @@ testcase!(
 def f[T: (int, str)](x: T) -> T:
     return x
 def g(x: int | str):
-    f(x)  # E: `int | str` is not assignable to any of constraints `int`, `str` of type variable `T`
+    f(x)  # E: While checking parameter `x`: `int | str` is not assignable to any of constraints `int`, `str` of type variable `T`
     "#,
 );
 
 testcase!(
-    test_constrained_identity_function_preserves_typevar,
+    test_constrained_identity_function_with_typevar_argument,
     r#"
 from typing import reveal_type
 def f[T: (bool, int)](x: T) -> T:
     return x
+# `g`'s `T` can be a strict subtype of `bool`, such as `Literal[True]`, but since `f`'s `T` is
+# constrained, `f` only promises to return a `bool`. So `f(x)` has type `bool`, not `T`.
 def g[T: bool](x: T) -> T:
-    return f(x)
+    return f(x)  # E: Returned type `bool` is not assignable to declared return type `T`
 def h[S: str](x: S) -> S:
-    return f(x)  # E: `S` is not assignable to any of constraints `bool`, `int` of type variable `T`
+    return f(x)  # E: While checking parameter `x`: `S` is not assignable to any of constraints `bool`, `int` of type variable `T`
+    "#,
+);
+
+testcase!(
+    test_bounded_typevar_promoted_to_constraint,
+    r#"
+from typing import assert_type
+def f[T: (str, bytes)](x: T) -> T: ...
+def g[S: str](x: S):
+    assert_type(f(x), str)
+    "#,
+);
+
+testcase!(
+    test_constrained_typevar_with_subtype_constraint,
+    r#"
+class MyStr(str): ...
+def f[T: (str, bytes)](x: T) -> T: ...
+def g[U: (MyStr, bytes)](x: U):
+    f(x)  # E: `U` is not assignable to any of constraints `str`, `bytes` of type variable `T`
     "#,
 );
 
@@ -1898,7 +2103,7 @@ class Nested[T: list[str]]:
     def __init__(self, value: T) -> None: ...
 
 def bad(v: list[int]) -> None:
-    x: Nested[list[Any]] = Nested(v)  # E: `list[int]` is not assignable to upper bound `list[str]` of type variable `T`
+    x: Nested[list[Any]] = Nested(v)  # E: While checking parameter `value`: `list[int]` is not assignable to upper bound `list[str]` of type variable `T`
 
 def good(v: list[str]) -> None:
     y: Nested[list[Any]] = Nested(v)
@@ -1922,4 +2127,50 @@ class Nested[T: list[str]]:
 def bad() -> None:
     x: Nested[list[Any]] = Nested([1])  # Should be an error
  "#,
+);
+
+// A bound keeps the type arguments of a class whose own type parameters are restricted, as long
+// as that class does not name the class being defined.
+testcase!(
+    test_bound_keeps_targs_of_restricted_class,
+    r#"
+class Base: ...
+class Sub(Base): ...
+class Bar[U: Base]:
+    value: U
+class Foo[T: Bar[Base]]: ...
+Foo[Bar[Sub]]()  # E: `Bar[Sub]` is not assignable to upper bound `Bar[Base]` of type variable `T`
+Foo[Bar[Base]]()
+"#,
+);
+
+// When the bounds of two classes name each other, the class type that closes the cycle loses its
+// type arguments: `T`'s bound is `Bar`, not `Bar[Base]`.
+testcase!(
+    bug = "A bound in a cycle loses the type arguments that close the cycle",
+    test_bound_cycle_loses_targs,
+    r#"
+from typing import Any
+class Base: ...
+class Sub(Base): ...
+class Foo[T: "Bar[Base]"]: ...
+class Bar[U: "Foo[Any] | Base"]:
+    value: U
+Foo[Bar[Sub]]()  # Should be an error: `Bar[Sub]` is not assignable to `Bar[Base]`
+Foo[int]()  # E: `int` is not assignable to upper bound `Bar` of type variable `T`
+"#,
+);
+
+testcase!(
+    test_recursive_defaults_converge,
+    r#"
+from typing import assert_type
+class Foo[T = "Foo"]: ...
+class Bar[A = "Baz"]: ...
+class Baz[B = "Bar"]: ...
+class Qux[S, D = "Qux[int]"]: ...
+x: Foo = Foo()
+y: Bar = Bar()
+z: Qux[str] = Qux()
+"#,
 );

@@ -5,10 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+pub mod annotation_renderer;
 pub mod dirty;
 pub mod epoch;
 pub mod errors;
 pub mod ide;
+pub mod import_cycles;
 pub mod import_tracker;
 pub mod load;
 pub mod loader;
@@ -24,3 +26,4 @@ pub mod state;
 mod step_slot;
 pub mod steps;
 pub mod subscriber;
+pub mod transaction_manager;

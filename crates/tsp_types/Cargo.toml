@@ -2,10 +2,10 @@
 
 [package]
 name = "tsp_types"
-version = "1.4.0"
+version = "1.6.0-dev.2"
 authors = ["Meta"]
 edition = "2024"
-repository = "https://github.com/facebook/pyrefly"
+repository = "https://github.com/pyrefly-org/pyrefly"
 license = "MIT"
 
 [dependencies]

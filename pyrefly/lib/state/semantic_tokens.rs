@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use lsp_types::SemanticToken;
@@ -17,23 +18,25 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::short_identifier::ShortIdentifier;
-use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
-use pyrefly_types::literal::Lit;
-use pyrefly_types::types::Type;
 use pyrefly_util::visit::Visit as _;
 use regex::Regex;
+use ruff_python_ast::AnyStringFlags;
 use ruff_python_ast::Arguments;
+use ruff_python_ast::Decorator;
 use ruff_python_ast::ExceptHandler;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprContext;
+use ruff_python_ast::ExprName;
+use ruff_python_ast::Identifier;
 use ruff_python_ast::InterpolatedElement;
 use ruff_python_ast::InterpolatedStringElement;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Operator;
 use ruff_python_ast::Pattern;
 use ruff_python_ast::Stmt;
+use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtImport;
 use ruff_python_ast::StmtImportFrom;
 use ruff_python_ast::StringFlags as _;
@@ -45,10 +48,18 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
 use crate::binding::binding::Key;
-use crate::state::lsp::attribute_symbol_kind_from_type;
+use crate::state::lsp::exact_forward_ref;
 
 const SELF_PARAMETER_MODIFIER: SemanticTokenModifiers =
     SemanticTokenModifiers::Custom(Cow::Borrowed("selfParameter"));
+const CLS_PARAMETER_MODIFIER: SemanticTokenModifiers =
+    SemanticTokenModifiers::Custom(Cow::Borrowed("clsParameter"));
+const MAGIC_FUNCTION_MODIFIER: SemanticTokenModifiers =
+    SemanticTokenModifiers::Custom(Cow::Borrowed("magicFunction"));
+const KEYWORD_ARGUMENT_MODIFIER: SemanticTokenModifiers =
+    SemanticTokenModifiers::Custom(Cow::Borrowed("keywordArgument"));
+const DECORATOR_MODIFIER: SemanticTokenModifiers =
+    SemanticTokenModifiers::Custom(Cow::Borrowed("decorator"));
 const BYTE_STRING_MODIFIER: SemanticTokenModifiers =
     SemanticTokenModifiers::Custom(Cow::Borrowed("byteString"));
 const ESCAPE_SEQUENCE_MODIFIER: SemanticTokenModifiers =
@@ -87,7 +98,7 @@ static PRINTF_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Adds the DEFAULT_LIBRARY modifier if the module is a standard library module
 /// (builtins, typing, typing_extensions).
-fn maybe_add_default_library_modifier(
+pub(crate) fn maybe_add_default_library_modifier(
     module: ModuleName,
     modifiers: &mut Vec<SemanticTokenModifiers>,
 ) {
@@ -97,8 +108,28 @@ fn maybe_add_default_library_modifier(
 }
 
 fn maybe_add_self_parameter_modifier(name: &str, modifiers: &mut Vec<SemanticTokenModifiers>) {
-    if name == "self" || name == "cls" {
-        modifiers.push(SELF_PARAMETER_MODIFIER.clone());
+    match name {
+        "self" => modifiers.push(SELF_PARAMETER_MODIFIER.clone()),
+        "cls" => modifiers.push(CLS_PARAMETER_MODIFIER.clone()),
+        _ => {}
+    }
+}
+
+/// Adds the `magicFunction` modifier to a function or method with a dunder name, such as
+/// `__init__`.
+fn maybe_add_magic_function_modifier(
+    name: &str,
+    token_type: &SemanticTokenTypes,
+    modifiers: &mut Vec<SemanticTokenModifiers>,
+) {
+    if matches!(
+        token_type,
+        SemanticTokenTypes::Function | SemanticTokenTypes::Method
+    ) && name.len() > 4
+        && name.starts_with("__")
+        && name.ends_with("__")
+    {
+        modifiers.push(MAGIC_FUNCTION_MODIFIER.clone());
     }
 }
 
@@ -159,6 +190,10 @@ impl SemanticTokensLegends {
             RAW_STRING_MODIFIER.clone(),
             STRING_PREFIX_MODIFIER.clone(),
             TEMPLATE_STRING_MODIFIER.clone(),
+            CLS_PARAMETER_MODIFIER.clone(),
+            MAGIC_FUNCTION_MODIFIER.clone(),
+            KEYWORD_ARGUMENT_MODIFIER.clone(),
+            DECORATOR_MODIFIER.clone(),
         ]
     }
 
@@ -214,19 +249,9 @@ impl SemanticTokensLegends {
                 if cell_idx != limit_cell_idx {
                     return;
                 }
+                let segment_source = &source[segment_range];
                 let start_pos = module_info.to_lsp_position(segment_range.start());
-                let end_pos = module_info.to_lsp_position(segment_range.end());
-                debug_assert_eq!(
-                    start_pos.line, end_pos.line,
-                    "Semantic token segment should be on a single line"
-                );
-                if start_pos.line != end_pos.line {
-                    return;
-                }
-                let length = end_pos.character.saturating_sub(start_pos.character);
-                if length == 0 {
-                    return;
-                }
+                let length = segment_source.encode_utf16().count() as u32;
                 let current_line = start_pos.line;
                 let current_col = start_pos.character;
                 let delta_line = current_line - previous_line;
@@ -255,11 +280,10 @@ impl SemanticTokensLegends {
             let start = token.range.start().to_usize();
             let end = token.range.end().to_usize();
             let token_source = &source[start..end];
-            for line in token_source.split_inclusive('\n') {
-                let line_without_lf = line.strip_suffix('\n').unwrap_or(line);
-                let line_without_ending = line_without_lf
-                    .strip_suffix('\r')
-                    .unwrap_or(line_without_lf);
+            // A lone carriage return also ends a line. A `\r\n` ending splits into a segment
+            // that ends with `\r` and an empty one.
+            for line in token_source.split_inclusive(['\r', '\n']) {
+                let line_without_ending = line.strip_suffix(['\r', '\n']).unwrap_or(line);
                 let segment_end = segment_start
                     + TextSize::try_from(line_without_ending.len())
                         .expect("semantic token segment length must fit in TextSize");
@@ -342,6 +366,29 @@ fn regex_content_ranges(
         .collect()
 }
 
+/// The escape sequences in the content of a string token. A raw string has none, and a byte
+/// string uses the byte escape rules.
+fn escape_sequence_ranges(
+    flags: AnyStringFlags,
+    content_range: TextRange,
+    source: &str,
+) -> Vec<StringContentRange> {
+    if flags.is_raw_string() {
+        return Vec::new();
+    }
+    let escape_regex: &Regex = if flags.is_byte_string() {
+        &BYTE_STRING_ESCAPE
+    } else {
+        &STRING_ESCAPE
+    };
+    regex_content_ranges(
+        escape_regex,
+        content_range,
+        source,
+        &ESCAPE_SEQUENCE_MODIFIER,
+    )
+}
+
 fn collect_interpolated_string_ranges(
     elements: &[InterpolatedStringElement],
     modifiers: &[SemanticTokenModifiers],
@@ -399,58 +446,47 @@ fn collect_interpolated_string_ranges(
     }
 }
 
-/// Classify an attribute's resolved type into a semantic token kind. For a union,
-/// every member must agree on the same kind; any disagreement (or a member that is
-/// a plain attribute) falls back to `PROPERTY`.
-fn attribute_semantic_token_type(ty: Type) -> SemanticTokenTypes {
-    match ty {
-        Type::Union(union) => {
-            let mut members = union.members.into_iter();
-            let Some(first) = members.next() else {
-                return SemanticTokenTypes::Property;
-            };
-            let kind = attribute_semantic_token_type(first);
-            if kind == SemanticTokenTypes::Property {
-                return SemanticTokenTypes::Property;
-            }
-            if members.all(|member| attribute_semantic_token_type(member) == kind) {
-                kind
-            } else {
-                SemanticTokenTypes::Property
-            }
-        }
-        Type::Literal(lit) if matches!(lit.value, Lit::Enum(_)) => SemanticTokenTypes::EnumMember,
-        _ => {
-            attribute_symbol_kind_from_type(&ty)
-                .to_lsp_semantic_token_type_with_modifiers()
-                .0
-        }
-    }
-}
-
 pub struct SemanticTokenWithFullRange {
     pub range: TextRange,
     pub token_type: SemanticTokenTypes,
     pub token_modifiers: Vec<SemanticTokenModifiers>,
 }
 
-pub struct SemanticTokenBuilder {
+pub struct SemanticTokenBuilder<'a> {
+    source: &'a str,
+    /// Whether the binding step parsed the string literal at a range as a forward reference.
+    is_forward_ref: &'a dyn Fn(TextRange) -> bool,
+    /// Whether a name in `Store` context rebinds a name that an earlier definition in the same
+    /// scope binds. Only the first definition gets the `declaration` modifier.
+    is_redefinition: &'a dyn Fn(&ExprName) -> bool,
     tokens: Vec<SemanticTokenWithFullRange>,
     limit_range: Option<TextRange>,
     disabled_ranges: Vec<TextRange>,
+    /// The ranges of the names that decorators call, like `cache` in `@functools.cache`.
+    decorator_names: HashSet<TextRange>,
 }
 
-impl SemanticTokenBuilder {
-    pub fn new(limit_range: Option<TextRange>, mut disabled_ranges: Vec<TextRange>) -> Self {
+impl<'a> SemanticTokenBuilder<'a> {
+    pub fn new(
+        source: &'a str,
+        is_forward_ref: &'a dyn Fn(TextRange) -> bool,
+        is_redefinition: &'a dyn Fn(&ExprName) -> bool,
+        limit_range: Option<TextRange>,
+        mut disabled_ranges: Vec<TextRange>,
+    ) -> Self {
         disabled_ranges.sort_by(|a, b| {
             a.start()
                 .cmp(&b.start())
                 .then_with(|| a.end().cmp(&b.end()))
         });
         Self {
+            source,
+            is_forward_ref,
+            is_redefinition,
             tokens: Vec::new(),
             limit_range,
             disabled_ranges,
+            decorator_names: HashSet::new(),
         }
     }
 
@@ -458,9 +494,12 @@ impl SemanticTokenBuilder {
         &mut self,
         range: TextRange,
         token_type: SemanticTokenTypes,
-        token_modifiers: Vec<SemanticTokenModifiers>,
+        mut token_modifiers: Vec<SemanticTokenModifiers>,
     ) {
         if !range.is_empty() && range_overlaps(self.limit_range, range) {
+            if self.decorator_names.contains(&range) {
+                token_modifiers.push(DECORATOR_MODIFIER.clone());
+            }
             self.tokens.push(SemanticTokenWithFullRange {
                 range,
                 token_type,
@@ -504,8 +543,37 @@ impl SemanticTokenBuilder {
         }
     }
 
+    /// Add only escape sequence tokens, for a client that augments syntax tokens. Such a
+    /// client colors strings itself, but it does not know where escape sequences are.
+    pub fn process_escape_sequences(&mut self, tokens: &Tokens, source: &str) {
+        for token in tokens.iter() {
+            let kind = token.kind();
+            if !matches!(
+                kind,
+                TokenKind::String | TokenKind::FStringMiddle | TokenKind::TStringMiddle
+            ) {
+                continue;
+            }
+            let flags = token.unwrap_string_flags();
+            let prefix_len = if kind == TokenKind::String {
+                flags.prefix().text_len()
+            } else {
+                TextSize::default()
+            };
+            let content_range = TextRange::new(token.start() + prefix_len, token.end());
+            for escape in escape_sequence_ranges(flags, content_range, source) {
+                self.push_if_in_range(
+                    escape.range,
+                    SemanticTokenTypes::String,
+                    vec![escape.modifier],
+                );
+            }
+        }
+    }
+
     /// Add syntax-level semantic tokens, using the AST for interpolated and printf formatting.
-    pub fn process_syntax_tokens(&mut self, tokens: &Tokens, ast: &ModModule, source: &str) {
+    pub fn process_syntax_tokens(&mut self, tokens: &Tokens, ast: &ModModule) {
+        let source = self.source;
         let mut content_ranges = Vec::new();
         let mut punctuation_ranges = Vec::new();
         let mut printf_operands = Vec::new();
@@ -600,21 +668,8 @@ impl SemanticTokenBuilder {
                         );
                     }
                     let content_range = TextRange::new(token.start() + prefix_len, token.end());
-                    let escape_regex: &Regex = if flags.is_byte_string() {
-                        &BYTE_STRING_ESCAPE
-                    } else {
-                        &STRING_ESCAPE
-                    };
-                    let mut token_content_ranges = if flags.is_raw_string() {
-                        Vec::new()
-                    } else {
-                        regex_content_ranges(
-                            escape_regex,
-                            content_range,
-                            source,
-                            &ESCAPE_SEQUENCE_MODIFIER,
-                        )
-                    };
+                    let mut token_content_ranges =
+                        escape_sequence_ranges(flags, content_range, source);
                     if printf_operands
                         .iter()
                         .any(|operand| operand.contains_range(token.range()))
@@ -656,7 +711,11 @@ impl SemanticTokenBuilder {
     fn process_arguments(&mut self, args: &Arguments) {
         for keyword in &args.keywords {
             if let Some(arg) = &keyword.arg {
-                self.push_if_in_range(arg.range, SemanticTokenTypes::Parameter, Vec::new());
+                self.push_if_in_range(
+                    arg.range,
+                    SemanticTokenTypes::Parameter,
+                    vec![KEYWORD_ARGUMENT_MODIFIER.clone()],
+                );
             }
         }
     }
@@ -664,30 +723,34 @@ impl SemanticTokenBuilder {
     fn process_pattern(&mut self, pattern: &Pattern) {
         Ast::pattern_lvalue(pattern, &mut |name| {
             if !Ast::is_synthesized_empty_identifier(name) {
-                self.push_if_in_range(name.range(), SemanticTokenTypes::Variable, Vec::new());
+                self.push_if_in_range(
+                    name.range(),
+                    SemanticTokenTypes::Variable,
+                    vec![SemanticTokenModifiers::Declaration],
+                );
             }
         });
+        self.process_class_pattern_keywords(pattern);
     }
 
-    fn process_attribute_expr(
-        &mut self,
-        attr: &ExprAttribute,
-        get_type_of_attribute: &dyn Fn(TextRange) -> Option<Type>,
-        get_symbol_kind: &dyn Fn(&Key) -> Option<(ModuleName, SymbolKind)>,
-    ) {
-        let kind = get_type_of_attribute(attr.range())
-            .map(attribute_semantic_token_type)
-            .unwrap_or(SemanticTokenTypes::Property);
-        self.push_if_in_range(attr.attr.range(), kind, Vec::new());
-        attr.value
-            .visit(&mut |x| self.process_expr(x, get_type_of_attribute, get_symbol_kind));
+    /// A keyword in a class pattern, like `x` in `case Point(x=0)`, names an attribute.
+    fn process_class_pattern_keywords(&mut self, pattern: &Pattern) {
+        if let Pattern::MatchClass(class_pattern) = pattern {
+            for keyword in &class_pattern.arguments.keywords {
+                self.push_if_in_range(keyword.attr.range, SemanticTokenTypes::Property, Vec::new());
+            }
+        }
+        pattern.recurse(&mut |x| self.process_class_pattern_keywords(x));
     }
 
     fn process_expr(
         &mut self,
         x: &Expr,
-        get_type_of_attribute: &dyn Fn(TextRange) -> Option<Type>,
-        get_symbol_kind: &dyn Fn(&Key) -> Option<(ModuleName, SymbolKind)>,
+        get_attribute_kind: &dyn Fn(
+            &ExprAttribute,
+        )
+            -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
     ) {
         match x {
             Expr::Name(name) => {
@@ -698,62 +761,139 @@ impl SemanticTokenBuilder {
                     ExprContext::Store => Key::Definition(ShortIdentifier::expr_name(name)),
                     _ => Key::BoundName(ShortIdentifier::expr_name(name)),
                 };
-                if let Some((def_module, symbol_kind)) = get_symbol_kind(&key) {
-                    let (token_type, mut token_modifiers) =
-                        symbol_kind.to_lsp_semantic_token_type_with_modifiers();
-                    if symbol_kind == SymbolKind::Parameter {
+                if let Some((token_type, mut token_modifiers)) = get_name_kind(&key) {
+                    if token_type == SemanticTokenTypes::Parameter {
                         maybe_add_self_parameter_modifier(name.id.as_str(), &mut token_modifiers);
                     }
-                    maybe_add_default_library_modifier(def_module, &mut token_modifiers);
+                    maybe_add_magic_function_modifier(
+                        name.id.as_str(),
+                        &token_type,
+                        &mut token_modifiers,
+                    );
+                    if name.ctx == ExprContext::Store && !(self.is_redefinition)(name) {
+                        token_modifiers.push(SemanticTokenModifiers::Declaration);
+                    }
                     self.push_if_in_range(name.range, token_type, token_modifiers);
                 } else if name.ctx == ExprContext::Store {
                     // For Store context (variable definitions), fallback to VARIABLE
                     // even if we can't resolve the symbol kind
-                    self.push_if_in_range(name.range, SemanticTokenTypes::Variable, Vec::new());
+                    self.push_if_in_range(
+                        name.range,
+                        SemanticTokenTypes::Variable,
+                        vec![SemanticTokenModifiers::Declaration],
+                    );
+                }
+            }
+            Expr::StringLiteral(literal) => {
+                if range_overlaps(self.limit_range, literal.range)
+                    && (self.is_forward_ref)(literal.range)
+                    && let Some(parsed) = exact_forward_ref(literal, self.source)
+                {
+                    self.process_expr(&parsed, get_attribute_kind, get_name_kind);
                 }
             }
             Expr::Call(call) => {
                 self.process_arguments(&call.arguments);
-                x.recurse(&mut |x| self.process_expr(x, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |x| self.process_expr(x, get_attribute_kind, get_name_kind));
             }
             Expr::Attribute(attr) => {
-                self.process_attribute_expr(attr, get_type_of_attribute, get_symbol_kind);
+                if range_overlaps(self.limit_range, attr.attr.range())
+                    && let Some((kind, mut modifiers)) = get_attribute_kind(attr)
+                {
+                    maybe_add_magic_function_modifier(attr.attr.as_str(), &kind, &mut modifiers);
+                    self.push_if_in_range(attr.attr.range(), kind, modifiers);
+                }
+                attr.value
+                    .visit(&mut |x| self.process_expr(x, get_attribute_kind, get_name_kind));
             }
             // Comprehensions need special handling because the Visit trait doesn't visit targets
             Expr::ListComp(list_comp) => {
                 for comp in &list_comp.generators {
-                    comp.target.visit(&mut |e| {
-                        self.process_expr(e, get_type_of_attribute, get_symbol_kind)
-                    });
+                    comp.target
+                        .visit(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
                 }
-                x.recurse(&mut |e| self.process_expr(e, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
             }
             Expr::SetComp(set_comp) => {
                 for comp in &set_comp.generators {
-                    comp.target.visit(&mut |e| {
-                        self.process_expr(e, get_type_of_attribute, get_symbol_kind)
-                    });
+                    comp.target
+                        .visit(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
                 }
-                x.recurse(&mut |e| self.process_expr(e, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
             }
             Expr::DictComp(dict_comp) => {
                 for comp in &dict_comp.generators {
-                    comp.target.visit(&mut |e| {
-                        self.process_expr(e, get_type_of_attribute, get_symbol_kind)
-                    });
+                    comp.target
+                        .visit(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
                 }
-                x.recurse(&mut |e| self.process_expr(e, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
             }
             Expr::Generator(generator) => {
                 for comp in &generator.generators {
-                    comp.target.visit(&mut |e| {
-                        self.process_expr(e, get_type_of_attribute, get_symbol_kind)
-                    });
+                    comp.target
+                        .visit(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
                 }
-                x.recurse(&mut |e| self.process_expr(e, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
             }
             _ => {
-                x.recurse(&mut |x| self.process_expr(x, get_type_of_attribute, get_symbol_kind));
+                x.recurse(&mut |x| self.process_expr(x, get_attribute_kind, get_name_kind));
+            }
+        }
+    }
+
+    /// Push a namespace token for each component of a dotted module name that resolves.
+    /// `module_exists` takes the number of leading dots and a dotted module name.
+    fn push_module_name(
+        &mut self,
+        name: &Identifier,
+        level: u32,
+        modifiers: &[SemanticTokenModifiers],
+        module_exists: &dyn Fn(u32, &Name) -> bool,
+    ) {
+        // The name can contain whitespace around the dots, for example `import a . b`.
+        // Then the component offsets are unknown, so the name gets one token.
+        if name.range.len() != text_size(name.id.len()) {
+            if module_exists(level, &name.id) {
+                self.push_if_in_range(
+                    name.range,
+                    SemanticTokenTypes::Namespace,
+                    modifiers.to_vec(),
+                );
+            }
+            return;
+        }
+        let mut end = 0;
+        for component in name.id.split('.') {
+            let start = end;
+            end += component.len();
+            if module_exists(level, &Name::new(&name.id[..end])) {
+                self.push_if_in_range(
+                    TextRange::at(
+                        name.range.start() + text_size(start),
+                        text_size(component.len()),
+                    ),
+                    SemanticTokenTypes::Namespace,
+                    modifiers.to_vec(),
+                );
+            }
+            end += 1;
+        }
+    }
+
+    /// Record the names that a decorator calls: every name of the dotted decorator expression, or
+    /// of its callee when the decorator is a call.
+    fn record_decorator_names(&mut self, decorators: &[Decorator]) {
+        for decorator in decorators {
+            let mut expr = match &decorator.expression {
+                Expr::Call(call) => call.func.as_ref(),
+                expr => expr,
+            };
+            while let Expr::Attribute(attr) = expr {
+                self.decorator_names.insert(attr.attr.range);
+                expr = &attr.value;
+            }
+            if let Expr::Name(name) = expr {
+                self.decorator_names.insert(name.range);
             }
         }
     }
@@ -761,42 +901,72 @@ impl SemanticTokenBuilder {
     fn process_stmt(
         &mut self,
         x: &Stmt,
-        in_class: bool,
-        get_symbol_kind: &dyn Fn(&Key) -> Option<(ModuleName, SymbolKind)>,
+        class_def: Option<&StmtClassDef>,
+        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        module_exists: &dyn Fn(u32, &Name) -> bool,
+        is_readonly_property: &dyn Fn(&StmtClassDef, &Name) -> bool,
     ) {
         match x {
             Stmt::ClassDef(class_def) => {
-                self.push_if_in_range(class_def.name.range, SemanticTokenTypes::Class, Vec::new());
+                self.record_decorator_names(&class_def.decorator_list);
+                let (token_type, mut modifiers) =
+                    get_name_kind(&Key::Definition(ShortIdentifier::new(&class_def.name)))
+                        .unwrap_or((SemanticTokenTypes::Class, Vec::new()));
+                modifiers.push(SemanticTokenModifiers::Declaration);
+                self.push_if_in_range(class_def.name.range, token_type, modifiers);
                 if let Some(type_params) = &class_def.type_params {
                     for tp in &type_params.type_params {
                         self.push_if_in_range(
                             tp.name().range(),
                             SemanticTokenTypes::TypeParameter,
-                            Vec::new(),
+                            vec![SemanticTokenModifiers::Declaration],
                         );
                     }
                 }
-                x.recurse(&mut |x| self.process_stmt(x, true, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(
+                        x,
+                        Some(class_def),
+                        get_name_kind,
+                        module_exists,
+                        is_readonly_property,
+                    )
+                });
             }
             Stmt::FunctionDef(function_def) => {
-                let token_type = if in_class {
-                    SemanticTokenTypes::Method
-                } else {
-                    SemanticTokenTypes::Function
-                };
-                self.push_if_in_range(function_def.name.range, token_type, Vec::new());
+                self.record_decorator_names(&function_def.decorator_list);
+                let (token_type, mut modifiers) =
+                    match get_name_kind(&Key::Definition(ShortIdentifier::new(&function_def.name)))
+                    {
+                        Some(kind) => kind,
+                        None if class_def.is_some() => (SemanticTokenTypes::Method, Vec::new()),
+                        None => (SemanticTokenTypes::Function, Vec::new()),
+                    };
+                maybe_add_magic_function_modifier(
+                    function_def.name.as_str(),
+                    &token_type,
+                    &mut modifiers,
+                );
+                if token_type == SemanticTokenTypes::Property
+                    && let Some(class_def) = class_def
+                    && is_readonly_property(class_def, &function_def.name.id)
+                {
+                    modifiers.push(SemanticTokenModifiers::Readonly);
+                }
+                modifiers.push(SemanticTokenModifiers::Declaration);
+                self.push_if_in_range(function_def.name.range, token_type, modifiers);
                 if let Some(type_params) = &function_def.type_params {
                     for tp in &type_params.type_params {
                         self.push_if_in_range(
                             tp.name().range(),
                             SemanticTokenTypes::TypeParameter,
-                            Vec::new(),
+                            vec![SemanticTokenModifiers::Declaration],
                         );
                     }
                 }
                 // Highlight all parameters as PARAMETER
                 for param in function_def.parameters.iter_non_variadic_params() {
-                    let mut modifiers = Vec::new();
+                    let mut modifiers = vec![SemanticTokenModifiers::Declaration];
                     maybe_add_self_parameter_modifier(
                         param.parameter.name.as_str(),
                         &mut modifiers,
@@ -808,7 +978,7 @@ impl SemanticTokenBuilder {
                     );
                 }
                 if let Some(vararg) = &function_def.parameters.vararg {
-                    let mut modifiers = Vec::new();
+                    let mut modifiers = vec![SemanticTokenModifiers::Declaration];
                     maybe_add_self_parameter_modifier(vararg.name.as_str(), &mut modifiers);
                     self.push_if_in_range(
                         vararg.name.range(),
@@ -817,7 +987,7 @@ impl SemanticTokenBuilder {
                     );
                 }
                 if let Some(kwarg) = &function_def.parameters.kwarg {
-                    let mut modifiers = Vec::new();
+                    let mut modifiers = vec![SemanticTokenModifiers::Declaration];
                     maybe_add_self_parameter_modifier(kwarg.name.as_str(), &mut modifiers);
                     self.push_if_in_range(
                         kwarg.name.range(),
@@ -825,7 +995,16 @@ impl SemanticTokenBuilder {
                         modifiers,
                     );
                 }
-                x.recurse(&mut |x| self.process_stmt(x, false, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(x, None, get_name_kind, module_exists, is_readonly_property)
+                });
+            }
+            Stmt::TypeAlias(type_alias) => {
+                self.push_if_in_range(
+                    TextRange::at(type_alias.start(), text_size("type".len())),
+                    SemanticTokenTypes::Keyword,
+                    Vec::new(),
+                );
             }
             Stmt::Assign(assign) => {
                 if self.is_disabled(assign.range()) {
@@ -834,55 +1013,92 @@ impl SemanticTokenBuilder {
                             self.push_if_in_range(
                                 name.range,
                                 SemanticTokenTypes::Variable,
-                                Vec::new(),
+                                vec![SemanticTokenModifiers::Declaration],
                             );
                         }
                     }
                 }
-                x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(
+                        x,
+                        class_def,
+                        get_name_kind,
+                        module_exists,
+                        is_readonly_property,
+                    )
+                });
             }
             Stmt::Try(stmt_try) => {
                 for ExceptHandler::ExceptHandler(handler) in stmt_try.handlers.iter() {
                     if let Some(name) = &handler.name {
-                        self.push_if_in_range(name.range(), SemanticTokenTypes::Variable, vec![]);
+                        self.push_if_in_range(
+                            name.range(),
+                            SemanticTokenTypes::Variable,
+                            vec![SemanticTokenModifiers::Declaration],
+                        );
                     }
                 }
-                x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(
+                        x,
+                        class_def,
+                        get_name_kind,
+                        module_exists,
+                        is_readonly_property,
+                    )
+                });
             }
             Stmt::With(with) => {
                 for with_item in with.items.iter() {
                     if let Some(name) = &with_item.optional_vars {
-                        self.push_if_in_range(name.range(), SemanticTokenTypes::Variable, vec![]);
+                        self.push_if_in_range(
+                            name.range(),
+                            SemanticTokenTypes::Variable,
+                            vec![SemanticTokenModifiers::Declaration],
+                        );
                     }
                 }
-                x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(
+                        x,
+                        class_def,
+                        get_name_kind,
+                        module_exists,
+                        is_readonly_property,
+                    )
+                });
             }
             Stmt::Match(stmt_match) => {
                 for case in &stmt_match.cases {
                     self.process_pattern(&case.pattern);
                 }
-                x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind));
+                x.recurse(&mut |x| {
+                    self.process_stmt(
+                        x,
+                        class_def,
+                        get_name_kind,
+                        module_exists,
+                        is_readonly_property,
+                    )
+                });
             }
             Stmt::Import(StmtImport { names, .. }) => {
                 for alias in names {
                     // For `import X`, look up the import to get defaultLibrary modifier.
                     // For dotted imports like `import x.y`, the key uses just the first component,
                     // but we can't easily extract that from the AST here, so skip the lookup.
-                    let mut modifiers = vec![];
-                    if !alias.name.id.contains('.') {
+                    let modifiers = if alias.name.id.contains('.') {
+                        Vec::new()
+                    } else {
                         let import_key =
                             Key::Import(Box::new((Name::new(&alias.name.id), alias.name.range)));
-                        if let Some((def_module, _)) = get_symbol_kind(&import_key) {
-                            maybe_add_default_library_modifier(def_module, &mut modifiers);
-                        }
-                    }
-                    self.push_if_in_range(
-                        alias.name.range,
-                        SemanticTokenTypes::Namespace,
-                        modifiers.clone(),
-                    );
+                        get_name_kind(&import_key).map_or(Vec::new(), |(_, modifiers)| modifiers)
+                    };
+                    self.push_module_name(&alias.name, 0, &modifiers, module_exists);
                     // If there's an alias, also highlight that as NAMESPACE
-                    if let Some(asname) = &alias.asname {
+                    if let Some(asname) = &alias.asname
+                        && module_exists(0, &alias.name.id)
+                    {
                         self.push_if_in_range(
                             asname.range,
                             SemanticTokenTypes::Namespace,
@@ -891,18 +1107,20 @@ impl SemanticTokenBuilder {
                     }
                 }
             }
-            Stmt::ImportFrom(StmtImportFrom { module, names, .. }) => {
+            Stmt::ImportFrom(StmtImportFrom {
+                module,
+                names,
+                level,
+                ..
+            }) => {
                 if let Some(module) = module {
-                    self.push_if_in_range(module.range, SemanticTokenTypes::Namespace, vec![]);
+                    self.push_module_name(module, *level, &[], module_exists);
                 }
                 for alias in names {
                     // Look up the symbol kind using the bound name's key
                     let bound_name = alias.asname.as_ref().unwrap_or(&alias.name);
                     let def_key = Key::Definition(ShortIdentifier::new(bound_name));
-                    if let Some((def_module, symbol_kind)) = get_symbol_kind(&def_key) {
-                        let (token_type, mut token_modifiers) =
-                            symbol_kind.to_lsp_semantic_token_type_with_modifiers();
-                        maybe_add_default_library_modifier(def_module, &mut token_modifiers);
+                    if let Some((token_type, token_modifiers)) = get_name_kind(&def_key) {
                         // If there's an alias, highlight the original name with the resolved type
                         if alias.asname.is_some() {
                             self.push_if_in_range(
@@ -912,48 +1130,73 @@ impl SemanticTokenBuilder {
                             );
                         }
                         self.push_if_in_range(bound_name.range, token_type, token_modifiers);
-                    } else {
-                        // Fallback to NAMESPACE if we can't resolve
-                        if alias.asname.is_some() {
-                            self.push_if_in_range(
-                                alias.name.range,
-                                SemanticTokenTypes::Namespace,
-                                vec![],
-                            );
-                        }
-                        self.push_if_in_range(
-                            bound_name.range,
-                            SemanticTokenTypes::Namespace,
-                            vec![],
-                        );
                     }
                 }
             }
-            Stmt::AnnAssign(ann_assign) => {
-                if let Expr::Name(name) = &*ann_assign.target {
-                    self.push_if_in_range(name.range, SemanticTokenTypes::Variable, vec![]);
-                }
-                x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind));
-            }
-            _ => x.recurse(&mut |x| self.process_stmt(x, in_class, get_symbol_kind)),
+            _ => x.recurse(&mut |x| {
+                self.process_stmt(
+                    x,
+                    class_def,
+                    get_name_kind,
+                    module_exists,
+                    is_readonly_property,
+                )
+            }),
         }
     }
 
     pub fn process_ast(
         &mut self,
         ast: &ModModule,
-        get_type_of_attribute: &dyn Fn(TextRange) -> Option<Type>,
-        get_symbol_kind: &dyn Fn(&Key) -> Option<(ModuleName, SymbolKind)>,
+        get_attribute_kind: &dyn Fn(
+            &ExprAttribute,
+        )
+            -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        get_name_kind: &dyn Fn(&Key) -> Option<(SemanticTokenTypes, Vec<SemanticTokenModifiers>)>,
+        module_exists: &dyn Fn(u32, &Name) -> bool,
+        is_readonly_property: &dyn Fn(&StmtClassDef, &Name) -> bool,
     ) {
         for s in &ast.body {
-            self.process_stmt(s, false, get_symbol_kind);
+            self.process_stmt(s, None, get_name_kind, module_exists, is_readonly_property);
         }
-        ast.visit(&mut |e| self.process_expr(e, get_type_of_attribute, get_symbol_kind));
+        ast.visit(&mut |e| self.process_expr(e, get_attribute_kind, get_name_kind));
     }
 
+    /// Sort the tokens by start. Tokens must not overlap, so a string token is split around the
+    /// tokens inside it, such as the names in a forward reference.
     pub fn all_tokens_sorted(self) -> Vec<SemanticTokenWithFullRange> {
-        let mut tokens = self.tokens;
-        tokens.sort_by_key(|a| a.range.start());
+        let (strings, mut tokens): (Vec<_>, Vec<_>) = self
+            .tokens
+            .into_iter()
+            .partition(|token| token.token_type == SemanticTokenTypes::String);
+        tokens.sort_by_key(|token| token.range.start());
+        let strings: Vec<_> = strings
+            .into_iter()
+            .flat_map(|string| {
+                let first =
+                    tokens.partition_point(|token| token.range.start() < string.range.start());
+                let mut start = string.range.start();
+                let mut segments = Vec::new();
+                for inner in tokens[first..]
+                    .iter()
+                    .take_while(|token| token.range.end() <= string.range.end())
+                {
+                    segments.push(TextRange::new(start, inner.range.start()));
+                    start = inner.range.end();
+                }
+                segments.push(TextRange::new(start, string.range.end()));
+                segments
+                    .into_iter()
+                    .filter(|range| !range.is_empty())
+                    .map(move |range| SemanticTokenWithFullRange {
+                        range,
+                        token_type: SemanticTokenTypes::String,
+                        token_modifiers: string.token_modifiers.clone(),
+                    })
+            })
+            .collect();
+        tokens.extend(strings);
+        tokens.sort_by_key(|token| token.range.start());
         tokens
     }
 }

@@ -14,6 +14,7 @@ from typing import (
     Generic,
     Iterable,
     Iterator,
+    Literal,
     overload,
     Self,
     TYPE_CHECKING,
@@ -168,9 +169,12 @@ class Module:
     def train(self, mode: bool = True) -> Self: ...
     def eval(self) -> Self: ...
     def modules(self) -> Iterator[Module]: ...
+    def children(self) -> Iterator[Module]: ...
+    def named_children(self) -> Iterator[tuple[str, Module]]: ...
+    def get_submodule(self, target: str) -> Module: ...
     def parameters(self, recurse: bool = True) -> Iterator[Parameter]: ...
     def named_parameters(
-        self, prefix: str = "", recurse: bool = True
+        self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True
     ) -> Iterator[tuple[str, Parameter]]: ...
     def state_dict(
         self,
@@ -180,25 +184,51 @@ class Module:
     ) -> dict[str, Tensor]: ...
     def load_state_dict(
         self,
-        state_dict: dict[str, Tensor],
+        state_dict: Mapping[str, Any],
         strict: bool = True,
         assign: bool = False,
     ) -> Any: ...
+    @overload
     def _register_load_state_dict_pre_hook(
         self,
-        hook: Callable[[dict[str, Tensor], str], None],
-        with_module: bool = False,
-    ) -> Any:
-        """Register a hook to be called before loading state_dict."""
-        ...
+        hook: Callable[
+            [
+                dict[str, Any],
+                str,
+                dict[str, Any],
+                bool,
+                list[str],
+                list[str],
+                list[str],
+            ],
+            object,
+        ],
+        with_module: Literal[False] = False,
+    ) -> Any: ...
+    @overload
+    def _register_load_state_dict_pre_hook(
+        self,
+        hook: Callable[
+            [
+                Module,
+                dict[str, Any],
+                str,
+                dict[str, Any],
+                bool,
+                list[str],
+                list[str],
+                list[str],
+            ],
+            object,
+        ],
+        with_module: Literal[True],
+    ) -> Any: ...
 
 class Parameter[Shape: IntTuple = IntTuple](Tensor[Shape]):
     @overload
-    def __new__(
-        cls, data: Tensor[Shape], requires_grad: bool = True
-    ) -> Parameter[Shape]: ...
+    def __new__(cls, data: Tensor[Shape], requires_grad: bool = True) -> Self: ...
     @overload
-    def __new__(cls, data: None = None, requires_grad: bool = True) -> Parameter: ...
+    def __new__(cls, data: None = None, requires_grad: bool = True) -> Self: ...
     def __radd__[OtherShape: IntTuple = []](
         self, other: _TensorLike[OtherShape]
     ) -> Tensor[broadcast(OtherShape, Shape)]: ...
@@ -270,6 +300,17 @@ class Embedding[NUM_EMB: IntVar, EMB_DIM: IntVar](Module):
         device: Any = None,
         dtype: Any = None,
     ) -> None: ...
+    @classmethod
+    def from_pretrained[N: IntVar, D: IntVar](
+        cls,
+        embeddings: Tensor[[N, D]],
+        freeze: bool = True,
+        padding_idx: int | None = None,
+        max_norm: float | None = None,
+        norm_type: float = 2.0,
+        scale_grad_by_freq: bool = False,
+        sparse: bool = False,
+    ) -> Embedding[N, D]: ...
 
     # 1D input: [T] -> [T, EMB_DIM]
     @overload
@@ -284,11 +325,20 @@ class Embedding[NUM_EMB: IntVar, EMB_DIM: IntVar](Module):
 # ModuleDict
 class ModuleDict[T](Module):
     """Holds submodules in a dictionary"""
+
+    # A TypedDict is only assignable to `Mapping[str, object]`, which does not satisfy
+    # the `Module` bound, so typed module dictionaries select the second overload and
+    # keep their per-key module types.
+    @overload
+    def __init__[M: Module](self: ModuleDict[M], modules: Mapping[str, M]) -> None: ...
+    @overload
     def __init__(self, modules: T | None = None) -> None: ...
     def __getitem__(self, key: str) -> T: ...
     def __setitem__(self, key: str, module: Module) -> None: ...
     def __getattr__(self, name: str) -> T: ...  # Support attribute access
     def __iter__(self) -> Iterator[str]: ...
+    def __contains__(self, key: str) -> bool: ...
+    def __len__(self) -> int: ...
     def keys(self) -> Iterator[str]: ...
     def items(self) -> Iterator[tuple[str, T]]: ...
     def values(self) -> Iterator[T]: ...
@@ -302,7 +352,11 @@ class Sequential[*Ms](Module):
     """
     def __init__(self, *args: *Ms) -> None: ...
     def forward(self, input: Tensor) -> Tensor: ...
+    # The concatenated module types are not tracked, so the result is gradual.
+    def __add__(self, other: Sequential) -> Sequential: ...
+    def __iadd__(self, other: Sequential) -> Sequential: ...
     def __iter__(self) -> Iterator[Module]: ...
+    def __len__(self) -> int: ...
 
 # ModuleList container
 class ModuleList[T](Module):
@@ -461,59 +515,32 @@ class GroupNorm(Module):
     ) -> None: ...
     def forward[S: IntTuple](self, input: Tensor[S]) -> Tensor[S]: ...
 
-class BatchNorm1d(Module):
+class _BatchNorm(Module):
+    """Common base of the batch normalization modules"""
+
+    weight: Tensor
+    bias: Tensor
+
+    def __init__(
+        self,
+        num_features: int,
+        eps: float = 1e-5,
+        momentum: float = 0.1,
+        affine: bool = True,
+        track_running_stats: bool = True,
+        device: Any = None,
+        dtype: Any = None,
+    ) -> None: ...
+    def forward[S: IntTuple](self, input: Tensor[S]) -> Tensor[S]: ...
+
+class BatchNorm1d(_BatchNorm):
     """Applies Batch Normalization over a 2D or 3D input"""
 
-    weight: Tensor
-    bias: Tensor
-
-    def __init__(
-        self,
-        num_features: int,
-        eps: float = 1e-5,
-        momentum: float = 0.1,
-        affine: bool = True,
-        track_running_stats: bool = True,
-        device: Any = None,
-        dtype: Any = None,
-    ) -> None: ...
-    def forward[S: IntTuple](self, input: Tensor[S]) -> Tensor[S]: ...
-
-class BatchNorm2d(Module):
+class BatchNorm2d(_BatchNorm):
     """Applies Batch Normalization over a 4D input"""
 
-    weight: Tensor
-    bias: Tensor
-
-    def __init__(
-        self,
-        num_features: int,
-        eps: float = 1e-5,
-        momentum: float = 0.1,
-        affine: bool = True,
-        track_running_stats: bool = True,
-        device: Any = None,
-        dtype: Any = None,
-    ) -> None: ...
-    def forward[S: IntTuple](self, input: Tensor[S]) -> Tensor[S]: ...
-
-class BatchNorm3d(Module):
+class BatchNorm3d(_BatchNorm):
     """Applies Batch Normalization over a 5D input"""
-
-    weight: Tensor
-    bias: Tensor
-
-    def __init__(
-        self,
-        num_features: int,
-        eps: float = 1e-5,
-        momentum: float = 0.1,
-        affine: bool = True,
-        track_running_stats: bool = True,
-        device: Any = None,
-        dtype: Any = None,
-    ) -> None: ...
-    def forward[S: IntTuple](self, input: Tensor[S]) -> Tensor[S]: ...
 
 class InstanceNorm1d(Module):
     """Applies Instance Normalization over a 3D input"""
@@ -603,14 +630,16 @@ class Conv1d[
     InC: IntVar,
     OutC: IntVar,
     K: IntVar,
-    S: IntVar = 1,
-    P: IntVar = 0,
-    D: IntVar = 1,
+    S: IntVar = int,
+    P: IntVar = int,
+    D: IntVar = int,
 ](Module):
     """1D convolution. Tracks channel and spatial dimensions.
 
     Type parameters S, P, D are bound from constructor arguments via _Int[T].
-    PEP 696 defaults (S=1, P=0, D=1) apply when arguments are omitted.
+    Omitted arguments use their precise scalar defaults. The gradual class
+    defaults apply only when a control is not bound, as in an unparameterized
+    subclass. String padding leaves the output length gradual.
     """
 
     weight: Tensor[[OutC, InC, K]]
@@ -621,7 +650,7 @@ class Conv1d[
         out_channels: _Int[OutC],
         kernel_size: _Int[K],
         stride: _Int[S] = 1,
-        padding: _Int[P] = 0,
+        padding: _Int[P] | str = 0,
         dilation: _Int[D] = 1,
         groups: int = 1,
         bias: bool = True,
@@ -637,14 +666,16 @@ class Conv2d[
     InC: IntVar,
     OutC: IntVar,
     K: IntVar,
-    S: IntVar = 1,
-    P: IntVar = 0,
-    D: IntVar = 1,
+    S: IntVar = int,
+    P: IntVar = int,
+    D: IntVar = int,
 ](Module):
     """2D convolution. Tracks channel and spatial dimensions.
 
     Type parameters S, P, D are bound from constructor arguments via _Int[T].
-    PEP 696 defaults (S=1, P=0, D=1) apply when arguments are omitted.
+    Omitted arguments use their precise scalar defaults. The gradual class
+    defaults apply only when a control is not bound, as in an unparameterized
+    subclass.
 
     kernel_size, stride, padding, and dilation also accept tuple[int, int]
     for per-axis values.  When a tuple is passed the corresponding type
@@ -807,16 +838,18 @@ class ConvTranspose2d[
 class ConvTranspose3d[
     InC: IntVar,
     OutC: IntVar,
-    K: IntVar,
-    S: IntVar = 1,
-    P: IntVar = 0,
-    OP: IntVar = 0,
-    D: IntVar = 1,
+    K: IntVar = int,
+    S: IntVar = int,
+    P: IntVar = int,
+    OP: IntVar = int,
+    D: IntVar = int,
 ](Module):
-    """3D transposed convolution. Tracks channel and spatial dimensions.
+    """3D transposed convolution with precise scalar-argument shape tracking.
 
     Type parameters S, P, OP, D are bound from constructor arguments via _Int[T].
-    PEP 696 defaults apply when arguments are omitted.
+    Omitted arguments use their precise scalar defaults. Tuple-valued dimensions
+    leave the corresponding spatial output dimensions gradual, as do type
+    parameters omitted from an explicit annotation.
     """
 
     weight: Tensor[[InC, OutC, K, K, K]]
@@ -825,13 +858,13 @@ class ConvTranspose3d[
         self,
         in_channels: _Int[InC],
         out_channels: _Int[OutC],
-        kernel_size: _Int[K],
-        stride: _Int[S] = 1,
-        padding: _Int[P] = 0,
-        output_padding: _Int[OP] = 0,
+        kernel_size: _Int[K] | tuple[int, int, int],
+        stride: _Int[S] | tuple[int, int, int] = 1,
+        padding: _Int[P] | tuple[int, int, int] = 0,
+        output_padding: _Int[OP] | tuple[int, int, int] = 0,
         groups: int = 1,
         bias: bool = True,
-        dilation: _Int[D] = 1,
+        dilation: _Int[D] | tuple[int, int, int] = 1,
         padding_mode: str = "zeros",
         device: Any = None,
         dtype: Any = None,
@@ -1011,8 +1044,11 @@ class AdaptiveMaxPool1d[OL: IntVar](Module):
         self, input: Tensor[[B, C, Any]]
     ) -> Tensor[[B, C, OL]]: ...
 
-class AdaptiveMaxPool2d[OH: IntVar, OW: IntVar](Module):
+class AdaptiveMaxPool2d[OH: IntVar, OW: IntVar = OH](Module):
     """2D adaptive max pooling"""
+    @overload
+    def __init__(self, output_size: _Int[OH], return_indices: bool = False) -> None: ...
+    @overload
     def __init__(
         self, output_size: tuple[_Int[OH], _Int[OW]], return_indices: bool = False
     ) -> None: ...
@@ -1095,7 +1131,7 @@ class LSTM[
         """Reset parameter data pointer for CUDA contiguous memory. No-op on CPU."""
         ...
     def forward[Shape: IntTuple](
-        self, input: Tensor[Shape]
+        self, input: Tensor[Shape], hx: tuple[Tensor, Tensor] | None = None
     ) -> tuple[
         Tensor[gru_output_shape(Shape, InputSize, HiddenSize, Bidirectional)],
         tuple[
@@ -1403,7 +1439,9 @@ class Flatten[StartDim: Flag[int], EndDim: Flag[int]](Module):
 
 class Unflatten(Module):
     """Unflattens a dimension"""
-    def __init__(self, dim: int | str, unflattened_size: tuple[int, ...]) -> None: ...
+    def __init__(
+        self, dim: int | str, unflattened_size: tuple[int, ...] | list[int]
+    ) -> None: ...
     def forward(self, input: Tensor) -> Tensor: ...
 
 class ReflectionPad2d[Padding: Flag[int]](Module):

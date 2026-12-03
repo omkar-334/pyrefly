@@ -9,16 +9,17 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
+use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::class::ClassType;
-use pyrefly_types::equality::TypeEq;
-use pyrefly_types::equality::TypeEqCtx;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::special_form::SpecialForm;
 use pyrefly_types::type_info::TypeInfo;
-use pyrefly_types::typed_dict::TypedDict;
+use pyrefly_util::display::DisplayWith;
+use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::commas_iter;
 use ruff_python_ast::Expr;
 use ruff_text_size::Ranged;
@@ -37,6 +38,7 @@ use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
 use crate::types::class::Class;
+use crate::types::env::TypeEnv;
 use crate::types::quantified::Quantified;
 use crate::types::tuple::Tuple;
 use crate::types::types::Type;
@@ -51,12 +53,14 @@ use crate::types::types::Type;
 ///
 /// The reason this is tracked separately from `ClassMetadata` is to avoid the possibility of
 /// cycles when type arguments of the base classes may depend on the class itself.
-#[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, TypeEq, Default)]
 pub struct ClassBases {
     /// The direct base types in the base class list
     base_types: Box<[ClassType]>,
-    /// Source ranges for each base type (parallel array, same length as base_types)
-    base_ranges: Box<[TextRange]>,
+    /// The position of each base type in the class's base class list (parallel array, same length
+    /// as base_types), or `None` for the synthesized TypedDict fallback. Consumers look up the
+    /// source range in the class's bindings, so an edit that moves the class leaves this unchanged.
+    base_positions: Box<[Option<u32>]>,
     /// The first tuple ancestor, if there is one in the inheritance tree.
     ///
     /// This is recursively computed, not just a direct tuple base. We throw an error and keep only
@@ -69,20 +73,10 @@ pub struct ClassBases {
 
 static RECURSIVE_CLASS_BASES: LazyLock<ClassBases> = LazyLock::new(|| ClassBases {
     base_types: Box::new([]),
-    base_ranges: Box::new([]),
+    base_positions: Box::new([]),
     tuple_ancestor: None,
     has_pydantic_strict_metadata: false,
 });
-
-/// Manual TypeEq implementation that ignores base_ranges.
-/// TextRange contains source positions which shouldn't affect interface equality.
-impl TypeEq for ClassBases {
-    fn type_eq(&self, other: &Self, ctx: &mut TypeEqCtx) -> bool {
-        TypeEq::type_eq(&self.base_types, &other.base_types, ctx)
-            && TypeEq::type_eq(&self.tuple_ancestor, &other.tuple_ancestor, ctx)
-            && self.has_pydantic_strict_metadata == other.has_pydantic_strict_metadata
-    }
-}
 
 impl ClassBases {
     pub fn recursive() -> &'static Self {
@@ -97,9 +91,21 @@ impl ClassBases {
         self.base_types.iter()
     }
 
-    /// Iterate over base types with their source ranges.
-    pub fn iter_with_ranges(&self) -> impl Iterator<Item = (&ClassType, TextRange)> {
-        self.base_types.iter().zip(self.base_ranges.iter().copied())
+    /// Iterate over the base types that appear in the class's base class list, with their
+    /// position in that list. `AnswersSolver::class_base_range` gives the source range.
+    pub fn iter_with_positions(&self) -> impl Iterator<Item = (&ClassType, usize)> {
+        self.iter_all_with_positions()
+            .filter_map(|(base, position)| Some((base, position?)))
+    }
+
+    /// Iterate over all bases, including synthesized entries without a source position.
+    pub(crate) fn iter_all_with_positions(
+        &self,
+    ) -> impl Iterator<Item = (&ClassType, Option<usize>)> {
+        self.base_types
+            .iter()
+            .zip(&self.base_positions)
+            .map(|(base, position)| (base, position.map(|index| index as usize)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,9 +117,13 @@ impl ClassBases {
     }
 }
 
-impl fmt::Display for ClassBases {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ClassBases({})", commas_iter(|| self.base_types.iter()))
+impl<'e> DisplayWith<dyn TypeEnv + 'e> for ClassBases {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, env: &(dyn TypeEnv + 'e)) -> fmt::Result {
+        write!(
+            f,
+            "ClassBases({})",
+            commas_iter(|| self.base_types.iter().map(|b| b.display_with(env)))
+        )
     }
 }
 
@@ -129,9 +139,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> (Type, bool) {
         if let Type::Var(v) = base {
-            base = self.solver().force_var(v);
+            base = self.solver().force_var(v, self);
         }
-        if matches!(&base, Type::ClassDef(t) if t.name() == "tuple") {
+        if matches!(&base, Type::ClassDef(t) if t.name(self) == "tuple") {
             base = self
                 .heap
                 .mk_type_of(self.heap.mk_special_form(SpecialForm::Tuple));
@@ -210,7 +220,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ErrorKind::UnsupportedOperation,
                 format!(
                     "`{}` is not a subscriptable type on base class list",
-                    self.for_display(t)
+                    self.display(t)
                 ),
             ),
         };
@@ -218,6 +228,41 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn base_class_expr_infer(
+        &self,
+        expr: &BaseClassExpr,
+        direct_base: bool,
+        errors: &ErrorCollector,
+    ) -> (TypeInfo, bool) {
+        if let Some(comment) = self
+            .bindings()
+            .shape_declarations
+            .comment_targets
+            .get(&expr.range())
+        {
+            let base_context = TypeFormContext::BaseClassList;
+            let context = if direct_base {
+                base_context
+            } else {
+                TypeFormContext::TypeArgument(&base_context)
+            };
+            let ty = self.comment_shaped_type(&expr.to_expr(), comment, context, errors);
+            // Preserve strict-alias metadata and the direct `int` base without repeating
+            // missing-argument errors that the comment's additional arguments may resolve.
+            let base_errors = self.error_collector();
+            let (base, nested_strict) =
+                self.base_class_expr_infer_without_shape_comment(expr, direct_base, &base_errors);
+            let has_strict =
+                nested_strict || self.is_type_alias_with_pydantic_strict_metadata(base.ty());
+            let inherited = match ty {
+                Type::Int(_) if direct_base => base.into_ty(),
+                ty => self.heap.mk_type_of(ty),
+            };
+            return (TypeInfo::of_ty(inherited), has_strict);
+        }
+        self.base_class_expr_infer_without_shape_comment(expr, direct_base, errors)
+    }
+
+    fn base_class_expr_infer_without_shape_comment(
         &self,
         expr: &BaseClassExpr,
         direct_base: bool,
@@ -280,6 +325,53 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// Comments may specialize a written base, but cannot change its nominal ancestry.
+    pub(crate) fn preserve_comment_base_identity(
+        &self,
+        base: &BaseClassExpr,
+        ty: Type,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let Some(&comment_range) = self
+            .bindings()
+            .shape_declarations
+            .commented_bases
+            .get(&base.range())
+        else {
+            return ty;
+        };
+        let metadata_errors = self.error_collector();
+        let nominal = self.base_class_expr_infer_for_metadata(base, &metadata_errors);
+        let Some(original) = self.untype_opt(nominal, base.range(), &metadata_errors) else {
+            return ty;
+        };
+        let class_of = |ty: &Type| match ty {
+            Type::ClassType(class) => Some(class.class_object().dupe()),
+            Type::Tuple(_) => Some(self.stdlib.tuple_object().dupe()),
+            Type::Int(_) => Some(self.stdlib.int().class_object().dupe()),
+            _ => None,
+        };
+        if let Some(original_class) = class_of(&original) {
+            let same_class = match class_of(&ty) {
+                Some(class) => class == original_class,
+                None => ty.is_any(),
+            };
+            if !same_class {
+                self.error(
+                    errors,
+                    comment_range,
+                    ErrorKind::InvalidAnnotation,
+                    "A shape comment cannot change the nominal base class".to_owned(),
+                );
+                return original;
+            }
+            if matches!(ty, Type::Int(_)) {
+                return original;
+            }
+        }
+        ty
+    }
+
     fn is_type_alias_with_pydantic_strict_metadata(&self, ty: &Type) -> bool {
         if let Type::TypeAlias(ta) = ty {
             let alias = self.get_type_alias(ta);
@@ -313,10 +405,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .is_type_alias_with_pydantic_strict_metadata(inferred_ty.ty())
             || has_strict_from_infer;
         let ty = self.untype(inferred_ty.into_ty(), range, errors);
-        (
-            self.validate_type_form(ty, range, type_form_context, errors),
-            has_pydantic_strict_metadata,
-        )
+        let ty = if matches!(type_form_context, TypeFormContext::BaseClassList) {
+            self.preserve_comment_base_identity(base_expr, ty, errors)
+        } else {
+            ty
+        };
+        let ty = self.validate_type_form(ty, range, type_form_context, errors);
+        (ty, has_pydantic_strict_metadata)
     }
 
     /// Replace raw legacy type variables in a call-base type with the class's type parameters.
@@ -372,9 +467,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let fake_error_collector = ErrorCollector::new(self.module().dupe(), ErrorStyle::Never);
         let mut has_pydantic_strict_metadata = false;
 
-        let base_types_with_ranges = bases
+        let base_types_with_positions = bases
             .iter()
-            .filter_map(|x| match x {
+            .enumerate()
+            .filter_map(|(base_position, x)| match x {
                 BaseClass::BaseClassExpr(x) => {
                     let (mut ty, base_has_strict) = self.base_class_expr_untype(
                         x,
@@ -389,7 +485,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     if !is_new_type {
                         self.check_legacy_typevar_scoping(&mut ty, x.range(), errors);
                     }
-                    Some((ty, x.range()))
+                    Some((ty, base_position))
                 }
                 BaseClass::Call(x) => {
                     let mut ty = self.expr_untype(
@@ -399,17 +495,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     );
                     self.quantify_call_base_legacy_typevars(&mut ty, x.range());
                     self.check_legacy_typevar_scoping(&mut ty, x.range(), errors);
-                    Some((ty, x.range()))
+                    Some((ty, base_position))
                 }
                 BaseClass::NamedTuple(..) => Some((
                     self.heap
                         .mk_class_type(self.stdlib.named_tuple_fallback().clone()),
-                    x.range(),
+                    base_position,
                 )),
                 BaseClass::SynthesizedBase(class_idx, _) => {
                     self.get_idx(*class_idx).0.as_ref().map(|cls| {
                         let ct = self.promote_nontypeddict_silently_to_classtype(cls);
-                        (self.heap.mk_class_type(ct), x.range())
+                        (self.heap.mk_class_type(ct), base_position)
                     })
                 }
                 BaseClass::TypeOf(inner_expr, _) => {
@@ -425,12 +521,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             let class_obj = c.class_object();
                             let metadata = self.get_metadata_for_class(class_obj);
                             let metaclass_ct = metadata.metaclass(self.stdlib);
-                            Some((self.heap.mk_class_type(metaclass_ct.clone()), x.range()))
+                            Some((self.heap.mk_class_type(metaclass_ct.clone()), base_position))
                         }
                         None => {
                             // X is an instance. type(X) = its class.
                             match ty.ty() {
-                                Type::ClassType(_) => Some((ty.into_ty(), x.range())),
+                                Type::ClassType(_) => Some((ty.into_ty(), base_position)),
                                 _ => None,
                             }
                         }
@@ -443,7 +539,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             })
             .collect::<Vec<_>>();
 
-        let mut tuple_ancestor = base_types_with_ranges.iter().find_map(|(ty, _)| {
+        let mut tuple_ancestor = base_types_with_positions.iter().find_map(|(ty, _)| {
             if let Type::Tuple(tuple) = ty {
                 Some(tuple.clone())
             } else {
@@ -451,58 +547,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         });
 
-        let base_type_base_and_range = base_types_with_ranges
+        let base_type_base_and_position = base_types_with_positions
             .into_iter()
-            .filter_map(|base_type_and_range| {
+            .filter_map(|base_type_and_position| {
                 // Return Ok() if the base class is valid, or Err() if it is not.
-                match base_type_and_range {
-                    (Type::ClassType(c), range) => {
+                match base_type_and_position {
+                    // A NewType cannot be based on a TypedDict. The error is reported in
+                    // `class_metadata_of`; don't record a base class for it here.
+                    (Type::ClassType(c), _)
+                        if is_new_type && self.is_typed_dict_class(c.class_object()) =>
+                    {
+                        None
+                    }
+                    (Type::ClassType(c), base_position) => {
                         let bases = self.get_base_types_for_class(c.class_object());
                         // Propagate has_strict from parent class
                         if bases.has_pydantic_strict_metadata {
                             has_pydantic_strict_metadata = true;
                         }
-                        Some((c, bases, range))
+                        Some((c, bases, base_position))
                     }
-                    (Type::Tuple(tuple), range) => {
+                    (Type::Tuple(tuple), base_position) => {
                         let class_ty = self.erase_tuple_type(tuple);
                         let bases = self.get_base_types_for_class(class_ty.class_object());
-                        Some((class_ty, bases, range))
+                        Some((class_ty, bases, base_position))
                     }
-                    (Type::TypedDict(typed_dict), range) => {
-                        if is_new_type {
-                            // Error will be reported in `class_metadata_of`
-                            None
-                        } else {
-                            // HACK HACK HACK - TypedDict instances behave very differently from instances of other
-                            // classes, so we don't represent them as ClassType in normal typechecking logic. However,
-                            // class ancestors are represented as ClassType all over the code base, and changing this
-                            // would be quite painful. So we convert TypedDict to ClassType in this one spot. Please do
-                            // not do this anywhere else.
-                            match typed_dict {
-                                TypedDict::TypedDict(inner) => Some((
-                                    ClassType::new(
-                                        inner.class_object().dupe(),
-                                        inner.targs().clone(),
-                                    ),
-                                    self.get_base_types_for_class(inner.class_object()),
-                                    range,
-                                )),
-                                TypedDict::Anonymous(_) => {
-                                    // Anonymous TypedDict cannot be used as a base class
-                                    None
-                                }
-                            }
-                        }
-                    }
-                    (Type::Type(f), range) if f.is_any() => {
+                    (Type::Type(f), base_position) if f.is_any() => {
                         // `type[Any]` is equivalent to `type` or `Type`
                         let class = self.stdlib.builtins_type().clone();
                         let bases = self
                             .get_base_types_for_class(self.stdlib.builtins_type().class_object());
-                        Some((class, bases, range))
+                        Some((class, bases, base_position))
                     }
-                    (Type::Union(union), range) if !is_new_type => {
+                    (Type::Union(union), base_position) if !is_new_type => {
                         let mut class_type = None;
                         let mut has_dynamic_base = false;
                         for member in &union.members {
@@ -519,7 +596,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         }
                         class_type.filter(|_| has_dynamic_base).map(|class_type| {
                             let bases = self.get_base_types_for_class(class_type.class_object());
-                            (class_type, bases, range)
+                            (class_type, bases, base_position)
                         })
                     }
                     (_, _) => None,
@@ -527,9 +604,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             })
             .collect::<Vec<_>>();
 
-        let mut base_class_types_with_ranges = base_type_base_and_range
+        let mut base_class_types_with_positions = base_type_base_and_position
             .into_iter()
-            .map(|(base_class_type, base_class_bases, range)| {
+            .map(|(base_class_type, base_class_bases, base_position)| {
                 if is_new_type
                     && base_class_type
                         .targs()
@@ -539,7 +616,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     self.error(
                         errors,
-                        range,
+                        bases[base_position].range(),
                         ErrorKind::InvalidArgument,
                         "Second argument to NewType cannot be an unbound generic".to_owned(),
                     );
@@ -549,24 +626,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     tuple_ancestor = Some(base_tuple_ancestor.clone());
                 }
-                (base_class_type, range)
+                (base_class_type, Some(base_position as u32))
             })
             .collect::<Vec<_>>();
 
         // `object` ends every MRO, so a class that lists any other base after an explicit `object`
         // has no consistent MRO. An `Any` base is not in this list, so it never triggers the error.
-        if let Some(position) = base_class_types_with_ranges
+        if let Some(position) = base_class_types_with_positions
             .iter()
-            .position(|(ty, _)| ty.is_builtin("object"))
-            && position + 1 < base_class_types_with_ranges.len()
+            .position(|(ty, _)| ty.is(KnownClass::Object))
+            && position + 1 < base_class_types_with_positions.len()
         {
             self.error(
                 errors,
-                cls.range(),
+                cls.range(self),
                 ErrorKind::InvalidInheritance,
                 format!(
                     "Class `{}` has a nonlinearizable inheritance chain detected at `object`",
-                    cls.name()
+                    cls.name(self)
                 ),
             );
         }
@@ -574,27 +651,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // An explicit `object` base is dropped, so `class C(object)` has the same bases as
         // `class C`. The MRO leaves `object` out of every class's ancestors and puts it last, so a
         // stored `object` would be linearized ahead of the bases that follow it.
-        base_class_types_with_ranges.retain(|(ty, _)| !ty.is_builtin("object"));
+        base_class_types_with_positions.retain(|(ty, _)| !ty.is(KnownClass::Object));
 
         let metadata = self.get_metadata_for_class(cls);
-        if metadata.is_typed_dict() && base_class_types_with_ranges.is_empty() {
+        if metadata.is_typed_dict() && base_class_types_with_positions.is_empty() {
             // This is a "fallback" class that contains attributes that are available on all TypedDict subclasses.
             // Note that this also makes those attributes available on *instances* of said subclasses; this is
             // desirable for methods but problematic for fields like `__total__` that should be available on the class
             // but not the instance. For now, we make all fields available on both classes and instances.
-            base_class_types_with_ranges.push((
-                self.stdlib.typed_dict_fallback().clone(),
-                TextRange::default(),
-            ));
+            base_class_types_with_positions.push((self.stdlib.typed_dict_fallback().clone(), None));
         }
 
         // Unzip into separate arrays
-        let (base_types, base_ranges): (Vec<_>, Vec<_>) =
-            base_class_types_with_ranges.into_iter().unzip();
+        let (base_types, base_positions): (Vec<_>, Vec<_>) =
+            base_class_types_with_positions.into_iter().unzip();
 
         ClassBases {
             base_types: base_types.into_boxed_slice(),
-            base_ranges: base_ranges.into_boxed_slice(),
+            base_positions: base_positions.into_boxed_slice(),
             tuple_ancestor,
             has_pydantic_strict_metadata,
         }

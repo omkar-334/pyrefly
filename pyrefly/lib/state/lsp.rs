@@ -10,7 +10,9 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
+use std::path::Path;
 use std::path::PathBuf;
+use std::slice;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -22,7 +24,7 @@ use lsp_types::CompletionItem;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::deprecated_aliases::is_deprecated_stdlib_alias;
-use pyrefly_python::docstring::Docstring;
+use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::dunder;
 use pyrefly_python::module::Module;
 use pyrefly_python::module::TextRangeWithModule;
@@ -33,12 +35,13 @@ use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::FunctionKind;
+use pyrefly_types::function::PropertyRole;
+use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::type_alias::TypeAliasData;
-use pyrefly_types::typed_dict::TypedDict;
-use pyrefly_types::typed_dict::TypedDictInner;
 use pyrefly_util::gas::Gas;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::prelude::SliceExt;
@@ -56,6 +59,7 @@ use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprName;
+use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Keyword;
 use ruff_python_ast::ModModule;
@@ -76,16 +80,25 @@ use vec1::vec1;
 
 use crate::ModuleInfo;
 use crate::alt::answers::Index;
-use crate::alt::answers::IndexedReference;
+use crate::alt::answers::IndexedAttribute;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::attr::AttrDefinition;
 use crate::alt::attr::AttrInfo;
+use crate::alt::call::CallTargetLookup;
+use crate::alt::class::class_field::ClassField;
 use crate::binding::binding::Binding;
+use crate::binding::binding::BranchInfo;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
+use crate::binding::binding::KeyExport;
+use crate::binding::bindings::Bindings;
+use crate::binding::metadata::BindingsMetadata;
+use crate::binding::scope::is_constant_name;
 use crate::config::error_kind::ErrorKind;
 use crate::error::error::ErrorQuickFix;
 use crate::error::suppress::detect_line_ending;
+use crate::export::doc_ranges::class_doc_ranges;
+use crate::export::doc_ranges::function_doc_ranges;
 use crate::export::exports::Export;
 use crate::export::exports::ExportLocation;
 use crate::export::exports::Exports;
@@ -96,9 +109,10 @@ use crate::module::finder::ImportReplacementPolicy;
 use crate::state::ide::ImportEdit;
 use crate::state::ide::IntermediateDefinition;
 use crate::state::ide::common_alias_target_module;
+use crate::state::ide::create_intermediate_definition_from;
+use crate::state::ide::find_definition_key_from;
 use crate::state::ide::import_regular_import_edit;
 use crate::state::ide::insert_import_edit;
-use crate::state::ide::key_to_intermediate_definition;
 use crate::state::lsp_attributes::AttributeContext;
 use crate::state::lsp_attributes::definition_from_ast;
 use crate::state::lsp_attributes::expr_matches_name;
@@ -106,8 +120,10 @@ use crate::state::require::Require;
 use crate::state::state::CancellableTransaction;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
+use crate::types::literal::Lit;
 use crate::types::module::ModuleType;
 use crate::types::type_var::Restriction;
+use crate::types::types::AnyStyle;
 use crate::types::types::Type;
 
 mod dict_completions;
@@ -117,6 +133,9 @@ pub(crate) use fastapi_endpoint_support::EndpointModuleCache;
 mod pytest;
 mod quick_fixes;
 
+pub(crate) use self::quick_fixes::add_override::override_in_scope;
+pub(crate) use self::quick_fixes::implement_abstract_members::MemberRenderer;
+pub(crate) use self::quick_fixes::line_indent_and_start;
 pub(crate) use self::quick_fixes::move_module::MoveModuleMemberContext;
 pub(crate) use self::quick_fixes::types::LocalRefactorCodeAction;
 
@@ -137,7 +156,7 @@ struct OperatorDunder {
     range: TextRange,
 }
 
-fn callee_kind_from_call(call: &ExprCall) -> CalleeKind {
+pub(crate) fn callee_kind_from_call(call: &ExprCall) -> CalleeKind {
     match call.func.as_ref() {
         Expr::Name(name) => CalleeKind::Function(Ast::expr_name_identifier(name.clone())),
         Expr::Attribute(attr) => CalleeKind::Method(attr.value.range(), attr.attr.clone()),
@@ -283,6 +302,8 @@ pub struct FindPreference {
     /// controls whether to prioritize finding pyi or py files. if false, we will search all search paths until a .py file is found before
     /// falling back to a .pyi.
     pub prefer_pyi: bool,
+    /// Allow conftest navigation without changing parameter identity for reference operations.
+    pub follow_pytest_conftest: bool,
     /// When true (the default), if the cursor is on a name/attribute in call
     /// position, resolve through `__init__`/`__new__`/`__call__` dunders
     /// instead of returning the class or variable definition. Set to false
@@ -304,6 +325,10 @@ pub struct FindPreference {
     /// which can open any file, but not consumers like Glean, which must
     /// target files inside the project.
     pub include_interpreter_stdlib: bool,
+    /// When true (the default), a named import that does not resolve resolves to the import
+    /// statement itself, so that features like go-to-definition still land somewhere. Set to
+    /// false when an unresolved name must have no definition, as in semantic tokens.
+    pub fall_back_to_unresolved_import: bool,
 }
 
 impl Default for FindPreference {
@@ -311,10 +336,12 @@ impl Default for FindPreference {
         Self {
             import_behavior: ImportBehavior::JumpThroughEverything,
             prefer_pyi: true,
+            follow_pytest_conftest: false,
             resolve_call_dunders: true,
             replacement_policy: ImportReplacementPolicy::Respect,
             disable_style_fallback: false,
             include_interpreter_stdlib: false,
+            fall_back_to_unresolved_import: true,
         }
     }
 }
@@ -345,6 +372,9 @@ pub struct ReferenceOptions {
     /// resolves the name to a different declaration. The search for an overridden member sets
     /// it, because those accesses cannot reach the override.
     pub only_dispatching_references: bool,
+    /// Include other assignments to the same symbol and the uses reaching those assignments.
+    /// Value-sensitive consumers must disable this to keep references to one definition.
+    pub include_reassignments: bool,
 }
 
 impl ReferenceOptions {
@@ -356,6 +386,7 @@ impl ReferenceOptions {
             include_constructor_call_sites: true,
             include_overridden_references: true,
             only_dispatching_references: false,
+            include_reassignments: true,
         }
     }
 
@@ -379,6 +410,7 @@ impl ReferenceOptions {
             include_constructor_call_sites: false,
             include_overridden_references: false,
             only_dispatching_references: false,
+            include_reassignments: true,
         }
     }
 }
@@ -400,25 +432,40 @@ fn definition_matcher(
     }
 }
 
-/// The references in `references_by_module` that point at the definition at `definition_range`
-/// in `module`. Both `Index` reference maps are keyed and shaped alike, so they share this scan.
-fn recorded_references(
-    references_by_module: &SmallMap<ModulePath, Vec<IndexedReference>>,
-    module: &Module,
+/// Parses a forward-reference string such as `"list[Foo]"` into the expression the binder
+/// built from it. Only strings whose source text is exactly their value are parsed: escapes
+/// or implicit concatenation shift the ranges of the names parsed from a string.
+pub(crate) fn exact_forward_ref(literal: &ExprStringLiteral, source: &str) -> Option<Expr> {
+    let part = literal.as_single_part_string()?;
+    if &source[part.content_range()] == part.as_str() {
+        Ast::parse_type_literal(literal, source).ok()
+    } else {
+        None
+    }
+}
+
+/// The assignments to one name in the scope owning `definition_range`, and that scope's
+/// static definition range. Assignment membership distinguishes same-name shadowed scopes.
+fn reference_assignment_group<'a>(
+    bindings: &'a Bindings,
+    expected_name: &Name,
     definition_range: TextRange,
-    options: ReferenceOptions,
-) -> Vec<TextRange> {
-    let matches_definition = definition_matcher(module, definition_range);
-    references_by_module
-        .get(module.path())
-        .into_iter()
-        .flatten()
-        .filter(|reference| {
-            matches_definition(reference.definition, module.code_at(reference.definition))
-                && (reference.may_dispatch_to_override || !options.only_dispatching_references)
-        })
-        .map(|reference| reference.reference)
-        .collect()
+) -> Option<(TextRange, &'a [BranchInfo])> {
+    bindings.keys::<Key>().find_map(|idx| {
+        let Key::Anywhere(name_and_range) = bindings.idx_to_key(idx) else {
+            return None;
+        };
+        if &name_and_range.0 != expected_name {
+            return None;
+        }
+        let Binding::Phi(_, branches) = bindings.get(idx) else {
+            unreachable!("An Anywhere binding must merge assignments");
+        };
+        branches
+            .iter()
+            .any(|branch| bindings.idx_to_key(branch.value_key).range() == definition_range)
+            .then_some((name_and_range.1, branches.as_ref()))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -440,6 +487,36 @@ impl DefinitionMetadata {
     }
 }
 
+/// The symbol kind of a class. Whether a class is an enum is known only after solving its
+/// metadata.
+fn class_symbol_kind(solver: &AnswersSolver<TransactionHandle<'_>>, cls: &Class) -> SymbolKind {
+    if solver.get_metadata_for_class(cls).is_enum() {
+        SymbolKind::Enum
+    } else {
+        SymbolKind::Class
+    }
+}
+
+/// The classification of an attribute access, shared by hover and semantic tokens.
+pub(crate) struct AttributeSymbol {
+    pub kind: SymbolKind,
+    /// Whether the effective member is a property, independent of its returned value.
+    pub is_property: bool,
+    /// The module that defines the attribute, when the receiver is a module.
+    pub defining_module: Option<ModuleName>,
+    /// Whether the attribute is a field that is declared `Final` or has a constant name, or a
+    /// property without a setter.
+    pub is_readonly: bool,
+}
+
+/// Whether a class member is a property getter without a setter.
+pub(crate) fn is_readonly_property(member: &ClassField) -> bool {
+    member.is_property()
+        && member.ty().property_metadata().is_some_and(|property| {
+            matches!(property.role, PropertyRole::Getter) && property.setter.is_none()
+        })
+}
+
 pub(crate) fn attribute_symbol_kind_from_type(ty: &Type) -> SymbolKind {
     match ty {
         Type::Union(union) => {
@@ -456,21 +533,18 @@ pub(crate) fn attribute_symbol_kind_from_type(ty: &Type) -> SymbolKind {
         }
         ty if ty.is_toplevel_callable() => {
             // A callable attribute is a method unless its metadata proves it is a free
-            // function. Overloads and bound dunder methods (e.g. `__getitem__`, an
-            // overloaded operator) carry no directly resolvable definition metadata, so they
-            // must default to method rather than function.
-            let is_function = ty.toplevel_func_metadata().is_some_and(|meta| {
-                meta.kind
-                    .to_func_symbol()
-                    .is_some_and(|symbol| symbol.cls.is_none())
-            });
+            // function. A callable with no function metadata, such as a `Callable`-typed
+            // attribute, defaults to method.
+            let is_function = ty
+                .toplevel_func_metadata()
+                .is_some_and(|meta| meta.kind.class().is_none());
             if is_function {
                 SymbolKind::Function
             } else {
                 SymbolKind::Method
             }
         }
-        Type::ClassDef(_) | Type::Type(_) => SymbolKind::Class,
+        Type::ClassDef(_) | Type::SpecializedClassDef(_) | Type::Type(_) => SymbolKind::Class,
         Type::TypeAlias(_) | Type::UntypedAlias(_) => SymbolKind::TypeAlias,
         Type::Module(_) => SymbolKind::Module,
         _ => SymbolKind::Attribute,
@@ -577,13 +651,13 @@ pub(crate) enum IdentifierContext {
     AliasDefinition,
     /// An identifier appeared as the name of a function.
     /// ex: `x` in `def x(...): ...`
-    FunctionDef { docstring_range: Option<TextRange> },
+    FunctionDef { doc_ranges: DocRanges },
     /// An identifier appeared as the name of a method.
     /// ex: `x` in `def x(self, ...): ...` inside a class
-    MethodDef { docstring_range: Option<TextRange> },
+    MethodDef { doc_ranges: DocRanges },
     /// An identifier appeared as the name of a class.
     /// ex: `x` in `class x(...): ...`
-    ClassDef { docstring_range: Option<TextRange> },
+    ClassDef { doc_ranges: DocRanges },
     /// An identifier appeared as the name of a parameter.
     /// ex: `x` in `def f(x): ...`
     Parameter,
@@ -636,8 +710,8 @@ pub(crate) struct IdentifierWithContext {
 enum ResolutionKind {
     /// Resolve through a binding key — a reference or a declaration.
     Key(Key),
-    /// Resolve through a binding key in a different module.
-    KeyInModule(Handle, Key),
+    /// Prefer a keyword parameter's declaration type, falling back to the caller's signature.
+    KeywordParameter(Handle, Key),
     /// A directly-constructed type with no binding key. Only module identifiers.
     Type(Type),
     /// The active parameter type at a call argument position.
@@ -716,24 +790,24 @@ impl IdentifierWithContext {
         }
     }
 
-    fn from_stmt_function_def(id: &Identifier, docstring_range: Option<TextRange>) -> Self {
+    fn from_stmt_function_def(id: &Identifier, doc_ranges: DocRanges) -> Self {
         Self {
             identifier: id.clone(),
-            context: IdentifierContext::FunctionDef { docstring_range },
+            context: IdentifierContext::FunctionDef { doc_ranges },
         }
     }
 
-    fn from_stmt_method_def(id: &Identifier, docstring_range: Option<TextRange>) -> Self {
+    fn from_stmt_method_def(id: &Identifier, doc_ranges: DocRanges) -> Self {
         Self {
             identifier: id.clone(),
-            context: IdentifierContext::MethodDef { docstring_range },
+            context: IdentifierContext::MethodDef { doc_ranges },
         }
     }
 
-    fn from_stmt_class_def(id: &Identifier, docstring_range: Option<TextRange>) -> Self {
+    fn from_stmt_class_def(id: &Identifier, doc_ranges: DocRanges) -> Self {
         Self {
             identifier: id.clone(),
-            context: IdentifierContext::ClassDef { docstring_range },
+            context: IdentifierContext::ClassDef { doc_ranges },
         }
     }
 
@@ -830,7 +904,7 @@ pub struct FindDefinitionItemWithDocstring {
     pub metadata: DefinitionMetadata,
     pub definition_range: TextRange,
     pub module: Module,
-    pub docstring_range: Option<TextRange>,
+    pub doc_ranges: DocRanges,
     pub display_name: Option<String>,
 }
 
@@ -839,6 +913,14 @@ pub struct FindDefinitionItem {
     pub metadata: DefinitionMetadata,
     pub definition_range: TextRange,
     pub module: Module,
+}
+
+/// Returns true if any component of the import path starts with an underscore.
+fn is_private_import(module: ModuleName) -> bool {
+    module
+        .components()
+        .iter()
+        .any(|component| component.as_str().starts_with('_'))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -951,8 +1033,8 @@ impl<'a> Transaction<'a> {
             active_argument,
             ..
         } = self.get_callables_from_call(handle, position)?;
-        let callable = callables.get(chosen_overload_index.unwrap_or(0)).cloned()?;
-        let params = Self::normalize_singleton_function_type_into_params(callable)?;
+        let callable = &callables.get(chosen_overload_index.unwrap_or(0))?.callable;
+        let params = Self::normalize_singleton_function_type_into_params(callable.clone())?;
         let arg_index = Self::active_parameter_index(&params, &active_argument)?;
         let ty = params.get(arg_index)?.as_type().clone();
         Some(ty)
@@ -1032,14 +1114,7 @@ impl<'a> Transaction<'a> {
         let covering_nodes = Ast::locate_node(&module, position);
         let mut ranges = Vec::new();
 
-        // The binder parses forward-reference strings with `Ast::parse_type_literal`, so
-        // parsing again yields the same ranges under which types were recorded.
-        if let Some(AnyNodeRef::ExprStringLiteral(literal)) = covering_nodes
-            .iter()
-            .find(|node| matches!(node, AnyNodeRef::ExprStringLiteral(_)))
-            && let Some(info) = self.get_module_info(handle)
-            && let Ok(parsed) = Ast::parse_type_literal(literal, info.contents())
-        {
+        if let Some(parsed) = self.forward_ref_at(handle, &covering_nodes) {
             ranges.extend(
                 Ast::locate_node_in(AnyNodeRef::from(&parsed), position)
                     .iter()
@@ -1114,7 +1189,42 @@ impl<'a> Transaction<'a> {
     ) -> Option<IdentifierWithContext> {
         let mod_module = self.get_ast(handle)?;
         let covering_nodes = Ast::locate_node(&mod_module, position);
+        if let Some(forward_ref) = self.type_forward_ref_at(handle, &covering_nodes) {
+            return Self::identifier_from_covering_nodes(&Ast::locate_node_in(
+                AnyNodeRef::from(&forward_ref),
+                position,
+            ));
+        }
         Self::identifier_from_covering_nodes(&covering_nodes)
+    }
+
+    /// The string literal in `covering_nodes` parsed as a forward reference, such as `list[Foo]`
+    /// from `x: "list[Foo]"`. It is parsed as in the binder, so its nodes carry the ranges under
+    /// which keys and types were recorded.
+    fn forward_ref_at(&self, handle: &Handle, covering_nodes: &[AnyNodeRef]) -> Option<Expr> {
+        let literal = covering_nodes.iter().find_map(|node| match node {
+            AnyNodeRef::ExprStringLiteral(literal) => Some(*literal),
+            _ => None,
+        })?;
+        exact_forward_ref(literal, self.get_module_info(handle)?.contents())
+    }
+
+    /// Like `forward_ref_at`, but only for strings the binder treated as types. The binder only
+    /// parses strings in type positions, so a string counts only if a name in it has a key:
+    /// ordinary strings and `Literal["..."]` values stay strings.
+    fn type_forward_ref_at(&self, handle: &Handle, covering_nodes: &[AnyNodeRef]) -> Option<Expr> {
+        fn any_name(x: &Expr, f: &impl Fn(&ExprName) -> bool) -> bool {
+            let mut found = matches!(x, Expr::Name(name) if f(name));
+            x.recurse(&mut |x| found = found || any_name(x, f));
+            found
+        }
+        let parsed = self.forward_ref_at(handle, covering_nodes)?;
+        let answers = self.get_answers(handle)?;
+        let bindings = answers.bindings();
+        any_name(&parsed, &|name| {
+            bindings.is_valid_key(&Key::BoundName(ShortIdentifier::expr_name(name)))
+        })
+        .then_some(parsed)
     }
 
     pub(crate) fn identifier_from_covering_nodes(
@@ -1195,21 +1305,21 @@ impl<'a> Transaction<'a> {
                 // def id(...): ...
                 Some(IdentifierWithContext::from_stmt_method_def(
                     id,
-                    Docstring::range_from_stmts(&stmt.body),
+                    function_doc_ranges(stmt),
                 ))
             }
             (Some(AnyNodeRef::Identifier(id)), Some(AnyNodeRef::StmtFunctionDef(stmt)), _, _) => {
                 // def id(...): ...
                 Some(IdentifierWithContext::from_stmt_function_def(
                     id,
-                    Docstring::range_from_stmts(&stmt.body),
+                    function_doc_ranges(stmt),
                 ))
             }
             (Some(AnyNodeRef::Identifier(id)), Some(AnyNodeRef::StmtClassDef(stmt)), _, _) => {
                 // class id(...): ...
                 Some(IdentifierWithContext::from_stmt_class_def(
                     id,
-                    Docstring::range_from_stmts(&stmt.body),
+                    class_doc_ranges(stmt),
                 ))
             }
             (Some(AnyNodeRef::Identifier(id)), Some(AnyNodeRef::Parameter(_)), _, _) => {
@@ -1302,7 +1412,7 @@ impl<'a> Transaction<'a> {
             }
         }
         let mut res = None;
-        mod_module.visit(&mut |x| f(x, position, &mut res));
+        Ast::visit_covering_exprs(&mod_module, position, &mut |x| f(x, position, &mut res));
         res
     }
 
@@ -1473,13 +1583,10 @@ impl<'a> Transaction<'a> {
             if code_at_range != identifier.id.as_str() {
                 return None;
             }
-            let definition_handle = Handle::new(
-                item.module.name(),
-                item.module.path().dupe(),
-                handle.sys_info().dupe(),
-            );
+            let definition_handle =
+                handle.for_module(item.module.name(), item.module.path().dupe());
             let id = Identifier::new(Name::new(code_at_range), item.definition_range);
-            Some(ResolutionKind::KeyInModule(
+            Some(ResolutionKind::KeywordParameter(
                 definition_handle,
                 Key::Definition(ShortIdentifier::new(&id)),
             ))
@@ -1497,6 +1604,15 @@ impl<'a> Transaction<'a> {
             context,
         }) = self.identifier_at(handle, position)
         else {
+            if let Some((_, name)) = self.get_exports_data(handle).dunder_all_name_at(position)
+                && let Some(solutions) = self.get_solutions(handle)
+                && let Some(ty) = solutions.get_hashed_opt(Hashed::new(&KeyExport(name)))
+            {
+                return Some(ty.clone());
+            }
+            if let Some(ty) = self.dunder_slots_entry_type(handle, position) {
+                return Some(ty);
+            }
             return self
                 .type_from_match_wildcard_at_impl(handle, position)
                 .or_else(|| self.type_from_expression_at_impl(handle, position, false));
@@ -1530,13 +1646,17 @@ impl<'a> Transaction<'a> {
             ResolutionKind::ActiveCallArgument(position) => {
                 self.get_active_call_argument_type_for_surface(handle, position)
             }
-            ResolutionKind::KeyInModule(handle, key) => {
-                let answers = self.get_answers(&handle)?;
-                let bindings = answers.bindings();
-                if !bindings.is_valid_key(&key) {
-                    return None;
+            ResolutionKind::KeywordParameter(definition_handle, key) => {
+                if let Some(answers) = self.get_answers(&definition_handle) {
+                    let bindings = answers.bindings();
+                    if bindings.is_valid_key(&key)
+                        && let Some(ty) = answers.get_type_at(bindings.key_to_idx(&key))
+                    {
+                        return Some(ty);
+                    }
                 }
-                answers.get_type_at(bindings.key_to_idx(&key))
+                // Dependency answers may be evicted, but the caller can still retain its signature.
+                self.get_active_call_argument_type_for_surface(handle, identifier.range.start())
             }
             ResolutionKind::Key(key) => {
                 let answers = self.get_answers(handle)?;
@@ -1633,7 +1753,7 @@ impl<'a> Transaction<'a> {
             && matches!(
                 &kind,
                 ResolutionKind::Key(_)
-                    | ResolutionKind::KeyInModule(_, _)
+                    | ResolutionKind::KeywordParameter(_, _)
                     | ResolutionKind::Type(_)
                     | ResolutionKind::ActiveCallArgument(_)
             )
@@ -1779,47 +1899,49 @@ impl<'a> Transaction<'a> {
         let mut gas = RESOLVE_EXPORT_INITIAL_GAS;
         let mut name = name;
         while !gas.stop() {
-            let (hop_handle, location) =
-                match self.lookup_export_location_with_pyi_fallback(handle, m, &name, preference) {
-                    Some(found) => found,
-                    None => {
-                        // The name isn't exported by `m` in either style.
-                        // Try fallbacks in order: a submodule `m.name`,
-                        // then a module-level `__getattr__` on `m`. The
-                        // guard handles the case where the missing name
-                        // is itself `__getattr__`: no point treating
-                        // `__getattr__` as a submodule, and we'd otherwise
-                        // spin recursively looking for `__getattr__`'s
-                        // `__getattr__` until the gas runs out.
-                        if name == *dunder::GETATTR {
-                            return None;
-                        }
-                        let submodule = m.append(&name);
-                        if let Some(sub_handle) =
-                            self.import_handle_with_preference(handle, submodule, preference)
-                        {
-                            let docstring_range = self.get_module_docstring_range(&sub_handle);
-                            return Some((
-                                sub_handle,
-                                name,
-                                Export {
-                                    location: TextRange::default(),
-                                    symbol_kind: Some(SymbolKind::Module),
-                                    docstring_range,
-                                    deprecation: None,
-                                    is_final: false,
-                                    special_export: None,
-                                },
-                            ));
-                        }
-                        return self.resolve_named_import(
-                            handle,
-                            m,
-                            dunder::GETATTR.clone(),
-                            preference,
-                        );
+            let (hop_handle, location) = match self
+                .lookup_export_location_with_pyi_fallback(handle, m, &name, preference)
+            {
+                Some(found) => found,
+                None => {
+                    // The name isn't exported by `m` in either style.
+                    // Try fallbacks in order: a submodule `m.name`,
+                    // then a module-level `__getattr__` on `m`. The
+                    // guard handles the case where the missing name
+                    // is itself `__getattr__`: no point treating
+                    // `__getattr__` as a submodule, and we'd otherwise
+                    // spin recursively looking for `__getattr__`'s
+                    // `__getattr__` until the gas runs out.
+                    if name == *dunder::GETATTR {
+                        return None;
                     }
-                };
+                    let submodule = m.append(&name);
+                    if let Some(sub_handle) =
+                        self.import_handle_with_preference(handle, submodule, preference)
+                    {
+                        let doc_ranges =
+                            DocRanges::of_docstring(self.get_module_docstring_range(&sub_handle));
+                        return Some((
+                            sub_handle,
+                            name,
+                            Export {
+                                location: TextRange::default(),
+                                symbol_kind: Some(SymbolKind::Module),
+                                doc_ranges,
+                                deprecation: None,
+                                is_final: false,
+                                special_export: None,
+                            },
+                        ));
+                    }
+                    return self.resolve_named_import(
+                        handle,
+                        m,
+                        dunder::GETATTR.clone(),
+                        preference,
+                    );
+                }
+            };
             match location {
                 ExportLocation::ThisModule(export) => {
                     return Some((hop_handle, name, export));
@@ -1832,14 +1954,15 @@ impl<'a> Transaction<'a> {
                         let submodule = m.append(&name);
                         let sub_handle =
                             self.import_handle_with_preference(&hop_handle, submodule, preference)?;
-                        let docstring_range = self.get_module_docstring_range(&sub_handle);
+                        let doc_ranges =
+                            DocRanges::of_docstring(self.get_module_docstring_range(&sub_handle));
                         return Some((
                             sub_handle,
                             name,
                             Export {
                                 location: TextRange::default(),
                                 symbol_kind: Some(SymbolKind::Module),
-                                docstring_range,
+                                doc_ranges,
                                 deprecation: None,
                                 is_final: false,
                                 special_export: None,
@@ -1927,7 +2050,16 @@ impl<'a> Transaction<'a> {
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         match intermediate_definition {
-            IntermediateDefinition::Local(export) => Some((handle.dupe(), export)),
+            IntermediateDefinition::Local(mut export) => {
+                if export.doc_ranges.is_empty()
+                    && let Some(docstring) = self
+                        .get_exports_data(handle)
+                        .declaration_docstring(export.location)
+                {
+                    export.doc_ranges = DocRanges::of_docstring(Some(docstring));
+                }
+                Some((handle.dupe(), export))
+            }
             IntermediateDefinition::NamedImport(
                 import_key,
                 module_name,
@@ -1943,7 +2075,7 @@ impl<'a> Transaction<'a> {
                         name.as_str(),
                         preference,
                     );
-                    if non_module_result.is_some() {
+                    if non_module_result.is_some() || !preference.fall_back_to_unresolved_import {
                         return non_module_result;
                     }
                     // Fall back to the import statement itself so the
@@ -1954,7 +2086,7 @@ impl<'a> Transaction<'a> {
                         Export {
                             location: import_key,
                             symbol_kind: Some(SymbolKind::Variable),
-                            docstring_range: None,
+                            doc_ranges: DocRanges::default(),
                             deprecation: None,
                             is_final: false,
                             special_export: None,
@@ -1990,7 +2122,7 @@ impl<'a> Transaction<'a> {
                         Export {
                             location: import_range,
                             symbol_kind: Some(SymbolKind::Module),
-                            docstring_range: None,
+                            doc_ranges: DocRanges::default(),
                             deprecation: None,
                             is_final: false,
                             special_export: None,
@@ -1998,13 +2130,13 @@ impl<'a> Transaction<'a> {
                     ));
                 }
                 let handle = self.import_handle_with_preference(handle, name, preference)?;
-                let docstring_range = self.get_module_docstring_range(&handle);
+                let doc_ranges = DocRanges::of_docstring(self.get_module_docstring_range(&handle));
                 Some((
                     handle,
                     Export {
                         location: TextRange::default(),
                         symbol_kind: Some(SymbolKind::Module),
-                        docstring_range,
+                        doc_ranges,
                         deprecation: None,
                         is_final: false,
                         special_export: None,
@@ -2014,26 +2146,69 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// The current `Module` of the module that defines `cls`. Use it, not `cls.module()`, with
+    /// ranges read from current class metadata: a `Class` keeps the `Module` from when its type
+    /// was solved, and a module is not rechecked when a dependency only moves code around.
+    fn class_module(&self, handle: &Handle, cls: &Class) -> Option<Module> {
+        self.get_module_info(&self.imported_handle(
+            handle,
+            cls.module_name(),
+            cls.module_path().dupe(),
+        ))
+    }
+
+    /// The references in `references_by_module` that point at the definition at `definition_range`
+    /// in `module`. The `Index` attribute reference maps are keyed and shaped alike, so they share
+    /// this scan.
+    fn recorded_attribute_references(
+        &self,
+        handle: &Handle,
+        references_by_module: &SmallMap<ModulePath, Vec<(IndexedAttribute, TextRange)>>,
+        module: &Module,
+        definition_range: TextRange,
+    ) -> Vec<TextRange> {
+        let Some(references) = references_by_module.get(module.path()) else {
+            return Vec::new();
+        };
+        // Recording an entry demanded `module` up to its answers, so its metadata exists except
+        // during an uncommitted rebuild, when no stored attribute can be matched anyway.
+        let Some(metadata) =
+            self.get_bindings_metadata(&handle.for_module(module.name(), module.path().dupe()))
+        else {
+            return Vec::new();
+        };
+        let matches_definition = definition_matcher(module, definition_range);
+        references
+            .iter()
+            .filter(|(attribute, _)| {
+                attribute
+                    .current_range(&metadata)
+                    .is_some_and(|range| matches_definition(range, attribute.name.as_str()))
+            })
+            .map(|(_, reference_range)| *reference_range)
+            .collect()
+    }
+
     pub(crate) fn resolve_attribute_definition(
         &self,
         handle: &Handle,
         attr_name: &Name,
         definition: AttrDefinition,
         preference: FindPreference,
-    ) -> Option<(TextRangeWithModule, Option<TextRange>)> {
+    ) -> Option<(TextRangeWithModule, DocRanges)> {
         match definition {
             AttrDefinition::FullyResolved {
                 cls,
                 range,
-                docstring_range,
+                doc_ranges,
             } => {
                 // If prefer_pyi is false and the current module is a .pyi file,
                 // try to find the corresponding .py file
                 let text_range_with_module_info =
-                    TextRangeWithModule::new(cls.module().dupe(), range);
+                    TextRangeWithModule::new(self.class_module(handle, &cls)?, range);
                 if !preference.prefer_pyi
                     && cls.module_path().is_interface()
-                    && let Some((exec_module, exec_range, exec_docstring)) = self
+                    && let Some((exec_module, exec_range, exec_doc_ranges)) = self
                         .search_corresponding_py_module_for_attribute(
                             handle,
                             attr_name,
@@ -2043,10 +2218,10 @@ impl<'a> Transaction<'a> {
                 {
                     return Some((
                         TextRangeWithModule::new(exec_module, exec_range),
-                        exec_docstring,
+                        exec_doc_ranges,
                     ));
                 }
-                Some((text_range_with_module_info, docstring_range))
+                Some((text_range_with_module_info, doc_ranges))
             }
             AttrDefinition::PartiallyResolvedImportedModuleAttribute { module_name } => {
                 let (handle, _, export) =
@@ -2054,7 +2229,7 @@ impl<'a> Transaction<'a> {
                 let module_info = self.get_module_info(&handle)?;
                 Some((
                     TextRangeWithModule::new(module_info, export.location),
-                    export.docstring_range,
+                    export.doc_ranges,
                 ))
             }
             AttrDefinition::Submodule { module_name } => {
@@ -2065,7 +2240,7 @@ impl<'a> Transaction<'a> {
                     .unwrap_or(None)?;
                 Some((
                     TextRangeWithModule::new(def.module, def.definition_range),
-                    def.docstring_range,
+                    def.doc_ranges,
                 ))
             }
             AttrDefinition::Synthetic => None,
@@ -2080,7 +2255,7 @@ impl<'a> Transaction<'a> {
         attr_name: &Name,
         pyi_definition: &TextRangeWithModule,
         include_interpreter_stdlib: bool,
-    ) -> Option<(Module, TextRange, Option<TextRange>)> {
+    ) -> Option<(Module, TextRange, DocRanges)> {
         let context = AttributeContext::from_module(&pyi_definition.module, pyi_definition.range)?;
         let executable_handle = self
             .import_handle_prefer_executable(
@@ -2102,12 +2277,12 @@ impl<'a> Transaction<'a> {
     /// a different file, because the interface then describes that other module. Resolution can
     /// also find no executable and fall back to the interface, for example for a `-stubs` package;
     /// the interface is still used then. Open files have in-memory module paths, so the file
-    /// paths are compared rather than the module paths.
-    fn find_corresponding_interface_definition(
+    /// paths are compared rather than the module paths. The result includes the declaration documentation.
+    pub(crate) fn find_corresponding_interface_definition(
         &self,
         sys_info: SysInfo,
         definition: &TextRangeWithModule,
-    ) -> Option<TextRangeWithModule> {
+    ) -> Option<(TextRangeWithModule, DocRanges)> {
         if definition.module.path().style() != ModuleStyle::Executable {
             return None;
         }
@@ -2140,26 +2315,35 @@ impl<'a> Transaction<'a> {
         }
         let context = AttributeContext::from_module(&definition.module, definition.range)?;
         let name = Name::new(definition.module.code_at(definition.range));
-        let (interface_module, range, _) =
+        let (interface_module, range, doc_ranges) =
             self.find_declaration_in_module(&interface_handle, &context, &name)?;
-        Some(TextRangeWithModule::new(interface_module, range))
+        Some((
+            TextRangeWithModule::new(interface_module, range),
+            doc_ranges,
+        ))
     }
 
     /// Find the declaration of `name` in the scope that `context` describes, within the module
-    /// of `handle`. Returns the module, the declaration's name range, and its docstring range.
+    /// of `handle`. Returns the module, the declaration's name range, and its documentation.
     fn find_declaration_in_module(
         &self,
         handle: &Handle,
         context: &AttributeContext,
         name: &Name,
-    ) -> Option<(Module, TextRange, Option<TextRange>)> {
+    ) -> Option<(Module, TextRange, DocRanges)> {
         let _ = self.get_exports(handle);
         let module = self.get_module_info(handle)?;
         let ast = self
             .get_ast(handle)
             .unwrap_or_else(|| Ast::parse(module.contents(), module.source_type()).0.into());
-        let (range, docstring_range) = definition_from_ast(ast.as_ref(), context, name)?;
-        Some((module, range, docstring_range))
+        let (range, doc_ranges) = definition_from_ast(
+            ast.as_ref(),
+            context,
+            name,
+            *handle.sys_info(),
+            handle.path().style(),
+        )?;
+        Some((module, range, doc_ranges))
     }
 
     pub fn key_to_export(
@@ -2168,27 +2352,189 @@ impl<'a> Transaction<'a> {
         key: &Key,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
-        let answers = self.get_answers(handle)?;
+        self.ad_hoc_solve(handle, "key_to_export", |solver| {
+            self.key_to_export_with_solver(&solver, handle, key, preference)
+        })
+        .flatten()
+    }
+
+    /// Classify the attribute access `base.name`, where `range` covers the whole access and
+    /// `base_range` covers `base`, from its value type and effective definition. Return
+    /// `None` for an attribute that does not resolve: one whose receiver is unknown, or whose
+    /// lookup failed. An attribute with no type trace is not known to be unresolved, so it is
+    /// an attribute.
+    pub(crate) fn attribute_symbol(
+        &self,
+        solver: &AnswersSolver<TransactionHandle<'_>>,
+        handle: &Handle,
+        range: TextRange,
+        base_range: TextRange,
+        name: &Name,
+    ) -> Option<AttributeSymbol> {
+        let answers = solver.current();
+        let Some(ty) = answers.get_type_trace(range) else {
+            return Some(AttributeSymbol {
+                kind: SymbolKind::Attribute,
+                defining_module: None,
+                is_property: false,
+                is_readonly: false,
+            });
+        };
+        let base = answers.get_type_trace(base_range);
+        if matches!(ty, Type::Any(AnyStyle::Error)) || matches!(base, Some(Type::Any(_))) {
+            return None;
+        }
+        let kind = match &ty {
+            Type::ClassDef(cls) => class_symbol_kind(solver, cls),
+            _ => attribute_symbol_kind_from_type(&ty),
+        };
+        // A module attribute is a module-level name, so it is classified like that name. The
+        // value type already tells functions, classes, and modules apart. The export tells
+        // the other names apart, for example a constant from a variable.
+        if let Some(Type::Module(module)) = &base
+            && let Some((def_handle, _, export)) = self.resolve_named_import(
+                handle,
+                ModuleName::from_parts(module.parts()),
+                name.clone(),
+                FindPreference::default(),
+            )
+        {
+            return Some(AttributeSymbol {
+                kind: match export.symbol_kind {
+                    Some(symbol_kind) if kind == SymbolKind::Attribute => symbol_kind,
+                    _ => kind,
+                },
+                defining_module: Some(def_handle.module()),
+                is_property: false,
+                is_readonly: false,
+            });
+        }
+        // Enum-valued fields can have the same type as enum members, a field is `Final` only
+        // through its declaration, and a `def` declares a method even when a decorator turns it
+        // into a callable object. Check the winning declaration on each receiver branch, not
+        // shadowed bases.
+        // A property's result can look like a method or class. The getter trace includes
+        // those reads in member classification without probing ordinary callable fields.
+        let (is_enum_member, is_final, is_method, is_property, is_readonly_property) =
+            if (kind == SymbolKind::Attribute || answers.try_get_getter_for_range(range).is_some())
+                && let Some(base) = base
+                && let Some(members) = solver.lookup_attribute_members(&base, name)
+            {
+                // Union normalization turns `Literal[E.A]` into `E` when `A` is the only member
+                // of `E`, so an enum member can also have the type of the class that defines it.
+                let is_enum_value = ty.as_unions().iter().all(|ty| match ty {
+                    Type::Literal(lit) => matches!(lit.value, Lit::Enum(_)),
+                    Type::ClassType(cls) => members
+                        .iter()
+                        .any(|member| member.defining_class == *cls.class_object()),
+                    _ => false,
+                });
+                (
+                    is_enum_value
+                        && members.iter().all(|member| {
+                            solver
+                                .get_enum_member(&member.defining_class, name)
+                                .is_some()
+                        }),
+                    members
+                        .iter()
+                        .all(|member| member.value.has_final_qualifier()),
+                    members.iter().all(|member| {
+                        solver
+                            .get_class_fields(&member.defining_class)
+                            .is_some_and(|fields| fields.is_field_def(name))
+                            && member.value.ty().property_metadata().is_none()
+                    }),
+                    members.iter().all(|member| member.value.is_property()),
+                    members
+                        .iter()
+                        .all(|member| is_readonly_property(&member.value)),
+                )
+            } else {
+                (false, false, false, false, false)
+            };
+        if is_enum_member {
+            return Some(AttributeSymbol {
+                kind: SymbolKind::EnumMember,
+                defining_module: None,
+                is_property: false,
+                is_readonly: false,
+            });
+        }
+        // A decorator can turn a `def` into a descriptor whose value is not callable, like
+        // `types.DynamicClassAttribute` on enum `value` before Python 3.11. Such an attribute is
+        // not a method.
+        let kind = if kind == SymbolKind::Attribute
+            && is_method
+            && matches!(solver.as_call_target(ty), CallTargetLookup::Ok(_))
+        {
+            SymbolKind::Method
+        } else {
+            kind
+        };
+        Some(AttributeSymbol {
+            kind,
+            defining_module: None,
+            is_property,
+            is_readonly: (is_property || kind == SymbolKind::Attribute)
+                && (is_final || is_readonly_property || is_constant_name(name)),
+        })
+    }
+
+    /// Like `key_to_export`, with a solver for `handle` that the caller creates. A caller that
+    /// looks up many keys, such as semantic tokens, shares one solver between them.
+    pub(crate) fn key_to_export_with_solver(
+        &self,
+        solver: &AnswersSolver<TransactionHandle<'_>>,
+        handle: &Handle,
+        key: &Key,
+        preference: FindPreference,
+    ) -> Option<(Handle, Export)> {
+        let answers = solver.current();
         let bindings = answers.bindings();
-        let intermediate_definition = key_to_intermediate_definition(bindings, key)?;
+        let def_key = find_definition_key_from(bindings, key)?;
+        let intermediate_definition = create_intermediate_definition_from(bindings, def_key)?;
         let (definition_handle, mut export) =
             self.resolve_intermediate_definition(handle, intermediate_definition, preference)?;
-        if let Export {
-            symbol_kind: Some(symbol_kind),
-            ..
-        } = &export
-            && *symbol_kind == SymbolKind::Variable
-            && let Some(type_) = answers.get_type_at(bindings.key_to_idx(key))
+        // A name that rebinds a parameter is still that parameter.
+        if export.symbol_kind == Some(SymbolKind::Variable)
+            && bindings.is_parameter_definition(bindings.key_to_idx(def_key))
         {
-            let symbol_kind = match type_ {
-                Type::Callable(_) | Type::Function(_) => SymbolKind::Function,
-                Type::BoundMethod(_) => SymbolKind::Method,
-                Type::ClassDef(_) | Type::Type(_) => SymbolKind::Class,
-                Type::Module(_) => SymbolKind::Module,
-                Type::TypeAlias(_) => SymbolKind::TypeAlias,
-                _ => *symbol_kind,
+            export.symbol_kind = Some(SymbolKind::Parameter);
+        }
+        if let Some(symbol_kind) = export.symbol_kind
+            && let Some(info) = answers.get_idx(bindings.key_to_idx(key))
+        {
+            let symbol_kind = match (symbol_kind, info.ty()) {
+                (SymbolKind::Variable, Type::BoundMethod(_)) => SymbolKind::Method,
+                (SymbolKind::Variable, ty) if ty.is_toplevel_callable() => SymbolKind::Function,
+                // An alias of a class is a class, even with a constant name like `WIDGET = W`.
+                (
+                    SymbolKind::Variable | SymbolKind::Constant | SymbolKind::Class,
+                    Type::ClassDef(cls),
+                ) => class_symbol_kind(solver, cls),
+                (
+                    SymbolKind::Variable | SymbolKind::Constant,
+                    Type::SpecializedClassDef(_) | Type::Type(_),
+                ) => SymbolKind::Class,
+                (SymbolKind::Variable, Type::Module(_)) => SymbolKind::Module,
+                (SymbolKind::Variable, Type::TypeAlias(_)) => SymbolKind::TypeAlias,
+                // A property is accessed like an attribute, not called like a method.
+                (SymbolKind::Method, ty) if ty.property_metadata().is_some() => {
+                    SymbolKind::Attribute
+                }
+                _ => symbol_kind,
             };
             export.symbol_kind = Some(symbol_kind);
+        }
+        // An enum member is a class-body assignment that the solved enum class lists as a
+        // member. Check the definition, so that a reference in the class body agrees with it.
+        if let Binding::NameAssign(x) = bindings.get(bindings.key_to_idx(def_key))
+            && let Some(class_key) = x.class_key
+            && let Some(cls) = answers.get_idx(class_key).and_then(|cls| cls.0)
+            && solver.get_enum_member(&cls, &x.name).is_some()
+        {
+            export.symbol_kind = Some(SymbolKind::EnumMember);
         }
         Some((definition_handle, export))
     }
@@ -2240,7 +2586,7 @@ impl<'a> Transaction<'a> {
             Export {
                 location,
                 symbol_kind,
-                docstring_range,
+                doc_ranges,
                 ..
             },
         )) = self.find_export_for_key(handle, &def_key, preference)?
@@ -2254,7 +2600,7 @@ impl<'a> Transaction<'a> {
             metadata: DefinitionMetadata::VariableOrAttribute(symbol_kind),
             definition_range: location,
             module: module_info,
-            docstring_range,
+            doc_ranges,
             display_name: Some(name.id.to_string()),
         }))
     }
@@ -2271,7 +2617,7 @@ impl<'a> Transaction<'a> {
             Export {
                 location,
                 symbol_kind,
-                docstring_range,
+                doc_ranges,
                 ..
             },
         )) = self.find_export_for_key(handle, &use_key, preference)?
@@ -2285,7 +2631,7 @@ impl<'a> Transaction<'a> {
             metadata: DefinitionMetadata::Variable(symbol_kind),
             definition_range: location,
             module: module_info,
-            docstring_range,
+            doc_ranges,
             display_name: Some(name.id.to_string()),
         }))
     }
@@ -2309,8 +2655,7 @@ impl<'a> Transaction<'a> {
                             .map(|base| base.class_object()),
                     )
                     .any(|base| {
-                        base.has_toplevel_qname("torch.nn", "Module")
-                            || base.has_toplevel_qname("torch.nn.modules.module", "Module")
+                        base.is(KnownClass::TorchModule) || base.is(KnownClass::TorchModulesModule)
                     })
             })
             .unwrap_or(false);
@@ -2387,11 +2732,6 @@ impl<'a> Transaction<'a> {
                     .map(Vec1::into_vec)
                     .unwrap_or_default()
             }
-            Type::NNModule(module) => self.find_call_target_definitions(
-                handle,
-                preference,
-                module.class.clone().to_type(),
-            ),
             _ => vec![],
         }
     }
@@ -2410,13 +2750,13 @@ impl<'a> Transaction<'a> {
     ) -> Option<FindDefinitionItemWithDocstring> {
         completions.into_iter().find_map(|x| {
             if &x.name == name {
-                let (definition, docstring_range) =
+                let (definition, doc_ranges) =
                     self.resolve_attribute_definition(handle, &x.name, x.definition, preference)?;
                 Some(FindDefinitionItemWithDocstring {
                     metadata: DefinitionMetadata::Attribute,
                     definition_range: definition.range,
                     module: definition.module,
-                    docstring_range,
+                    doc_ranges,
                     display_name: Some(name.to_string()),
                 })
             } else {
@@ -2662,8 +3002,8 @@ impl<'a> Transaction<'a> {
     }
 
     /// For a cursor inside a subscript's brackets (e.g. `c[0]`) that isn't on a
-    /// named identifier, return the subscript dunder method type so hover matches
-    /// the spaced form `c [0]`.
+    /// named identifier or a nested operator, return the subscript dunder method
+    /// type so hover matches the spaced form `c [0]`.
     pub(crate) fn subscript_operator_type_at(
         &self,
         handle: &Handle,
@@ -2675,13 +3015,27 @@ impl<'a> Transaction<'a> {
             return None;
         }
         let module = self.get_ast(handle)?;
-        let subscript =
-            Ast::locate_node(&module, position)
-                .into_iter()
-                .find_map(|node| match node {
-                    AnyNodeRef::ExprSubscript(subscript) => Some(subscript),
-                    _ => None,
-                })?;
+        let covering_nodes = Ast::locate_node(&module, position);
+        // Nested operators own their hover; the enclosing brackets must not replace it.
+        if covering_nodes
+            .iter()
+            .find(|node| node.as_expr_ref().is_some())
+            .is_some_and(|node| {
+                matches!(
+                    node,
+                    AnyNodeRef::ExprBinOp(_)
+                        | AnyNodeRef::ExprBoolOp(_)
+                        | AnyNodeRef::ExprUnaryOp(_)
+                        | AnyNodeRef::ExprCompare(_)
+                )
+            })
+        {
+            return None;
+        }
+        let subscript = covering_nodes.into_iter().find_map(|node| match node {
+            AnyNodeRef::ExprSubscript(subscript) => Some(subscript),
+            _ => None,
+        })?;
         // Only fire inside the bracket region, never on the base expression.
         if position < subscript.value.range().end() {
             return None;
@@ -2735,7 +3089,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         position: TextSize,
         covering_nodes: &[AnyNodeRef],
-    ) -> Option<(TypedDictInner, Name)> {
+    ) -> Option<(ClassType, Name)> {
         let subscript = covering_nodes.iter().find_map(|node| match node {
             AnyNodeRef::ExprSubscript(subscript) => Some(subscript),
             _ => None,
@@ -2749,19 +3103,23 @@ impl<'a> Transaction<'a> {
 
         let name = Name::new(key.value.to_str());
         let base_type = self.get_type_trace(handle, subscript.value.range())?;
-        let typed_dict = match base_type {
-            Type::TypedDict(TypedDict::TypedDict(typed_dict))
-            | Type::PartialTypedDict(TypedDict::TypedDict(typed_dict)) => typed_dict,
-            _ => return None,
+        let (Type::ClassType(typed_dict) | Type::PartialTypedDict(typed_dict)) = &base_type else {
+            return None;
         };
-        Some((typed_dict, name))
+        if self.ad_hoc_solve(handle, "typed_dict_key_at", |solver| {
+            solver.is_typed_dict(&base_type)
+        }) != Some(true)
+        {
+            return None;
+        }
+        Some((typed_dict.clone(), name))
     }
 
     /// Resolve a TypedDict key to its field declaration.
     fn find_definition_for_typed_dict_key(
         &self,
         handle: &Handle,
-        typed_dict: &TypedDictInner,
+        typed_dict: &ClassType,
         name: &Name,
     ) -> Option<FindDefinitionItemWithDocstring> {
         self.ad_hoc_solve(handle, "typed_dict_key_definition", |solver| {
@@ -2775,20 +3133,21 @@ impl<'a> Transaction<'a> {
                 )
                 .find_map(|class| {
                     let fields = solver.get_class_fields(class)?;
+                    let (definition_range, doc_ranges) = fields.field_decl(name)?;
                     Some((
-                        class.module().dupe(),
-                        fields.field_decl_range(name)?,
-                        fields.field_docstring_range(name),
+                        self.class_module(handle, class)?,
+                        definition_range,
+                        doc_ranges.clone(),
                     ))
                 })
         })
         .flatten()
         .map(
-            |(module, definition_range, docstring_range)| FindDefinitionItemWithDocstring {
+            |(module, definition_range, doc_ranges)| FindDefinitionItemWithDocstring {
                 metadata: DefinitionMetadata::Attribute,
                 definition_range,
                 module,
-                docstring_range,
+                doc_ranges,
                 display_name: Some(name.to_string()),
             },
         )
@@ -2854,7 +3213,7 @@ impl<'a> Transaction<'a> {
             metadata: DefinitionMetadata::Module,
             definition_range: TextRange::default(),
             module: module_info,
-            docstring_range: self.get_module_docstring_range(&handle),
+            doc_ranges: DocRanges::of_docstring(self.get_module_docstring_range(&handle)),
             display_name: Some(module_name.to_string()),
         }))
     }
@@ -2869,15 +3228,17 @@ impl<'a> Transaction<'a> {
         let exports = self.get_exports_data(handle);
         let (_entry_range, name) = exports.dunder_all_name_at(position)?;
 
-        if let Some((definition_handle, _, export)) =
-            self.resolve_named_import(handle, module_info.name(), name.clone(), preference)
+        let answers = self.get_answers(handle)?;
+        if let Some(key) = answers.bindings().dunder_all_binding(&name)
+            && let Some((definition_handle, export)) =
+                self.find_export_for_key(handle, key, preference).ok()?
         {
             let definition_module = self.get_module_info(&definition_handle)?;
             return Some(FindDefinitionItemWithDocstring {
                 metadata: DefinitionMetadata::VariableOrAttribute(export.symbol_kind),
                 definition_range: export.location,
                 module: definition_module,
-                docstring_range: export.docstring_range,
+                doc_ranges: export.doc_ranges,
                 display_name: Some(name.to_string()),
             });
         }
@@ -2895,12 +3256,52 @@ impl<'a> Transaction<'a> {
         None
     }
 
+    /// Return the instance attribute type named by a literal `__slots__` entry.
+    fn dunder_slots_entry_type(&self, handle: &Handle, position: TextSize) -> Option<Type> {
+        let answers = self.get_answers(handle)?;
+        let entry = answers.bindings().dunder_slots_entry_at(position)?;
+        self.ad_hoc_solve(handle, "dunder_slots_entry_type", |solver| {
+            let class = solver.get_idx(entry.class_idx).0.as_ref()?;
+            let instance = solver.instantiate(class);
+            if !solver.has_attr(&instance, &entry.name.id) {
+                return None;
+            }
+            Some(solver.type_of_attr_get(
+                &instance,
+                &entry.name.id,
+                entry.name.range,
+                &solver.error_swallower(),
+                ErrorKind::MissingAttribute,
+                None,
+                "dunder_slots_entry_type",
+            ))
+        })?
+    }
+
     fn find_definition_for_keyword_argument(
         &self,
         handle: &Handle,
         identifier: &Identifier,
         callee_kind: &CalleeKind,
         preference: FindPreference,
+    ) -> Vec<FindDefinitionItem> {
+        self.find_definition_for_keyword_argument_with_ast(
+            handle,
+            identifier,
+            callee_kind,
+            preference,
+            |module| self.get_ast_or_parse_module(handle, module),
+        )
+    }
+
+    /// Like `find_definition_for_keyword_argument`, but gets the callee module's AST from `get_ast`.
+    pub(crate) fn find_definition_for_keyword_argument_with_ast(
+        &self,
+        handle: &Handle,
+        identifier: &Identifier,
+        callee_kind: &CalleeKind,
+        preference: FindPreference,
+        get_ast: impl Fn(&ModuleInfo) -> Arc<ModModule>,
     ) -> Vec<FindDefinitionItem> {
         // NOTE(grievejia): There might be a better way to compute this that doesn't require 2 containing node
         // traversal, once we gain access to the callee function def from callee_kind directly.
@@ -2920,7 +3321,7 @@ impl<'a> Transaction<'a> {
 
         let mut results: Vec<FindDefinitionItem> = Vec::with_capacity(location_count);
         for (module_info, ranges) in modules_to_ranges.into_iter() {
-            let ast = self.get_ast_or_parse_module(handle, &module_info);
+            let ast = get_ast(&module_info);
 
             for range in ranges.into_iter() {
                 let (metadata, definition_range) = if let Some((definition_range, metadata)) = self
@@ -2958,11 +3359,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         module: &ModuleInfo,
     ) -> Arc<ModModule> {
-        let module_handle = Handle::new(
-            module.name(),
-            module.path().dupe(),
-            handle.sys_info().dupe(),
-        );
+        let module_handle = handle.for_module(module.name(), module.path().dupe());
         self.get_ast(&module_handle)
             .unwrap_or_else(|| Ast::parse(module.contents(), module.source_type()).0.into())
     }
@@ -2989,6 +3386,19 @@ impl<'a> Transaction<'a> {
             .collect()
     }
 
+    fn setattr_name_literal_at(
+        &self,
+        handle: &Handle,
+        position: TextSize,
+    ) -> Option<(Identifier, TextRange)> {
+        self.get_answers(handle)?
+            .bindings()
+            .setattr_name_literals()
+            .iter()
+            .find(|(name, _)| name.range.contains_inclusive(position))
+            .cloned()
+    }
+
     /// Find the definition, metadata and optionally the docstring for the given position.
     pub fn find_definition(
         &self,
@@ -3000,14 +3410,47 @@ impl<'a> Transaction<'a> {
             return Err(EmptyResponseReason::AstNotFound);
         };
         let covering_nodes = Ast::locate_node(&mod_module, position);
+        // Inside a forward-reference string, resolve against the type expression parsed from it.
+        let forward_ref = self.type_forward_ref_at(handle, &covering_nodes);
+        let covering_nodes = match &forward_ref {
+            Some(forward_ref) => Ast::locate_node_in(AnyNodeRef::from(forward_ref), position),
+            None => covering_nodes,
+        };
 
         if covering_nodes
             .iter()
             .any(|node| matches!(node, AnyNodeRef::ExprStringLiteral(_)))
-            && let Some(definition) =
-                self.find_definition_for_dunder_all_entry(handle, position, preference)
         {
-            return Ok(vec1![definition]);
+            if let Some((name, receiver_range)) = self.setattr_name_literal_at(handle, position) {
+                return self.find_definition_for_attribute(
+                    handle,
+                    receiver_range,
+                    &name.id,
+                    preference,
+                );
+            }
+            if let Some(definition) =
+                self.find_definition_for_dunder_all_entry(handle, position, preference)
+            {
+                return Ok(vec1![definition]);
+            }
+            if let Some(answers) = self.get_answers(handle)
+                && let Some(entry) = answers.bindings().dunder_slots_entry_at(position)
+                && let Some(class_type) = self
+                    .ad_hoc_solve(handle, "dunder_slots_definition", |solver| {
+                        Some(Type::ClassDef(
+                            solver.get_idx(entry.class_idx).0.as_ref()?.dupe(),
+                        ))
+                    })
+                    .flatten()
+            {
+                return self.find_attribute_definition_for_base_type(
+                    handle,
+                    preference,
+                    class_type,
+                    &entry.name.id,
+                );
+            }
         }
 
         if let Some(AnyNodeRef::ExprStringLiteral(literal)) = covering_nodes
@@ -3201,7 +3644,7 @@ impl<'a> Transaction<'a> {
             },
             Some(IdentifierWithContext {
                 identifier,
-                context: IdentifierContext::MethodDef { docstring_range },
+                context: IdentifierContext::MethodDef { doc_ranges },
             }) => {
                 let module = self
                     .get_module_info(handle)
@@ -3210,13 +3653,13 @@ impl<'a> Transaction<'a> {
                     metadata: DefinitionMetadata::Attribute,
                     module,
                     definition_range: identifier.range,
-                    docstring_range,
+                    doc_ranges,
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
             Some(IdentifierWithContext {
                 identifier,
-                context: IdentifierContext::FunctionDef { docstring_range },
+                context: IdentifierContext::FunctionDef { doc_ranges },
             }) => {
                 let item =
                     self.find_definition_for_simple_def(handle, &identifier, SymbolKind::Function)?;
@@ -3224,13 +3667,13 @@ impl<'a> Transaction<'a> {
                     metadata: item.metadata,
                     definition_range: item.definition_range,
                     module: item.module,
-                    docstring_range,
+                    doc_ranges,
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
             Some(IdentifierWithContext {
                 identifier,
-                context: IdentifierContext::ClassDef { docstring_range },
+                context: IdentifierContext::ClassDef { doc_ranges },
             }) => {
                 let item =
                     self.find_definition_for_simple_def(handle, &identifier, SymbolKind::Class)?;
@@ -3238,7 +3681,7 @@ impl<'a> Transaction<'a> {
                     metadata: item.metadata,
                     definition_range: item.definition_range,
                     module: item.module,
-                    docstring_range,
+                    doc_ranges,
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
@@ -3250,6 +3693,7 @@ impl<'a> Transaction<'a> {
                     handle,
                     &identifier,
                     &covering_nodes,
+                    preference,
                 ) {
                     Ok(pytest_definitions)
                 } else {
@@ -3262,7 +3706,7 @@ impl<'a> Transaction<'a> {
                         metadata: item.metadata,
                         definition_range: item.definition_range,
                         module: item.module,
-                        docstring_range: None,
+                        doc_ranges: DocRanges::default(),
                         display_name: Some(identifier.id.to_string()),
                     }])
                 }
@@ -3280,7 +3724,7 @@ impl<'a> Transaction<'a> {
                     metadata: item.metadata,
                     definition_range: item.definition_range,
                     module: item.module,
-                    docstring_range: None,
+                    doc_ranges: DocRanges::default(),
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
@@ -3294,7 +3738,7 @@ impl<'a> Transaction<'a> {
                     metadata: item.metadata,
                     definition_range: item.definition_range,
                     module: item.module,
-                    docstring_range: None,
+                    doc_ranges: DocRanges::default(),
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
@@ -3313,7 +3757,7 @@ impl<'a> Transaction<'a> {
                         metadata: item.metadata.clone(),
                         definition_range: item.definition_range,
                         module: item.module.clone(),
-                        docstring_range: None,
+                        doc_ranges: DocRanges::default(),
                         display_name: Some(identifier.id.to_string()),
                     });
                 Vec1::try_from_vec(defs).map_err(|_| EmptyResponseReason::DefinitionNotFound {
@@ -3357,7 +3801,7 @@ impl<'a> Transaction<'a> {
                     Export {
                         location,
                         symbol_kind,
-                        docstring_range,
+                        doc_ranges,
                         ..
                     },
                 )) = self.find_export_for_key(handle, &key, preference)?
@@ -3374,7 +3818,7 @@ impl<'a> Transaction<'a> {
                     metadata: DefinitionMetadata::Variable(symbol_kind),
                     definition_range: location,
                     module,
-                    docstring_range,
+                    doc_ranges,
                     display_name: Some(identifier.id.to_string()),
                 }])
             }
@@ -3437,14 +3881,14 @@ impl<'a> Transaction<'a> {
             .get_answers(handle)
             .ok_or(EmptyResponseReason::AnswersNotFound)?;
         let none_type = answers.heap().mk_class_type(stdlib.none_type().clone());
-        let symbol_def_paths = collect_symbol_def_paths(&none_type);
+        let symbol_def_paths = collect_symbol_def_paths(&self.type_env(handle), &none_type);
         let defs = symbol_def_paths.map(|(qname, _)| {
             let module_info = qname.module().clone();
             FindDefinitionItemWithDocstring {
                 metadata: DefinitionMetadata::VariableOrAttribute(Some(SymbolKind::Class)),
                 module: module_info,
                 definition_range: qname.range(),
-                docstring_range: None,
+                doc_ranges: DocRanges::default(),
                 display_name: None,
             }
         });
@@ -3461,6 +3905,7 @@ impl<'a> Transaction<'a> {
             position,
             FindPreference {
                 prefer_pyi: false,
+                follow_pytest_conftest: true,
                 replacement_policy: ImportReplacementPolicy::Bypass,
                 include_interpreter_stdlib: true,
                 ..Default::default()
@@ -3474,7 +3919,6 @@ impl<'a> Transaction<'a> {
     }
 
     /// Finds ancestor declarations directly from class fields and the MRO.
-    /// Each range belongs to the module snapshot stored on its declaring class.
     pub fn parent_declarations(
         &self,
         handle: &Handle,
@@ -3503,8 +3947,9 @@ impl<'a> Transaction<'a> {
                     .filter_map(|ancestor| {
                         let class = ancestor.class_object();
                         let range = solver.get_class_fields(class)?.field_decl_range(name)?;
-                        seen.insert((class.module().path().dupe(), range))
-                            .then(|| TextRangeWithModule::new(class.module().dupe(), range))
+                        let module = self.class_module(handle, class)?;
+                        seen.insert((class.module_path().dupe(), range))
+                            .then(|| TextRangeWithModule::new(module, range))
                     })
                     .collect(),
             )
@@ -3526,6 +3971,7 @@ impl<'a> Transaction<'a> {
             FindPreference {
                 import_behavior: ImportBehavior::StopAtEverything,
                 prefer_pyi: true,
+                follow_pytest_conftest: true,
                 ..Default::default()
             },
         )?;
@@ -3558,10 +4004,10 @@ impl<'a> Transaction<'a> {
         };
 
         if let Some(func_id) = metadata.kind.as_func_def_id() {
-            let def_handle = Handle::new(
+            let def_handle = self.imported_handle(
+                handle,
                 func_id.qname.module_name(),
                 func_id.qname.module_path().dupe(),
-                handle.sys_info().dupe(),
             );
             // The binding table already holds the `def` name, so this stays a
             // read-only lookup with nothing to solve.
@@ -3572,7 +4018,7 @@ impl<'a> Transaction<'a> {
             return Some(
                 bindings
                     .function_def_range(func_id.def_index)
-                    .map(|range| TextRangeWithModule::new(func_id.qname.module().dupe(), range))
+                    .map(|range| TextRangeWithModule::new(bindings.module().dupe(), range))
                     .ok_or_else(not_found),
             );
         }
@@ -3584,7 +4030,8 @@ impl<'a> Transaction<'a> {
             // A callback protocol borrows the signature of a class's `__call__`, so the
             // class is what defines it.
             FunctionKind::CallbackProtocol(cls) => {
-                let qname = cls.qname();
+                let env = self.type_env(handle);
+                let qname = cls.qname(&env);
                 Some(Ok(TextRangeWithModule::new(
                     qname.module().clone(),
                     qname.range(),
@@ -3632,7 +4079,7 @@ impl<'a> Transaction<'a> {
                 return Ok(vec![def?]);
             }
 
-            let symbol_def_paths = collect_symbol_def_paths(&t);
+            let symbol_def_paths = collect_symbol_def_paths(&self.type_env(handle), &t);
 
             if !symbol_def_paths.is_empty() {
                 return Ok(symbol_def_paths.map(|(qname, _)| {
@@ -3682,8 +4129,8 @@ impl<'a> Transaction<'a> {
         for module_name in module_names {
             let module_name_str = module_name.as_str();
 
-            // Skip builtins module
-            if module_name_str == "builtins" {
+            // Skip builtins, and modules no import statement can name.
+            if module_name_str == "builtins" || !module_name.is_importable() {
                 continue;
             }
 
@@ -3704,6 +4151,7 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         range: TextRange,
         import_format: ImportFormat,
+        inlay_hint_config: InlayHintConfig,
         custom_thread_pool: Option<&ThreadPool>,
     ) -> Option<Vec<(String, Vec<(Module, TextRange, String)>)>> {
         let module_info = self.get_module_info(handle)?;
@@ -3723,7 +4171,9 @@ impl<'a> Transaction<'a> {
         // Actions such as missing-`@override` and context-manager annotations
         // carry multiple edits that must apply together.
         let mut multi_actions: Vec<(String, Vec<(Module, TextRange, String)>)> = Vec::new();
-        if let Some(actions) = self.implement_abstract_members_code_actions(handle, range) {
+        if let Some(actions) =
+            self.implement_abstract_members_code_actions(handle, range, import_format)
+        {
             multi_actions.extend(
                 actions
                     .into_iter()
@@ -3890,17 +4340,13 @@ impl<'a> Transaction<'a> {
                             // edit shows "from parent import submodule" rather than the
                             // raw ", submodule" insertion text.
                             let title = format!("Insert import: `{}`", import_edit.display_text);
-                            let is_private_import = module_name
-                                .components()
-                                .last()
-                                .is_some_and(|component| component.as_str().starts_with('_'));
                             import_actions.push(QuickfixAction {
                                 title,
                                 module_info: module_info.dupe(),
                                 range: import_edit.range,
                                 insert_text: import_edit.insert_text,
                                 is_deprecated: false,
-                                is_private_import,
+                                is_private_import: is_private_import(module_name),
                             });
                         }
                         self.create_quickfix_action_for_module_import(
@@ -3974,6 +4420,33 @@ impl<'a> Transaction<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(actions) =
+            quick_fixes::insert_inferred_annotation::insert_inferred_annotation_code_actions(
+                self,
+                handle,
+                range,
+                import_format,
+                inlay_hint_config,
+            )
+        {
+            multi_actions.extend(actions);
+        }
+        if let Some(answers) = self.get_answers(handle) {
+            let bindings = answers.bindings();
+            for unused in bindings.unused_variables() {
+                if unused.range.contains_range(range)
+                    && let Some(action) =
+                        quick_fixes::remove_unused_variable::remove_unused_variable_code_action(
+                            &module_info,
+                            &ast,
+                            unused.name.as_str(),
+                            unused.range,
+                        )
+                {
+                    other_actions.push(action);
+                }
             }
         }
 
@@ -4059,17 +4532,13 @@ impl<'a> Transaction<'a> {
             import_regular_import_edit(ast, module_handle, Some(unknown_name));
         let range = TextRange::at(position, TextSize::new(0));
         let title = format!("Use common alias: `{}`", insert_text.trim());
-        let is_private_import = module_name
-            .components()
-            .last()
-            .is_some_and(|component| component.as_str().starts_with('_'));
         import_actions.push(QuickfixAction {
             title,
             module_info: module_info.dupe(),
             range,
             insert_text,
             is_deprecated: false,
-            is_private_import,
+            is_private_import: is_private_import(module_name),
         });
         Some(module_name)
     }
@@ -4086,17 +4555,13 @@ impl<'a> Transaction<'a> {
             let (position, insert_text, _) = import_regular_import_edit(ast, module_handle, None);
             let range = TextRange::at(position, TextSize::new(0));
             let title = format!("Insert import: `{}`", insert_text.trim());
-            let is_private_import = module_name
-                .components()
-                .last()
-                .is_some_and(|component| component.as_str().starts_with('_'));
             import_actions.push(QuickfixAction {
                 title,
                 module_info: module_info.dupe(),
                 range,
                 insert_text,
                 is_deprecated: false,
-                is_private_import,
+                is_private_import: is_private_import(module_name),
             });
         }
     }
@@ -4134,19 +4599,13 @@ impl<'a> Transaction<'a> {
             if is_deprecated { " (deprecated)" } else { "" }
         );
 
-        let is_private_import = handle_to_import_from
-            .module()
-            .components()
-            .last()
-            .is_some_and(|component| component.as_str().starts_with('_'));
-
         import_actions.push(QuickfixAction {
             title,
             module_info: module_info.dupe(),
             range,
             insert_text: import_edit.insert_text,
             is_deprecated,
-            is_private_import,
+            is_private_import: is_private_import(handle_to_import_from.module()),
         });
     }
 
@@ -4239,9 +4698,13 @@ impl<'a> Transaction<'a> {
         &self,
         handle: &Handle,
         selection: TextRange,
+        import_format: ImportFormat,
     ) -> Option<Vec<LocalRefactorCodeAction>> {
         quick_fixes::implement_abstract_members::implement_abstract_members_code_actions(
-            self, handle, selection,
+            self,
+            handle,
+            selection,
+            import_format,
         )
     }
 
@@ -4507,18 +4970,54 @@ impl<'a> Transaction<'a> {
 
     pub fn prepare_rename(&self, handle: &Handle, position: TextSize) -> Option<TextRange> {
         let identifier_context = self.identifier_at(handle, position);
+        let symbol_literal_range = if identifier_context.is_none()
+            && let Some(answers) = self.get_answers(handle)
+        {
+            let bindings = answers.bindings();
+            let entry = bindings
+                .dunder_all_entries()
+                .iter()
+                .find(|entry| entry.range.contains_inclusive(position));
+            // A string can be renamed only when it identifies an editable, resolved binding.
+            if let Some(entry) = entry {
+                let key = bindings.dunder_all_binding(&entry.id)?;
+                if matches!(
+                    bindings.get(bindings.key_to_idx(key)),
+                    Binding::Any(AnyStyle::Error)
+                ) {
+                    return None;
+                }
+            }
+            entry.map(|entry| entry.range).or_else(|| {
+                bindings
+                    .dunder_slots_entry_at(position)
+                    .map(|entry| entry.name.range)
+            })
+        } else {
+            None
+        };
 
         let definitions = self
             .find_definition(
                 handle,
                 position,
                 FindPreference {
+                    import_behavior: ImportBehavior::StopAtRenamedImports,
                     resolve_call_dunders: false,
                     ..Default::default()
                 },
             )
             .map(Vec1::into_vec)
             .unwrap_or_default();
+
+        if symbol_literal_range.is_some()
+            && (definitions.is_empty()
+                || definitions
+                    .iter()
+                    .any(|definition| definition.module.path().is_bundled()))
+        {
+            return None;
+        }
 
         for FindDefinitionItemWithDocstring {
             module,
@@ -4535,7 +5034,7 @@ impl<'a> Transaction<'a> {
 
             // Also block rename if the stub that consumers are checked against cannot be edited,
             // because renaming the definition without that stub would break its consumers.
-            if let Some(interface) = self.find_corresponding_interface_definition(
+            if let Some((interface, _)) = self.find_corresponding_interface_definition(
                 *handle.sys_info(),
                 &TextRangeWithModule::new(module, definition_range),
             ) && (interface.module.path().is_bundled()
@@ -4546,7 +5045,13 @@ impl<'a> Transaction<'a> {
             }
         }
 
-        Some(identifier_context?.identifier.range)
+        identifier_context
+            .map(|context| context.identifier.range)
+            .or_else(|| {
+                self.setattr_name_literal_at(handle, position)
+                    .map(|(name, _)| name.range)
+            })
+            .or(symbol_literal_range)
     }
 
     pub fn find_local_references(
@@ -4640,12 +5145,22 @@ impl<'a> Transaction<'a> {
                 references.extend(ranges.iter().copied());
             }
         }
-        references.extend(recorded_references(
+        let mut attribute_references = self.recorded_attribute_references(
+            handle,
             &index.externally_defined_attribute_references,
             module,
             definition_range,
-            options,
-        ));
+        );
+        if options.only_dispatching_references {
+            let non_dispatching = self.recorded_attribute_references(
+                handle,
+                &index.non_dispatching_attribute_references,
+                module,
+                definition_range,
+            );
+            attribute_references.retain(|range| !non_dispatching.contains(range));
+        }
+        references.extend(attribute_references);
         Some(references)
     }
 
@@ -4670,6 +5185,7 @@ impl<'a> Transaction<'a> {
                     handle,
                     definition_range,
                     definition_name,
+                    options.include_reassignments,
                 )
                 .unwrap_or_default(),
             DefinitionMetadata::VariableOrAttribute(_) => [
@@ -4683,6 +5199,7 @@ impl<'a> Transaction<'a> {
                     handle,
                     definition_range,
                     definition_name,
+                    options.include_reassignments,
                 )
                 .unwrap_or_default(),
             ]
@@ -4732,17 +5249,73 @@ impl<'a> Transaction<'a> {
         Some(references)
     }
 
+    /// The definition of `key` when import resolution stays within `handle`.
+    fn local_definition_range(&self, handle: &Handle, key: &Key) -> Option<TextRange> {
+        let (definition_handle, export) = self
+            .find_export_for_key(
+                handle,
+                key,
+                FindPreference {
+                    import_behavior: ImportBehavior::StopAtRenamedImports,
+                    prefer_pyi: false,
+                    ..Default::default()
+                },
+            )
+            .ok()??;
+        (definition_handle.path() == handle.path()).then_some(export.location)
+    }
+
+    /// Module exports and class fields use the owning scope's static definition range.
+    /// A renamed import can share that local identity; an unaliased external import cannot.
+    fn canonical_reference_range(
+        &self,
+        handle: &Handle,
+        definition_range: TextRange,
+    ) -> Option<TextRange> {
+        let answers = self.get_answers(handle)?;
+        let bindings = answers.bindings();
+        let name = Name::new(bindings.module().code_at(definition_range));
+        let (canonical_range, branches) =
+            reference_assignment_group(bindings, &name, definition_range)?;
+        // A static declaration need not be recorded in the assignment group, such as a
+        // parameter bound before the body's static scope is initialized.
+        if !branches
+            .iter()
+            .any(|branch| bindings.idx_to_key(branch.value_key).range() == canonical_range)
+        {
+            return None;
+        }
+        let key = Key::Definition(ShortIdentifier::from_text_range(canonical_range));
+        self.local_definition_range(handle, &key)?;
+        Some(canonical_range)
+    }
+
     pub(crate) fn local_references_from_definition(
         &self,
         handle: &Handle,
-        definition_metadata: DefinitionMetadata,
-        definition_range: TextRange,
+        mut definition_metadata: DefinitionMetadata,
+        mut definition_range: TextRange,
         module: &Module,
         options: ReferenceOptions,
     ) -> Option<Vec<TextRange>> {
+        let requested_range = definition_range;
+        if options.include_reassignments
+            && handle.path() == module.path()
+            && let Some(canonical_range) = self.canonical_reference_range(handle, definition_range)
+        {
+            definition_range = canonical_range;
+            if matches!(definition_metadata, DefinitionMetadata::Attribute) {
+                definition_metadata =
+                    DefinitionMetadata::VariableOrAttribute(Some(SymbolKind::Attribute));
+            }
+        }
         let definition_name = Name::new(module.code_at(definition_range));
         let is_parameter_definition =
             definition_metadata.symbol_kind() == Some(SymbolKind::Parameter);
+        let is_attribute = matches!(
+            definition_metadata,
+            DefinitionMetadata::Attribute | DefinitionMetadata::VariableOrAttribute(_)
+        );
         let mut references = if handle.path() != module.path() {
             self.local_references_from_external_definition(
                 handle,
@@ -4756,9 +5329,30 @@ impl<'a> Transaction<'a> {
                 &definition_metadata,
                 &definition_name,
                 definition_range,
-                options,
+                ReferenceOptions {
+                    // Canonicalization can make the canonical declaration a sibling of the
+                    // requested declaration, which remains the one excluded by this option.
+                    include_declaration: options.include_declaration
+                        || definition_range != requested_range,
+                    ..options
+                },
             )?
         };
+        if is_attribute && let Some(answers) = self.get_answers(handle) {
+            let literals = answers
+                .bindings()
+                .setattr_name_literals()
+                .iter()
+                .filter(|(name, _)| name.id == definition_name)
+                .cloned()
+                .collect::<Vec<_>>();
+            references.extend(self.attribute_references_from_ranges(
+                handle,
+                &literals,
+                &TextRangeWithModule::new(module.dupe(), definition_range),
+                options,
+            ));
+        }
         // Constructor call sites are indexed separately because the AST scan for
         // `<expr>.<name>` cannot see them: `Foo()` never spells `__init__`.
         if options.include_constructor_call_sites {
@@ -4767,11 +5361,10 @@ impl<'a> Transaction<'a> {
                 &definition_metadata,
                 definition_range,
                 module,
-                options,
             ));
         }
-        // Only callable parameters can be referenced by keyword arguments. Attributes, modules,
-        // and other variable kinds are covered by the regular reference indexes above.
+        // Only callable parameters need an AST scan for keyword arguments.
+        // Constructor keywords that refer to class fields use the attribute index.
         if is_parameter_definition {
             references.extend(self.keyword_argument_references_from_parameter_definition(
                 handle,
@@ -4779,6 +5372,31 @@ impl<'a> Transaction<'a> {
                 definition_range,
                 &definition_name,
             ));
+        }
+        // Slot names and constructor keywords name the attribute without accessing it through a
+        // receiver, so they cannot dispatch to an override.
+        if is_attribute
+            && !options.only_dispatching_references
+            && let Some(index) = self
+                .get_solutions(handle)
+                .and_then(|solutions| solutions.get_index())
+        {
+            let index = index.lock();
+            for attribute_references in [&index.slot_references, &index.keyword_argument_references]
+            {
+                references.extend(self.recorded_attribute_references(
+                    handle,
+                    attribute_references,
+                    module,
+                    definition_range,
+                ));
+            }
+        }
+        if options.include_reassignments
+            && !options.include_declaration
+            && handle.path() == module.path()
+        {
+            references.retain(|range| *range != requested_range);
         }
         references.sort_by_key(|range| range.start());
         references.dedup();
@@ -4792,7 +5410,6 @@ impl<'a> Transaction<'a> {
         definition_metadata: &DefinitionMetadata,
         definition_range: TextRange,
         module: &Module,
-        options: ReferenceOptions,
     ) -> Vec<TextRange> {
         // `find_definition` identifies methods as `Attribute`, while callers that do not have
         // identifier context may conservatively use `VariableOrAttribute`.
@@ -4808,11 +5425,11 @@ impl<'a> Transaction<'a> {
         else {
             return Vec::new();
         };
-        recorded_references(
+        self.recorded_attribute_references(
+            handle,
             &index.lock().constructor_references,
             module,
             definition_range,
-            options,
         )
     }
 
@@ -4823,14 +5440,13 @@ impl<'a> Transaction<'a> {
         expected_name: &Name,
         options: ReferenceOptions,
     ) -> Vec<TextRange> {
-        // We first find all the attributes of the form `<expr>.<expected_name>`.
-        // These are candidates for the references of `definition`.
+        // Attributes with this name are candidates; receiver types determine their definitions.
         let relevant_attributes = if let Some(mod_module) = self.get_ast(handle) {
-            fn f(x: &Expr, expected_name: &Name, res: &mut Vec<ExprAttribute>) {
+            fn f(x: &Expr, expected_name: &Name, res: &mut Vec<(Identifier, TextRange)>) {
                 if let Expr::Attribute(x) = x
                     && &x.attr.id == expected_name
                 {
-                    res.push(x.clone());
+                    res.push((x.attr.clone(), x.value.range()));
                 }
                 x.recurse(&mut |x| f(x, expected_name, res));
             }
@@ -4840,13 +5456,33 @@ impl<'a> Transaction<'a> {
         } else {
             Vec::new()
         };
-        // For each attribute we found above, we will test whether it actually will jump to the
-        // given `definition`.
+        let Some(module) = self.get_module_info(handle) else {
+            return Vec::new();
+        };
+        self.attribute_references_from_ranges(
+            handle,
+            &relevant_attributes,
+            &TextRangeWithModule::new(module, definition_range),
+            options,
+        )
+    }
+
+    /// Resolve attribute-name ranges by receiver type and definition identity.
+    fn attribute_references_from_ranges(
+        &self,
+        handle: &Handle,
+        attributes: &[(Identifier, TextRange)],
+        target: &TextRangeWithModule,
+        options: ReferenceOptions,
+    ) -> Vec<TextRange> {
+        if attributes.is_empty() {
+            return Vec::new();
+        }
         self.ad_hoc_solve(handle, "attribute_references", |solver| {
             let mut references = Vec::new();
-            for attribute in relevant_attributes {
+            for (attribute, receiver_range) in attributes {
                 if let Some(answers) = self.get_answers(handle)
-                    && let Some(base_type) = answers.get_type_trace(attribute.value.range())
+                    && let Some(base_type) = answers.get_type_trace(*receiver_range)
                 {
                     for (
                         AttrInfo {
@@ -4858,7 +5494,7 @@ impl<'a> Transaction<'a> {
                             is_from_object: _,
                         },
                         may_dispatch_to_override,
-                    ) in solver.completions_with_dispatch(base_type, expected_name)
+                    ) in solver.completions_with_dispatch(base_type, &attribute.id)
                     {
                         if (may_dispatch_to_override || !options.only_dispatching_references)
                             && let Some((TextRangeWithModule { module, range }, _)) = self
@@ -4868,10 +5504,10 @@ impl<'a> Transaction<'a> {
                                     definition,
                                     FindPreference::default(),
                                 )
-                            && module.path() == module.path()
-                            && range == definition_range
+                            && module.path() == target.module.path()
+                            && range == target.range
                         {
-                            references.push(attribute.attr.range());
+                            references.push(attribute.range);
                         }
                     }
                 }
@@ -4984,39 +5620,81 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         definition_range: TextRange,
         expected_name: &Name,
+        include_reassignments: bool,
     ) -> Option<Vec<TextRange>> {
         let mut references = Vec::new();
         if let Some(mod_module) = self.get_ast(handle) {
-            let is_valid_use = |x: &ExprName| {
-                if x.id() == expected_name
-                    && let Some((def_handle, Export { location, .. })) = self
-                        .find_export_for_key(
-                            handle,
-                            &Key::BoundName(ShortIdentifier::expr_name(x)),
-                            FindPreference {
-                                import_behavior: ImportBehavior::StopAtRenamedImports,
-                                prefer_pyi: false,
-                                ..Default::default()
-                            },
-                        )
-                        .unwrap_or(None)
-                    && def_handle.path() == handle.path()
-                    && location == definition_range
+            let mut definition_ranges = HashSet::from([definition_range]);
+            if include_reassignments && let Some(answers) = self.get_answers(handle) {
+                let bindings = answers.bindings();
+                if let Some((_, branches)) =
+                    reference_assignment_group(bindings, expected_name, definition_range)
                 {
-                    true
+                    definition_ranges.extend(
+                        branches
+                            .iter()
+                            .map(|branch| bindings.idx_to_key(branch.value_key))
+                            .filter(|key| self.local_definition_range(handle, key).is_some())
+                            .map(Ranged::range)
+                            .filter(|range| {
+                                bindings.module().code_at(*range) == expected_name.as_str()
+                            }),
+                    );
+                }
+            }
+            references.extend(
+                definition_ranges
+                    .iter()
+                    .copied()
+                    .filter(|range| *range != definition_range),
+            );
+            let is_valid_key = |key: &Key| {
+                self.local_definition_range(handle, key)
+                    .is_some_and(|location| definition_ranges.contains(&location))
+            };
+            if let Some(answers) = self.get_answers(handle) {
+                let bindings = answers.bindings();
+                references.extend(bindings.dunder_all_entries().iter().filter_map(|entry| {
+                    (entry.id == *expected_name
+                        && bindings
+                            .dunder_all_binding(&entry.id)
+                            .is_some_and(is_valid_key))
+                    .then_some(entry.range)
+                }));
+            }
+            let is_valid_use = |x: &ExprName| {
+                x.id() == expected_name
+                    && is_valid_key(&Key::BoundName(ShortIdentifier::expr_name(x)))
+            };
+            let module_info = self.get_module_info(handle);
+            // Only strings that mention the name can hold a forward reference to it.
+            let forward_ref = |x: &ExprStringLiteral| {
+                let source = module_info.as_ref()?.contents();
+                if x.value.to_str().contains(expected_name.as_str()) {
+                    exact_forward_ref(x, source)
                 } else {
-                    false
+                    None
                 }
             };
-            fn f(x: &Expr, is_valid_use: &impl Fn(&ExprName) -> bool, res: &mut Vec<TextRange>) {
+            fn f(
+                x: &Expr,
+                is_valid_use: &impl Fn(&ExprName) -> bool,
+                forward_ref: &impl Fn(&ExprStringLiteral) -> Option<Expr>,
+                res: &mut Vec<TextRange>,
+            ) {
                 if let Expr::Name(x) = x
                     && is_valid_use(x)
                 {
                     res.push(x.range());
                 }
-                x.recurse(&mut |x| f(x, is_valid_use, res));
+                if let Expr::StringLiteral(x) = x
+                    && let Some(parsed) = forward_ref(x)
+                {
+                    f(&parsed, is_valid_use, forward_ref, res);
+                }
+                x.recurse(&mut |x| f(x, is_valid_use, forward_ref, res));
             }
-            mod_module.visit(&mut |x| f(x, &is_valid_use, &mut references));
+            mod_module.visit(&mut |x| f(x, &is_valid_use, &forward_ref, &mut references));
         }
 
         Some(references)
@@ -5186,17 +5864,13 @@ impl<'a> Transaction<'a> {
                 return true;
             }
         }
-        if canonical_module.as_str() == "typing"
+        canonical_module.as_str() == "typing"
             && original_module.as_str() == "collections.abc"
             && is_deprecated_stdlib_alias(
                 original.sys_info().version(),
                 canonical_module.as_str(),
                 name.as_str(),
             )
-        {
-            return true;
-        }
-        false
     }
 
     pub fn search_exports_exact(
@@ -5206,6 +5880,9 @@ impl<'a> Transaction<'a> {
     ) -> Result<Vec<(Handle, Name, Export)>, Cancelled> {
         self.search_exports(
             |handle, exports_data, exports| {
+                if !handle.module().is_importable() {
+                    return Vec::new();
+                }
                 let name = Name::new(name);
                 match exports.get(&name) {
                     Some(location) => {
@@ -5223,7 +5900,8 @@ impl<'a> Transaction<'a> {
                                 vec![(import_from.dupe(), name.clone(), export.clone())];
                             if import_from != *handle
                                 && (Self::should_include_reexport(handle, &canonical_handle, &name)
-                                    || (exports_data.is_explicit_reexport(&name)
+                                    || ((exports_data.is_explicit_reexport(&name)
+                                        || exports_data.is_dunder_all_export(&name))
                                         && Self::allows_explicit_reexport(handle)))
                             {
                                 // Use handle (re-exporting module) so completions
@@ -5275,7 +5953,8 @@ impl<'a> Transaction<'a> {
                 });
                 if import_from != *handle
                     && (Self::should_include_reexport(handle, &canonical_handle, name)
-                        || (exports_data.is_explicit_reexport(name)
+                        || ((exports_data.is_explicit_reexport(name)
+                            || exports_data.is_dunder_all_export(name))
                             && Self::allows_explicit_reexport(handle)))
                 {
                     // Use handle (re-exporting module) so completions
@@ -5304,6 +5983,9 @@ impl<'a> Transaction<'a> {
     ) -> Result<Vec<(Handle, Handle, Name, Export)>, Cancelled> {
         let mut res = self.search_exports(
             |handle, exports_data, exports| {
+                if !handle.module().is_importable() {
+                    return Vec::new();
+                }
                 let matcher = SkimMatcherV2::default().smart_case();
                 self.fuzzy_match_exports(handle, exports_data, exports, &matcher, pattern)
             },
@@ -5474,10 +6156,14 @@ fn reduce_symbol_matches(results: &mut Vec<SymbolMatch>, memory_paths: &HashSet<
 }
 
 trait RdepTransaction {
+    fn is_cancelled(&self) -> bool;
+    fn has_memory(&self, path: &Path) -> bool;
     fn solutions_index(&self, handle: &Handle) -> Option<Arc<Mutex<Index>>>;
+    fn bindings_metadata(&self, handle: &Handle) -> Option<Arc<BindingsMetadata>>;
     fn module_info(&self, handle: &Handle) -> Option<Module>;
     fn transitive_rdeps(&self, handle: Handle) -> HashSet<Handle>;
     fn run_for_handles(&mut self, handles: &[Handle], require: Require) -> Result<(), Cancelled>;
+    fn canonical_reference_range(&self, handle: &Handle, range: TextRange) -> Option<TextRange>;
     fn find_corresponding_interface_definition(
         &self,
         sys_info: SysInfo,
@@ -5495,9 +6181,21 @@ trait RdepTransaction {
 }
 
 impl<'a> RdepTransaction for Transaction<'a> {
+    fn is_cancelled(&self) -> bool {
+        self.get_cancellation_handle().is_cancelled()
+    }
+
+    fn has_memory(&self, path: &Path) -> bool {
+        Transaction::has_memory(self, path)
+    }
+
     fn solutions_index(&self, handle: &Handle) -> Option<Arc<Mutex<Index>>> {
         self.get_solutions(handle)
             .and_then(|solutions| solutions.get_index())
+    }
+
+    fn bindings_metadata(&self, handle: &Handle) -> Option<Arc<BindingsMetadata>> {
+        self.get_bindings_metadata(handle)
     }
 
     fn module_info(&self, handle: &Handle) -> Option<Module> {
@@ -5513,12 +6211,17 @@ impl<'a> RdepTransaction for Transaction<'a> {
         Ok(())
     }
 
+    fn canonical_reference_range(&self, handle: &Handle, range: TextRange) -> Option<TextRange> {
+        Transaction::canonical_reference_range(self, handle, range)
+    }
+
     fn find_corresponding_interface_definition(
         &self,
         sys_info: SysInfo,
         definition: &TextRangeWithModule,
     ) -> Option<TextRangeWithModule> {
         self.find_corresponding_interface_definition(sys_info, definition)
+            .map(|(definition, _)| definition)
     }
 
     fn parent_declarations(&self, handle: &Handle, range: TextRange) -> Vec<TextRangeWithModule> {
@@ -5538,10 +6241,22 @@ impl<'a> RdepTransaction for Transaction<'a> {
 }
 
 impl<'a> RdepTransaction for CancellableTransaction<'a> {
+    fn is_cancelled(&self) -> bool {
+        self.get_cancellation_handle().is_cancelled()
+    }
+
+    fn has_memory(&self, path: &Path) -> bool {
+        self.as_ref().has_memory(path)
+    }
+
     fn solutions_index(&self, handle: &Handle) -> Option<Arc<Mutex<Index>>> {
         self.as_ref()
             .get_solutions(handle)
             .and_then(|solutions| solutions.get_index())
+    }
+
+    fn bindings_metadata(&self, handle: &Handle) -> Option<Arc<BindingsMetadata>> {
+        self.as_ref().get_bindings_metadata(handle)
     }
 
     fn module_info(&self, handle: &Handle) -> Option<Module> {
@@ -5556,6 +6271,10 @@ impl<'a> RdepTransaction for CancellableTransaction<'a> {
         self.run(handles, require, None)
     }
 
+    fn canonical_reference_range(&self, handle: &Handle, range: TextRange) -> Option<TextRange> {
+        self.as_ref().canonical_reference_range(handle, range)
+    }
+
     fn find_corresponding_interface_definition(
         &self,
         sys_info: SysInfo,
@@ -5563,6 +6282,7 @@ impl<'a> RdepTransaction for CancellableTransaction<'a> {
     ) -> Option<TextRangeWithModule> {
         self.as_ref()
             .find_corresponding_interface_definition(sys_info, definition)
+            .map(|(definition, _)| definition)
     }
 
     fn parent_declarations(&self, handle: &Handle, range: TextRange) -> Vec<TextRangeWithModule> {
@@ -5592,22 +6312,29 @@ fn find_child_implementations_impl<T: RdepTransaction>(
     handle: &Handle,
     definition: &TextRangeWithModule,
 ) -> Vec<TextRange> {
-    let mut child_implementations = Vec::new();
-
-    if let Some(index) = transaction.solutions_index(handle) {
-        let index_lock = index.lock();
-        for (child_range, parent_methods) in &index_lock.parent_methods_map {
-            for (parent_module_path, parent_range) in parent_methods {
-                if parent_module_path == definition.module.path()
-                    && *parent_range == definition.range
-                {
-                    child_implementations.push(*child_range);
-                }
-            }
-        }
-    }
-
-    child_implementations
+    let Some(index) = transaction.solutions_index(handle) else {
+        return Vec::new();
+    };
+    let Some(metadata) = transaction.bindings_metadata(
+        &handle.for_module(definition.module.name(), definition.module.path().dupe()),
+    ) else {
+        return Vec::new();
+    };
+    let matches_definition = definition_matcher(&definition.module, definition.range);
+    let index = index.lock();
+    index
+        .parent_methods_map
+        .iter()
+        .filter(|(_, parents)| {
+            parents.iter().any(|(parent_path, parent)| {
+                parent_path == definition.module.path()
+                    && parent
+                        .current_range(&metadata)
+                        .is_some_and(|range| matches_definition(range, parent.name.as_str()))
+            })
+        })
+        .map(|(child_range, _)| *child_range)
+        .collect()
 }
 
 fn compute_transitive_rdeps_for_definition_impl<T: RdepTransaction>(
@@ -5615,6 +6342,9 @@ fn compute_transitive_rdeps_for_definition_impl<T: RdepTransaction>(
     sys_info: SysInfo,
     definition: &TextRangeWithModule,
 ) -> Result<Vec<Handle>, Cancelled> {
+    if transaction.is_cancelled() {
+        return Err(Cancelled);
+    }
     let mut transitive_rdeps = match definition.module.path().details() {
         ModulePathDetails::Memory(path_buf) => {
             let handle_of_filesystem_counterpart = Handle::new(
@@ -5644,21 +6374,33 @@ fn compute_transitive_rdeps_for_definition_impl<T: RdepTransaction>(
             rdeps
         }
     };
-    for fs_counterpart_of_in_memory_handles in transitive_rdeps
+    // Existing memory candidates take precedence, including the definition in an import cycle.
+    for filesystem_handle in transitive_rdeps
         .iter()
         .filter_map(|handle| match handle.path().details() {
-            ModulePathDetails::Memory(path_buf) => Some(Handle::new(
-                handle.module(),
-                ModulePath::filesystem((**path_buf).clone()),
-                handle.sys_info().dupe(),
-            )),
+            ModulePathDetails::Memory(path) => {
+                Some(handle.for_module(handle.module(), ModulePath::filesystem((**path).clone())))
+            }
             _ => None,
         })
         .collect::<Vec<_>>()
     {
-        transitive_rdeps.remove(&fs_counterpart_of_in_memory_handles);
+        transitive_rdeps.remove(&filesystem_handle);
     }
-    let candidate_handles: Vec<Handle> = transitive_rdeps
+    // Keep the remaining definition's module identity for local reference lookup. Other
+    // candidates use editor contents even if an edit removed their last dependency.
+    let candidate_handles: HashSet<Handle> = transitive_rdeps
+        .into_iter()
+        .map(|handle| match handle.path().details() {
+            ModulePathDetails::FileSystem(path)
+                if handle.path() != definition.module.path() && transaction.has_memory(path) =>
+            {
+                handle.for_module(handle.module(), ModulePath::memory((**path).clone()))
+            }
+            _ => handle,
+        })
+        .collect();
+    let candidate_handles: Vec<Handle> = candidate_handles
         .into_iter()
         .sorted_by_key(|h| h.path().dupe())
         .collect();
@@ -5674,11 +6416,9 @@ fn patch_definition_for_handle_impl<T: RdepTransaction>(
     match definition.module.path().details() {
         ModulePathDetails::Memory(path_buf) if handle.path() != definition.module.path() => {
             let TextRangeWithModule { module, range } = definition;
-            let new_module = if let Some(info) = transaction.module_info(&Handle::new(
-                module.name(),
-                ModulePath::filesystem((**path_buf).clone()),
-                handle.sys_info().dupe(),
-            )) {
+            let new_module = if let Some(info) = transaction.module_info(
+                &handle.for_module(module.name(), ModulePath::filesystem((**path_buf).clone())),
+            ) {
                 info
             } else {
                 return TextRangeWithModule {
@@ -5708,12 +6448,12 @@ fn process_rdeps_with_definition_impl<T: RdepTransaction, R>(
     let candidate_handles =
         compute_transitive_rdeps_for_definition_impl(transaction, sys_info, definition)?;
 
-    Ok(process_candidate_handles_with_definition_impl(
+    process_candidate_handles_with_definition_impl(
         transaction,
         candidate_handles,
         definition,
         process_fn,
-    ))
+    )
 }
 
 fn process_candidate_handles_with_definition_impl<T: RdepTransaction, R>(
@@ -5721,31 +6461,87 @@ fn process_candidate_handles_with_definition_impl<T: RdepTransaction, R>(
     candidate_handles: Vec<Handle>,
     definition: &TextRangeWithModule,
     mut process_fn: impl FnMut(&mut T, &Handle, &TextRangeWithModule) -> Option<R>,
-) -> Vec<R> {
+) -> Result<Vec<R>, Cancelled> {
     let mut results = Vec::new();
     for handle in candidate_handles {
+        if transaction.is_cancelled() {
+            return Err(Cancelled);
+        }
         let patched_definition = patch_definition_for_handle_impl(transaction, &handle, definition);
         if let Some(result) = process_fn(transaction, &handle, &patched_definition) {
             results.push(result);
         }
     }
 
-    results
+    Ok(results)
 }
 
-/// The definitions to search for references to `definition`, with the options for each and
-/// whether to include the child implementations of its references: the corresponding interface
+/// Normalize symbol identity in its defining module, without loading consumer bindings.
+fn canonical_reference_definition_impl<T: RdepTransaction>(
+    transaction: &mut T,
+    sys_info: SysInfo,
+    mut definition: TextRangeWithModule,
+) -> Result<TextRangeWithModule, Cancelled> {
+    let handle = Handle::new(
+        definition.module.name(),
+        definition.module.path().dupe(),
+        sys_info,
+    );
+    transaction.run_for_handles(slice::from_ref(&handle), Require::Everything)?;
+    if let Some(range) = transaction.canonical_reference_range(&handle, definition.range) {
+        definition.range = range;
+    }
+    Ok(definition)
+}
+
+/// One definition to search when finding the references to another.
+pub(crate) struct DefinitionToSearch {
+    /// The definition whose references are collected, after canonicalization.
+    pub definition: TextRangeWithModule,
+    /// The definition as requested, before canonicalization.
+    pub requested_definition: TextRangeWithModule,
+    pub options: ReferenceOptions,
+    /// Whether the child implementations of this definition count as references.
+    pub include_child_implementations: bool,
+}
+
+/// The definitions to search for references to `definition`: the corresponding interface
 /// definition, the declarations that the class member at `definition` overrides (calls through
 /// them may dispatch to the override, so they are references to it), and `definition` itself.
 fn definitions_to_search_impl<T: RdepTransaction>(
-    transaction: &T,
+    transaction: &mut T,
     sys_info: SysInfo,
     definition_kind: &DefinitionMetadata,
     definition: TextRangeWithModule,
     options: ReferenceOptions,
-) -> Vec<(TextRangeWithModule, ReferenceOptions, bool)> {
-    let interface_definition =
-        transaction.find_corresponding_interface_definition(sys_info, &definition);
+) -> Result<Vec<DefinitionToSearch>, Cancelled> {
+    let requested_definition = definition.clone();
+    let definition = if options.include_reassignments {
+        canonical_reference_definition_impl(transaction, sys_info, definition)?
+    } else {
+        definition
+    };
+    let interface_definition = if let Some(requested_interface) =
+        transaction.find_corresponding_interface_definition(sys_info, &definition)
+    {
+        let interface = if options.include_reassignments {
+            canonical_reference_definition_impl(transaction, sys_info, requested_interface.clone())?
+        } else {
+            requested_interface.clone()
+        };
+        Some(DefinitionToSearch {
+            definition: interface,
+            requested_definition: requested_interface,
+            options: ReferenceOptions {
+                include_declaration: options.include_declaration
+                    && options.include_interface_declaration,
+                ..options
+            },
+            include_child_implementations: true,
+        })
+    } else {
+        None
+    };
     let overridden_definitions = if options.include_overridden_references
         && matches!(
             definition_kind,
@@ -5760,26 +6556,25 @@ fn definitions_to_search_impl<T: RdepTransaction>(
     } else {
         Vec::new()
     };
-    interface_definition
+    Ok(interface_definition
         .into_iter()
-        .map(|definition| {
-            (
-                definition,
-                ReferenceOptions {
-                    include_declaration: options.include_declaration
-                        && options.include_interface_declaration,
-                    ..options
-                },
-                true,
-            )
-        })
         .chain(
             overridden_definitions
                 .into_iter()
-                .map(|definition| (definition, options.for_overridden(), false)),
+                .map(|definition| DefinitionToSearch {
+                    definition: definition.clone(),
+                    requested_definition: definition,
+                    options: options.for_overridden(),
+                    include_child_implementations: false,
+                }),
         )
-        .chain(iter::once((definition, options, true)))
-        .collect()
+        .chain(iter::once(DefinitionToSearch {
+            definition,
+            requested_definition,
+            options,
+            include_child_implementations: true,
+        }))
+        .collect())
 }
 
 fn find_global_references_from_definition_impl<T: RdepTransaction>(
@@ -5790,9 +6585,15 @@ fn find_global_references_from_definition_impl<T: RdepTransaction>(
     options: ReferenceOptions,
 ) -> Result<Vec<(Module, Vec<TextRange>)>, Cancelled> {
     let definitions =
-        definitions_to_search_impl(transaction, sys_info, &definition_kind, definition, options);
+        definitions_to_search_impl(transaction, sys_info, &definition_kind, definition, options)?;
     let mut results = Vec::new();
-    for (definition, options, include_child_implementations) in definitions {
+    for DefinitionToSearch {
+        definition,
+        requested_definition,
+        options,
+        include_child_implementations,
+    } in definitions
+    {
         let candidate_handles =
             compute_transitive_rdeps_for_definition_impl(transaction, sys_info, &definition)?;
         if definition_kind.symbol_kind() == Some(SymbolKind::Parameter) {
@@ -5807,15 +6608,30 @@ fn find_global_references_from_definition_impl<T: RdepTransaction>(
             |transaction, handle, patched_definition| {
                 let mut module_refs: Vec<(Module, Vec<TextRange>)> = Vec::new();
 
-                let references = transaction
+                let mut references = transaction
                     .local_references_from_definition(
                         handle,
                         definition_kind.clone(),
                         patched_definition.range,
                         &patched_definition.module,
-                        options,
+                        ReferenceOptions {
+                            include_declaration: options.include_declaration
+                                || definition.range != requested_definition.range,
+                            ..options
+                        },
                     )
                     .unwrap_or_default();
+                if options.include_reassignments
+                    && !options.include_declaration
+                    && handle.path() == patched_definition.module.path()
+                {
+                    let requested = patch_definition_for_handle_impl(
+                        transaction,
+                        handle,
+                        &requested_definition,
+                    );
+                    references.retain(|range| *range != requested.range);
+                }
                 if !references.is_empty()
                     && let Some(module_info) = transaction.module_info(handle)
                 {
@@ -5847,7 +6663,7 @@ fn find_global_references_from_definition_impl<T: RdepTransaction>(
                     Some(module_refs)
                 }
             },
-        ));
+        )?);
     }
 
     let mut global_references: Vec<(Module, Vec<TextRange>)> = Vec::new();
@@ -5900,12 +6716,12 @@ pub struct OverrideTargets {
 impl<'a> CancellableTransaction<'a> {
     /// See `definitions_to_search_impl`.
     pub(crate) fn definitions_to_search(
-        &self,
+        &mut self,
         sys_info: SysInfo,
         definition_kind: &DefinitionMetadata,
         definition: TextRangeWithModule,
         options: ReferenceOptions,
-    ) -> Vec<(TextRangeWithModule, ReferenceOptions, bool)> {
+    ) -> Result<Vec<DefinitionToSearch>, Cancelled> {
         definitions_to_search_impl(self, sys_info, definition_kind, definition, options)
     }
 
@@ -5938,11 +6754,9 @@ impl<'a> CancellableTransaction<'a> {
             compute_transitive_rdeps_for_definition_impl(self, *handle.sys_info(), &definition)?;
         let mut methods = HashMap::new();
         let filesystem_handle = match module.path().details() {
-            ModulePathDetails::Memory(path) => Some(Handle::new(
-                module.name(),
-                ModulePath::filesystem((**path).clone()),
-                *handle.sys_info(),
-            )),
+            ModulePathDetails::Memory(path) => {
+                Some(handle.for_module(module.name(), ModulePath::filesystem((**path).clone())))
+            }
             _ => None,
         };
         for (i, range) in ranges.iter().enumerate() {
@@ -5956,6 +6770,10 @@ impl<'a> CancellableTransaction<'a> {
                 methods.insert((patched.module.path().dupe(), patched.range), i);
             }
         }
+        let metadata_by_path: SmallMap<ModulePath, Arc<BindingsMetadata>> = iter::once(handle)
+            .chain(filesystem_handle.as_ref())
+            .filter_map(|h| Some((h.path().dupe(), self.as_ref().get_bindings_metadata(h)?)))
+            .collect();
         for candidate in candidates {
             if cancellation.is_cancelled() {
                 return Err(Cancelled);
@@ -5974,8 +6792,11 @@ impl<'a> CancellableTransaction<'a> {
                 if cancellation.is_cancelled() {
                     return Err(Cancelled);
                 }
-                for (parent_path, parent_range) in parents {
-                    if let Some(i) = methods.get(&(parent_path.dupe(), *parent_range)) {
+                for (parent_path, parent) in parents {
+                    if let Some(metadata) = metadata_by_path.get(parent_path)
+                        && let Some(range) = parent.current_range(metadata)
+                        && let Some(i) = methods.get(&(parent_path.dupe(), range))
+                    {
                         results[*i]
                             .implementations
                             .push(TextRangeWithModule::new(child_module.dupe(), *child_range));

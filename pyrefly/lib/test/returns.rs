@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
@@ -34,7 +35,7 @@ assert_type(f(), None)
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1491
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1491
 testcase!(
     test_infer_return_in_for_loop,
     r#"
@@ -76,6 +77,23 @@ def g():
 
 assert_type(f(), list[list[list[Any]]])
 assert_type(g(), list[list[list[Any]]])
+"#,
+);
+
+// A non-generic class cannot nest any deeper, so truncation keeps it at the depth limit.
+testcase!(
+    test_return_truncation_keeps_non_generic_leaf,
+    r#"
+from typing import Any, assert_type
+
+def f():
+    return [([1],)]
+
+def g():
+    return [([[1]],)]
+
+assert_type(f(), list[tuple[list[int]]])
+assert_type(g(), list[tuple[list[Any]]])
 "#,
 );
 
@@ -193,7 +211,7 @@ def f() -> int:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/5409
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5409
 // A NoReturn/Never call in `finally` ends the function; `bad-return` must not fire.
 testcase!(
     test_noreturn_in_finally_no_bad_return,
@@ -278,7 +296,7 @@ def f(b: bool) -> None:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2868
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2868
 testcase!(
     test_return_while_else,
     r#"
@@ -321,6 +339,239 @@ testcase!(
 def f() -> int:
     while True:
         return 1
+"#,
+);
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1132
+testcase!(
+    test_return_infinite_loop_without_return,
+    r#"
+from typing import Never, TypeAlias
+
+NeverAlias: TypeAlias = Never
+
+def f() -> int:  # E: Function declared to return `int` but can never return
+    while True:
+        pass
+
+def returns_never() -> Never:
+    while True:
+        pass
+
+def returns_never_alias() -> NeverAlias:
+    while True:
+        pass
+
+def event_loop() -> None:
+    while True:
+        pass
+
+def unreachable_return() -> int:
+    while True:
+        continue
+        return 1  # E: This code is unreachable
+
+def falls_through(b: bool) -> int:  # E: Function declared to return `int` but is missing an explicit `return`
+    if b:
+        while True:
+            pass
+"#,
+);
+
+testcase!(
+    test_unexpected_never_return,
+    r#"
+from abc import ABC, abstractmethod
+from typing import Any, AsyncIterator, Iterator, Never, NoReturn, Protocol, assert_type, overload, override
+
+def fatal() -> Never:
+    raise RuntimeError
+
+def calls_fatal() -> int:
+    fatal()
+
+def returns_fatal() -> str:
+    return fatal()
+
+def raises() -> int:
+    raise ValueError
+
+def raises_with_docstring() -> int:
+    """This operation is unsupported."""
+    raise ValueError
+
+def raises_after_work() -> int:
+    print("starting")
+    raise ValueError
+
+def raises_none() -> None:
+    raise ValueError
+
+async def async_fatal() -> int:
+    return fatal()
+
+def finally_fatal() -> int:
+    try:
+        pass
+    finally:
+        fatal()
+
+def branches(flag: bool) -> int:
+    if flag:
+        return fatal()
+    else:
+        raise ValueError
+
+def returns_normally(flag: bool) -> int:
+    if flag:
+        fatal()
+    return 1
+
+def gradual() -> Any:
+    fatal()
+
+def placeholder() -> int:
+    """Implementation belongs in a subclass."""
+    raise NotImplementedError("not implemented")
+
+def placeholder_with_checks(x: int) -> int:
+    assert_type(x, int)
+    raise NotImplementedError
+
+def stub() -> int: ...
+
+def intentional() -> NoReturn:
+    fatal()
+
+def generator() -> Iterator[int]:
+    yield 1
+    fatal()
+
+async def async_generator() -> AsyncIterator[int]:
+    yield 1
+    fatal()
+
+@overload
+def overloaded(x: int) -> int: ...
+@overload
+def overloaded(x: str) -> str: ...
+def overloaded(x: int | str) -> int | str:
+    fatal()
+
+class Base(ABC):
+    @abstractmethod
+    def abstract(self) -> int:
+        fatal()
+
+    def implemented(self) -> int:
+        return 1
+
+class Child(Base):
+    def abstract(self) -> int:
+        fatal()
+
+    @override
+    def implemented(self) -> int:
+        fatal()
+
+    def raising_none(self) -> None:
+        """This operation is unsupported."""
+        raise ValueError
+
+    def calls_fatal(self) -> int:
+        fatal()
+
+class Interface(Protocol):
+    def stub(self) -> int: ...
+
+# The published type must still follow the annotation.
+assert_type(calls_fatal(), int)
+"#,
+);
+
+testcase!(
+    test_return_diverges_without_exit,
+    r#"
+import sys
+
+def branches_loop(flag: bool) -> int:  # E: Function declared to return `int` but can never return
+    if flag:
+        while True:
+            pass
+    else:
+        while True:
+            pass
+
+def branch_raises(flag: bool) -> int:
+    if flag:
+        while True:
+            pass
+    else:
+        raise RuntimeError
+
+def finally_loops() -> int:  # E: Function declared to return `int` but can never return
+    try:
+        pass
+    finally:
+        while True:
+            pass
+
+def match_loops(flag: bool) -> int:  # E: Function declared to return `int` but can never return
+    match flag:
+        case True:
+            while True:
+                pass
+        case _:
+            while True:
+                pass
+
+def version_gated_loop() -> int:
+    while sys.version_info >= (3, 0):
+        pass
+
+def version_gated_branch() -> int:
+    if sys.version_info >= (3, 0):
+        while True:
+            pass
+    else:
+        raise RuntimeError
+
+def raises_in_loop() -> int:  # E: Function declared to return `int` but can never return
+    while True:
+        raise RuntimeError
+
+def nested_break() -> int:  # E: Function declared to return `int` but can never return
+    while True:
+        while True:
+            break
+
+def inferred_never():
+    raise RuntimeError
+
+def calls_inferred_never() -> int:
+    inferred_never()
+
+def failing_assert() -> int:
+    assert False
+"#,
+);
+
+testcase!(
+    test_unexpected_never_in_stub_file,
+    {
+        let mut env = TestEnv::new();
+        env.add_with_path(
+            "stub",
+            "stub.pyi",
+            "def f() -> int:\n    raise RuntimeError\n",
+        );
+        env
+    },
+    r#"
+from typing import assert_type
+from stub import f
+
+assert_type(f(), int)
 "#,
 );
 
@@ -462,14 +713,15 @@ def f() -> int: # E: Function declared to return `int` but is missing an explici
 testcase!(
     test_async_return_inference,
     r#"
-from typing import assert_type, Any, Callable, Coroutine
+from types import CoroutineType
+from typing import assert_type, Any, Callable
 x: int = ...  # E:
 async def async_f_annotated() -> int:
     return x
 async def async_f_inferred():
     return x
-assert_type(async_f_annotated, Callable[[], Coroutine[Any, Any, int]])
-assert_type(async_f_inferred, Callable[[], Coroutine[Any, Any, int]])
+assert_type(async_f_annotated, Callable[[], CoroutineType[Any, Any, int]])
+assert_type(async_f_inferred, Callable[[], CoroutineType[Any, Any, int]])
      "#,
 );
 
@@ -769,7 +1021,7 @@ class OverloadC:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2141
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2141
 // List concatenation with contextual return type hint should work
 testcase!(
     test_return_list_concat_contextual_hint,
@@ -818,7 +1070,7 @@ assert_type(foo(), None)
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1518
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1518
 testcase!(
     test_exhaustive_enum_logic,
     r#"
@@ -845,7 +1097,7 @@ def confuses(which: Foo) -> str:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1518
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1518
 testcase!(
     test_nested_branches_if_elif_return_type,
     r#"
@@ -908,7 +1160,7 @@ def f(value: int | str | float) -> str:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2894
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2894
 testcase!(
     test_exhaustive_isinstance_no_bad_return,
     r#"
@@ -1283,5 +1535,92 @@ testcase!(
 def f() -> int:
     x = undefined_causes_analysis_failure  # E: Could not find name `undefined_causes_analysis_failure`
     return x
+"#,
+);
+
+testcase!(
+    test_partially_any_return_list,
+    crate::test::util::TestEnv::new().enable_partially_any_return_error(),
+    r#"
+from typing import Any
+
+def get_rows() -> list[Any]: ...
+
+def usernames() -> list[str]:
+    return get_rows()  # E: Returned type `list[Any]` contains `Any`, so it is not fully checked against declared return type `list[str]`
+"#,
+);
+
+testcase!(
+    test_partially_any_return_nested,
+    crate::test::util::TestEnv::new().enable_partially_any_return_error(),
+    r#"
+from typing import Any, Callable, Generator
+
+def get_rows() -> list[Any]: ...
+
+def g(x: Callable[..., int]) -> Callable[[int], int]:
+    return x  # E: Returned type `(...) -> int` contains `Any`, so it is not fully checked against declared return type `(int) -> int`
+
+def h() -> Generator[int, None, list[str]]:
+    yield 1
+    return get_rows()  # E: Returned type `list[Any]` contains `Any`, so it is not fully checked against declared return type `list[str]`
+
+def k(x: Any) -> tuple[bool, bytes]:
+    return (False, x)  # E: Returned type `tuple[Literal[False], Any]` contains `Any`, so it is not fully checked against declared return type `tuple[bool, bytes]`
+"#,
+);
+
+testcase!(
+    test_partially_any_return_no_error,
+    crate::test::util::TestEnv::new().enable_partially_any_return_error(),
+    r#"
+from typing import Any, TypeIs
+
+def get_any() -> Any: ...
+def get_rows() -> list[Any]: ...
+
+# A top-level `Any`, alone or in a union, is left to `no-any-return`.
+def top(x: Any) -> int:
+    return x
+
+def top_union(x: bytes | Any) -> bytes:
+    return x
+
+def is_int_any(x: Any) -> TypeIs[int]:
+    return x
+
+# A declared type that contains `Any` is not checked.
+def f1() -> list[Any]:
+    return get_any()
+
+def f2() -> int | Any:
+    return get_any()
+
+# Every materialization of `list[Any]` is a subtype of `object`.
+def f3() -> object:
+    return get_rows()
+
+def f4() -> list[int] | object:
+    return get_rows()
+
+# A return type without `Any` is a subtype of the declared type.
+def f5() -> list[int]:
+    return [1]
+
+def is_int(x: object) -> TypeIs[int]:
+    return isinstance(x, int)
+
+# A return that is not assignable is reported only as `bad-return`.
+def f6() -> list[int]:
+    return [""]  # E: `list[str]` is not assignable to declared return type `list[int]`
+
+# An `Any` from error recovery is not reported again.
+def f7() -> list[int]:
+    return [undefined]  # E: Could not find name `undefined`
+
+# Unannotated functions are not checked.
+def f8():
+    return get_rows()
 "#,
 );

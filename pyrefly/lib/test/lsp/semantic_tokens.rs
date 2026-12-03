@@ -5,12 +5,19 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use lsp_types::SemanticTokenTypes;
 use pretty_assertions::assert_eq;
+use pyrefly_python::ast::Ast;
 use pyrefly_python::sys_info::PythonVersion;
+use ruff_python_ast::PySourceType;
+use ruff_text_size::TextRange;
+use ruff_text_size::TextSize;
 
 use crate::state::require::Require;
+use crate::state::semantic_tokens::SemanticTokenBuilder;
 use crate::state::semantic_tokens::SemanticTokensLegends;
 use crate::test::util::TestEnv;
 use crate::test::util::mk_multi_file_state_with_env;
@@ -67,6 +74,11 @@ fn assert_full_semantic_tokens_with_syntax_and_env(
             .semantic_tokens(handle, None, None, include_syntax_tokens)
             .unwrap();
 
+        // LSP lines also end at a lone carriage return.
+        let lines: Vec<&str> = code
+            .split("\r\n")
+            .flat_map(|x| x.split(['\r', '\n']))
+            .collect();
         let mut start_line: usize = 0;
         let mut start_col: usize = 0;
         let lsp_semantic_token_legends = SemanticTokensLegends::lsp_semantic_token_legends();
@@ -77,7 +89,7 @@ fn assert_full_semantic_tokens_with_syntax_and_env(
                 _ => token.delta_start as usize,
             };
             start_line += token.delta_line as usize;
-            let line = code.lines().nth(start_line).unwrap();
+            let line = lines[start_line];
             let token_length = token.length as usize;
             let end_utf16 = start_col + token_length;
             let line_utf16_len = line.encode_utf16().count();
@@ -103,11 +115,14 @@ fn assert_full_semantic_tokens_with_syntax_and_env(
             ));
             let modifiers = semantic_token_legends.get_modifiers(token.token_modifiers_bitset);
             if !modifiers.is_empty() {
-                report.push_str(", token-modifiers: [");
-                for modifier in modifiers {
-                    report.push_str(modifier.as_str());
-                }
-                report.push(']');
+                report.push_str(&format!(
+                    ", token-modifiers: [{}]",
+                    modifiers
+                        .iter()
+                        .map(|modifier| modifier.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             report.push_str("\n\n");
         }
@@ -146,10 +161,10 @@ str(foo) + ALL_CAPS
         r#"
 # main.py
 line: 1, column: 0, length: 3, text: foo
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 8, text: ALL_CAPS
-token-type: variable, token-modifiers: [readonly]
+token-type: variable, token-modifiers: [declaration, readonly]
 
 line: 3, column: 0, length: 3, text: str
 token-type: class, token-modifiers: [defaultLibrary]
@@ -178,10 +193,10 @@ declared  # pyrefly: ignore[unbound-name]
         r#"
 # main.py
 line: 1, column: 0, length: 7, text: multi_a
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 1, column: 10, length: 7, text: multi_b
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 7, text: multi_a
 token-type: variable
@@ -190,13 +205,13 @@ line: 2, column: 9, length: 7, text: multi_b
 token-type: variable
 
 line: 3, column: 4, length: 6, text: walrus
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 4, column: 4, length: 6, text: walrus
 token-type: variable
 
 line: 5, column: 0, length: 8, text: declared
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 5, column: 10, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -223,13 +238,13 @@ declared  # pyrefly: ignore[unbound-name]
         r#"
 # main.py
 line: 1, column: 4, length: 3, text: fun
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 7, text: multi_a
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 2, column: 10, length: 7, text: multi_b
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 2, column: 20, length: 3, text: fun
 token-type: function
@@ -241,7 +256,7 @@ line: 3, column: 11, length: 7, text: multi_b
 token-type: function
 
 line: 4, column: 4, length: 6, text: walrus
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 4, column: 14, length: 3, text: fun
 token-type: function
@@ -250,7 +265,7 @@ line: 5, column: 4, length: 6, text: walrus
 token-type: function
 
 line: 6, column: 0, length: 8, text: declared
-token-type: variable
+token-type: class, token-modifiers: [declaration]
 
 line: 6, column: 10, length: 4, text: type
 token-type: class, token-modifiers: [defaultLibrary]
@@ -283,13 +298,13 @@ line: 1, column: 0, length: 3, text: def
 token-type: keyword
 
 line: 1, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 1, column: 7, length: 1, text: (
 token-type: operator
 
 line: 1, column: 8, length: 1, text: x
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 1, column: 9, length: 1, text: )
 token-type: operator
@@ -355,7 +370,7 @@ line: 2, column: 0, length: 2, text: br
 token-type: string, token-modifiers: [stringPrefix]
 
 line: 2, column: 2, length: 11, text: "raw bytes"
-token-type: string, token-modifiers: [byteStringrawString]
+token-type: string, token-modifiers: [byteString, rawString]
 
 line: 3, column: 0, length: 1, text: u
 token-type: string, token-modifiers: [stringPrefix]
@@ -388,10 +403,10 @@ line: 5, column: 0, length: 2, text: rf
 token-type: string, token-modifiers: [stringPrefix]
 
 line: 5, column: 2, length: 1, text: "
-token-type: string, token-modifiers: [formatStringrawString]
+token-type: string, token-modifiers: [formatString, rawString]
 
 line: 5, column: 3, length: 10, text: raw value:
-token-type: string, token-modifiers: [formatStringrawString]
+token-type: string, token-modifiers: [formatString, rawString]
 
 line: 5, column: 13, length: 1, text: {
 token-type: operator
@@ -403,7 +418,7 @@ line: 5, column: 15, length: 1, text: }
 token-type: operator
 
 line: 5, column: 16, length: 1, text: "
-token-type: string, token-modifiers: [formatStringrawString]
+token-type: string, token-modifiers: [formatString, rawString]
 
 line: 6, column: 0, length: 7, text: "plain"
 token-type: string
@@ -474,10 +489,10 @@ line: 1, column: 0, length: 2, text: tr
 token-type: string, token-modifiers: [stringPrefix]
 
 line: 1, column: 2, length: 1, text: "
-token-type: string, token-modifiers: [rawStringtemplateString]
+token-type: string, token-modifiers: [rawString, templateString]
 
 line: 1, column: 3, length: 4, text: raw:
-token-type: string, token-modifiers: [rawStringtemplateString]
+token-type: string, token-modifiers: [rawString, templateString]
 
 line: 1, column: 7, length: 1, text: {
 token-type: operator
@@ -489,7 +504,41 @@ line: 1, column: 9, length: 1, text: }
 token-type: operator
 
 line: 1, column: 10, length: 1, text: "
-token-type: string, token-modifiers: [rawStringtemplateString]
+token-type: string, token-modifiers: [rawString, templateString]
+"#,
+    );
+}
+
+#[test]
+fn multi_byte_and_carriage_return_syntax_tokens_test() {
+    // The emoji is outside the Basic Multilingual Plane: two UTF-16 code units. The second
+    // string spans a lone carriage return, which ends a line.
+    let code = "x = '\u{1F600}'\ny = \"\"\"a\rb\"\"\"\n";
+    assert_full_semantic_tokens_with_syntax(
+        &[("main", code)],
+        true,
+        r#"
+# main.py
+line: 0, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 0, column: 2, length: 1, text: =
+token-type: operator
+
+line: 0, column: 4, length: 4, text: '😀'
+token-type: string
+
+line: 1, column: 0, length: 1, text: y
+token-type: variable, token-modifiers: [declaration]
+
+line: 1, column: 2, length: 1, text: =
+token-type: operator
+
+line: 1, column: 4, length: 4, text: """a
+token-type: string
+
+line: 2, column: 0, length: 4, text: b"""
+token-type: string
 "#,
     );
 }
@@ -531,13 +580,13 @@ line: 1, column: 1, length: 1, text: "
 token-type: string, token-modifiers: [byteString]
 
 line: 1, column: 2, length: 4, text: \x41
-token-type: string, token-modifiers: [byteStringescapeSequence]
+token-type: string, token-modifiers: [byteString, escapeSequence]
 
 line: 1, column: 6, length: 6, text: \u1234
 token-type: string, token-modifiers: [byteString]
 
 line: 1, column: 12, length: 2, text: \n
-token-type: string, token-modifiers: [byteStringescapeSequence]
+token-type: string, token-modifiers: [byteString, escapeSequence]
 
 line: 1, column: 14, length: 1, text: "
 token-type: string, token-modifiers: [byteString]
@@ -591,13 +640,13 @@ line: 5, column: 5, length: 1, text: 1
 token-type: number
 
 line: 5, column: 6, length: 2, text: !r
-token-type: string, token-modifiers: [formatSpecifierformatString]
+token-type: string, token-modifiers: [formatSpecifier, formatString]
 
 line: 5, column: 8, length: 1, text: :
-token-type: string, token-modifiers: [formatSpecifierformatString]
+token-type: string, token-modifiers: [formatSpecifier, formatString]
 
 line: 6, column: 0, length: 1, text: >
-token-type: string, token-modifiers: [formatSpecifierformatString]
+token-type: string, token-modifiers: [formatSpecifier, formatString]
 
 line: 6, column: 1, length: 1, text: {
 token-type: operator
@@ -609,7 +658,7 @@ line: 6, column: 3, length: 1, text: }
 token-type: operator
 
 line: 6, column: 4, length: 3, text: .2f
-token-type: string, token-modifiers: [formatSpecifierformatString]
+token-type: string, token-modifiers: [formatSpecifier, formatString]
 
 line: 7, column: 0, length: 1, text: }
 token-type: operator
@@ -630,13 +679,13 @@ line: 8, column: 3, length: 1, text: 1
 token-type: number
 
 line: 8, column: 4, length: 2, text: !s
-token-type: string, token-modifiers: [formatSpecifiertemplateString]
+token-type: string, token-modifiers: [formatSpecifier, templateString]
 
 line: 8, column: 6, length: 1, text: :
-token-type: string, token-modifiers: [formatSpecifiertemplateString]
+token-type: string, token-modifiers: [formatSpecifier, templateString]
 
 line: 8, column: 7, length: 1, text: >
-token-type: string, token-modifiers: [formatSpecifiertemplateString]
+token-type: string, token-modifiers: [formatSpecifier, templateString]
 
 line: 8, column: 8, length: 1, text: {
 token-type: operator
@@ -671,7 +720,7 @@ match match:
         r#"
 # main.py
 line: 0, column: 0, length: 5, text: match
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 0, column: 6, length: 1, text: =
 token-type: operator
@@ -680,7 +729,7 @@ line: 0, column: 8, length: 1, text: 1
 token-type: number
 
 line: 1, column: 0, length: 4, text: case
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 1, column: 5, length: 1, text: =
 token-type: operator
@@ -689,7 +738,7 @@ line: 1, column: 7, length: 5, text: match
 token-type: variable
 
 line: 2, column: 0, length: 4, text: type
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 5, length: 1, text: =
 token-type: operator
@@ -740,28 +789,28 @@ def unpack(value):
         r#"
 # main.py
 line: 1, column: 6, length: 3, text: Foo
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 4, length: 5, text: child
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 11, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 3, column: 4, length: 6, text: unpack
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 3, column: 11, length: 5, text: value
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 4, column: 10, length: 5, text: value
 token-type: parameter
 
 line: 5, column: 14, length: 4, text: head
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 5, column: 21, length: 4, text: tail
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 6, column: 19, length: 4, text: head
 token-type: variable
@@ -772,8 +821,11 @@ token-type: variable
 line: 7, column: 13, length: 3, text: Foo
 token-type: class
 
+line: 7, column: 17, length: 5, text: child
+token-type: property
+
 line: 7, column: 23, length: 1, text: c
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 8, column: 19, length: 1, text: c
 token-type: variable
@@ -795,7 +847,7 @@ two"""
         r##"
 # main.py
 line: 0, column: 0, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 0, column: 2, length: 1, text: =
 token-type: operator
@@ -836,31 +888,31 @@ line: 1, column: 19, length: 7, text: Literal
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 3, column: 6, length: 3, text: Foo
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 4, column: 6, length: 3, text: bar
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 4, column: 10, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 6, column: 0, length: 3, text: Bar
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 6, column: 6, length: 3, text: Foo
 token-type: class
 
 line: 8, column: 4, length: 3, text: fun
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 11, column: 0, length: 4, text: fun2
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 11, column: 7, length: 3, text: fun
 token-type: function
 
 line: 12, column: 0, length: 4, text: meth
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 12, column: 7, length: 3, text: Bar
 token-type: class
@@ -890,28 +942,28 @@ def f(x: A | B) -> None:
         r#"
 # main.py
 line: 1, column: 6, length: 1, text: A
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 8, length: 3, text: foo
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 2, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 5, column: 6, length: 1, text: B
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 6, column: 8, length: 3, text: foo
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 6, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 9, column: 4, length: 1, text: f
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 9, column: 6, length: 1, text: x
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 9, column: 9, length: 1, text: A
 token-type: class
@@ -948,28 +1000,28 @@ def f(x: A | B) -> None:
         r#"
 # main.py
 line: 1, column: 6, length: 1, text: A
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 8, length: 3, text: foo
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 2, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 5, column: 6, length: 1, text: B
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 6, column: 4, length: 3, text: foo
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 6, column: 9, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 8, column: 4, length: 1, text: f
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 8, column: 6, length: 1, text: x
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 8, column: 9, length: 1, text: A
 token-type: class
@@ -1013,16 +1065,16 @@ line: 3, column: 7, length: 12, text: version_info
 token-type: property
 
 line: 4, column: 10, length: 6, text: Legacy
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 5, column: 8, length: 5, text: value
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 7, column: 10, length: 6, text: Modern
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 8, column: 8, length: 5, text: value
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 "#,
     );
 }
@@ -1042,10 +1094,10 @@ foo(bar)
         r#"
 # main.py
 line: 1, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 1, column: 8, length: 1, text: v
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 1, column: 11, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1054,7 +1106,7 @@ line: 1, column: 19, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 2, column: 0, length: 3, text: bar
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 4, column: 0, length: 3, text: foo
 token-type: function
@@ -1069,7 +1121,8 @@ line: 6, column: 0, length: 3, text: foo
 token-type: function
 
 line: 6, column: 4, length: 3, text: bar
-token-type: variable"#,
+token-type: variable
+"#,
     );
 }
 
@@ -1090,25 +1143,25 @@ Test().bar(Test().x)
         r#"
 # main.py
 line: 1, column: 6, length: 4, text: Test
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 8, length: 3, text: foo
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 2, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 2, column: 21, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 3, column: 8, length: 3, text: bar
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 3, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 3, column: 18, length: 1, text: x
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 3, column: 21, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1117,7 +1170,7 @@ line: 3, column: 29, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 4, column: 4, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 4, column: 7, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1162,8 +1215,11 @@ from enum import Enum
 
 class Color(Enum):
     RED = 1
+    CRIMSON = RED
 
 Color.RED
+import enum
+enum.Enum
 "#;
     assert_full_semantic_tokens(
         &[("main", code)],
@@ -1173,32 +1229,46 @@ line: 1, column: 5, length: 4, text: enum
 token-type: namespace
 
 line: 1, column: 17, length: 4, text: Enum
-token-type: class
+token-type: enum
 
 line: 3, column: 6, length: 5, text: Color
-token-type: class
+token-type: enum, token-modifiers: [declaration]
 
 line: 3, column: 12, length: 4, text: Enum
-token-type: class
+token-type: enum
 
 line: 4, column: 4, length: 3, text: RED
-token-type: variable, token-modifiers: [readonly]
+token-type: enumMember, token-modifiers: [declaration]
 
-line: 6, column: 0, length: 5, text: Color
-token-type: class
+line: 5, column: 4, length: 7, text: CRIMSON
+token-type: enumMember, token-modifiers: [declaration]
 
-line: 6, column: 6, length: 3, text: RED
+line: 5, column: 14, length: 3, text: RED
 token-type: enumMember
+
+line: 7, column: 0, length: 5, text: Color
+token-type: enum
+
+line: 7, column: 6, length: 3, text: RED
+token-type: enumMember
+
+line: 8, column: 7, length: 4, text: enum
+token-type: namespace
+
+line: 9, column: 0, length: 4, text: enum
+token-type: namespace
+
+line: 9, column: 5, length: 4, text: Enum
+token-type: enum
 "#,
     );
 }
 
-// BUG: Enum highlighting follows the inferred value type, not the attribute definition.
-// union_class.A should be enumMember. Holder.kind, Holder.A,
-// holder.kind, and e.kind should be property (issue #4751).
 #[test]
 fn enum_member_definition_test() {
     let mut env = TestEnv::new();
+    // A single-member enum normalizes Literal[E.A] to E. The literal-union fixtures
+    // therefore have a second member.
     env.add(
         "fixtures",
         r#"
@@ -1207,6 +1277,7 @@ from typing import ClassVar, Literal
 
 class E(Enum):
     A = 1
+    B = 2
     ALIAS = A
 
     @property
@@ -1215,38 +1286,81 @@ class E(Enum):
 
 class F(Enum):
     A = 1
+    B = 2
+
+class X(str, Enum):
+    title = "title"
+    other = "other"
+
+class Y(str, Enum):
+    title = "other"
+    other = "title"
+
+class SingletonE(Enum):
+    A = 1
+
+    @property
+    def me(self) -> SingletonE:
+        return self
+
+class SingletonF(Enum):
+    A = 1
 
 class Holder:
     kind: ClassVar[Literal[E.A]] = E.A
     A: ClassVar[Literal[E.A]] = E.A
+    title: ClassVar[Literal[X.title]] = X.title
+    single: ClassVar[SingletonE] = SingletonE.A
 
 holder: Holder
 e: E
+single_e: SingletonE
 enum_class: type[E]
 union_class: type[E] | type[F]
 mixed_class: type[E] | type[Holder]
+x: X
+str_enum_class: type[X] | type[Y]
+mixed_str_enum_class: type[X] | type[Holder]
+normalized_union_class: type[SingletonE] | type[SingletonF]
 "#,
     );
     for (expression, receiver_kind, attribute_kind) in [
-        ("E.A", "class", "enumMember"),
-        ("E.ALIAS", "class", "enumMember"),
+        ("E.A", "enum", "enumMember"),
+        ("E.ALIAS", "enum", "enumMember"),
         ("e.A", "variable", "enumMember"),
         ("enum_class.A", "class", "enumMember"),
-        ("union_class.A", "class", "property"),
-        ("mixed_class.A", "class", "property"),
-        ("Holder.kind", "class", "enumMember"),
-        ("Holder.A", "class", "enumMember"),
-        ("holder.kind", "variable", "enumMember"),
-        ("e.kind", "variable", "enumMember"),
+        ("union_class.A", "class", "enumMember"),
+        (
+            "mixed_class.A",
+            "class",
+            "property, token-modifiers: [readonly]",
+        ),
+        ("Holder.kind", "class", "property"),
+        ("Holder.A", "class", "property, token-modifiers: [readonly]"),
+        ("holder.kind", "variable", "property"),
+        (
+            "e.kind",
+            "variable",
+            "property, token-modifiers: [readonly]",
+        ),
+        ("X.title", "enum", "enumMember"),
+        ("x.title", "variable", "enumMember"),
+        ("str_enum_class.title", "class", "enumMember"),
+        ("mixed_str_enum_class.title", "class", "property"),
+        ("Holder.title", "class", "property"),
+        ("normalized_union_class.A", "class", "enumMember"),
+        ("Holder.single", "class", "property"),
+        (
+            "single_e.me",
+            "variable",
+            "property, token-modifiers: [readonly]",
+        ),
     ] {
         let (receiver, attribute) = expression.split_once('.').unwrap();
         let code = format!("from fixtures import *\n{expression}\n");
         let expected = format!(
             "# main.py
 line: 0, column: 5, length: 8, text: fixtures
-token-type: namespace
-
-line: 0, column: 21, length: 1, text: *
 token-type: namespace
 
 line: 1, column: 0, length: {}, text: {receiver}
@@ -1267,8 +1381,6 @@ token-type: {attribute_kind}",
     }
 }
 
-// BUG: Narrowing changes the highlighting of holder.kind to enumMember.
-// Both occurrences should remain property; E.A and E.B should be enumMember (issue #4751).
 #[test]
 fn narrowed_enum_instance_attribute_test() {
     let code = r#"
@@ -1295,34 +1407,34 @@ line: 1, column: 5, length: 4, text: enum
 token-type: namespace
 
 line: 1, column: 17, length: 4, text: Enum
-token-type: class
+token-type: enum
 
 line: 3, column: 6, length: 1, text: E
-token-type: class
+token-type: enum, token-modifiers: [declaration]
 
 line: 3, column: 8, length: 4, text: Enum
-token-type: class
+token-type: enum
 
 line: 4, column: 4, length: 1, text: A
-token-type: variable, token-modifiers: [readonly]
+token-type: enumMember, token-modifiers: [declaration]
 
 line: 5, column: 4, length: 1, text: B
-token-type: variable, token-modifiers: [readonly]
+token-type: enumMember, token-modifiers: [declaration]
 
 line: 7, column: 6, length: 6, text: Holder
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 8, column: 4, length: 4, text: kind
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 8, column: 10, length: 1, text: E
-token-type: class
+token-type: enum
 
 line: 10, column: 4, length: 1, text: f
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 10, column: 6, length: 6, text: holder
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 10, column: 14, length: 6, text: Holder
 token-type: class
@@ -1334,7 +1446,7 @@ line: 11, column: 14, length: 4, text: kind
 token-type: property
 
 line: 11, column: 22, length: 1, text: E
-token-type: class
+token-type: enum
 
 line: 11, column: 24, length: 1, text: A
 token-type: enumMember
@@ -1343,10 +1455,10 @@ line: 13, column: 9, length: 6, text: holder
 token-type: parameter
 
 line: 13, column: 16, length: 4, text: kind
-token-type: enumMember
+token-type: property
 
 line: 13, column: 24, length: 1, text: E
-token-type: class
+token-type: enum
 
 line: 13, column: 26, length: 1, text: B
 token-type: enumMember
@@ -1367,29 +1479,35 @@ type A2 = A
         &[("main", code)],
         r#"
 # main.py
+line: 1, column: 0, length: 4, text: type
+token-type: keyword
+
 line: 1, column: 5, length: 1, text: A
-token-type: interface
+token-type: type, token-modifiers: [declaration]
 
 line: 1, column: 9, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 2, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 2, column: 8, length: 1, text: v
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 2, column: 11, length: 1, text: A
-token-type: interface
+token-type: type
 
 line: 2, column: 17, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
+line: 5, column: 0, length: 4, text: type
+token-type: keyword
+
 line: 5, column: 5, length: 2, text: A2
-token-type: interface
+token-type: type, token-modifiers: [declaration]
 
 line: 5, column: 10, length: 1, text: A
-token-type: interface
+token-type: type
 "#,
     );
 }
@@ -1414,12 +1532,15 @@ line: 2, column: 0, length: 3, text: lib
 token-type: namespace
 
 line: 2, column: 4, length: 7, text: MyAlias
-token-type: interface
+token-type: type
 
 
 # lib.py
+line: 1, column: 0, length: 4, text: type
+token-type: keyword
+
 line: 1, column: 5, length: 7, text: MyAlias
-token-type: interface
+token-type: type, token-modifiers: [declaration]
 
 line: 1, column: 15, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1441,7 +1562,7 @@ for x in range(1):
         r#"
 # main.py
 line: 1, column: 4, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 1, column: 9, length: 5, text: range
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1453,10 +1574,10 @@ line: 2, column: 9, length: 1, text: z
 token-type: variable
 
 line: 2, column: 16, length: 1, text: y
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 19, length: 1, text: z
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 25, length: 1, text: x
 token-type: variable
@@ -1482,13 +1603,13 @@ line: 1, column: 5, length: 4, text: open
 token-type: function, token-modifiers: [defaultLibrary]
 
 line: 1, column: 24, length: 2, text: f1
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 1, column: 28, length: 4, text: open
 token-type: function, token-modifiers: [defaultLibrary]
 
 line: 1, column: 47, length: 2, text: f2
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 4, length: 2, text: f1
 token-type: variable
@@ -1521,7 +1642,7 @@ line: 3, column: 7, length: 9, text: Exception
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 3, column: 20, length: 1, text: e
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 4, column: 4, length: 1, text: e
 token-type: variable
@@ -1540,13 +1661,13 @@ def foo[T](v: T) -> T:
         r#"
 # main.py
 line: 1, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 1, column: 8, length: 1, text: T
-token-type: typeParameter
+token-type: typeParameter, token-modifiers: [declaration]
 
 line: 1, column: 11, length: 1, text: v
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 1, column: 14, length: 1, text: T
 token-type: typeParameter
@@ -1604,7 +1725,7 @@ f()
         r#"
 # main.py
 line: 1, column: 0, length: 1, text: b
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 1, column: 3, length: 4, text: bool
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1613,13 +1734,13 @@ line: 3, column: 3, length: 1, text: b
 token-type: variable
 
 line: 4, column: 8, length: 1, text: f
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 4, column: 15, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 7, column: 8, length: 1, text: f
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 7, column: 15, length: 4, text: bool
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1644,25 +1765,25 @@ Foo().foo(a=1)
         r#"
 # main.py
 line: 1, column: 6, length: 3, text: Foo
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 8, length: 3, text: foo
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 2, column: 12, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 2, column: 18, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 2, column: 21, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 3, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 3, column: 8, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 3, column: 11, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1671,7 +1792,7 @@ line: 4, column: 0, length: 3, text: foo
 token-type: function
 
 line: 4, column: 4, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [keywordArgument]
 
 line: 5, column: 0, length: 3, text: Foo
 token-type: class
@@ -1680,7 +1801,8 @@ line: 5, column: 6, length: 3, text: foo
 token-type: method
 
 line: 5, column: 10, length: 1, text: a
-token-type: parameter"#,
+token-type: parameter, token-modifiers: [keywordArgument]
+"#,
     );
 }
 
@@ -1692,7 +1814,7 @@ fn assignment_first_line() {
         r#"
 # main.py
 line: 0, column: 0, length: 3, text: foo
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 "#,
     );
 }
@@ -1708,13 +1830,14 @@ foo"#;
         r#"
 # main.py
 line: 1, column: 0, length: 3, text: foo
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 3, text: foo
 token-type: variable
 
 line: 3, column: 0, length: 3, text: foo
-token-type: variable"#,
+token-type: variable
+"#,
     );
 }
 
@@ -1729,10 +1852,10 @@ class Test:
         r#"
 # main.py
 line: 1, column: 6, length: 4, text: Test
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 2, column: 4, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 7, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1741,7 +1864,8 @@ line: 3, column: 4, length: 1, text: x
 token-type: variable
 
 line: 3, column: 7, length: 3, text: int
-token-type: class, token-modifiers: [defaultLibrary]"#,
+token-type: class, token-modifiers: [defaultLibrary]
+"#,
     );
 }
 
@@ -1755,7 +1879,7 @@ Test.nested"#;
     assert_full_semantic_tokens(
         &[("main", code)],
         r#"
-    # main.py
+# main.py
 line: 1, column: 5, length: 6, text: typing
 token-type: namespace
 
@@ -1763,16 +1887,17 @@ line: 1, column: 19, length: 13, text: SupportsFloat
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 2, column: 6, length: 4, text: Test
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 3, column: 10, length: 6, text: nested
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 4, column: 0, length: 4, text: Test
 token-type: class
 
 line: 4, column: 5, length: 6, text: nested
-token-type: class"#,
+token-type: class
+"#,
     );
 }
 
@@ -1800,7 +1925,7 @@ line: 3, column: 0, length: 6, text: typing
 token-type: namespace, token-modifiers: [defaultLibrary]
 
 line: 3, column: 7, length: 13, text: SupportsFloat
-token-type: class
+token-type: class, token-modifiers: [defaultLibrary]
 
 line: 4, column: 0, length: 13, text: SupportsFloat
 token-type: class, token-modifiers: [defaultLibrary]"#,
@@ -1844,34 +1969,34 @@ line: 1, column: 19, length: 8, text: overload
 token-type: function, token-modifiers: [defaultLibrary]
 
 line: 3, column: 1, length: 8, text: overload
-token-type: function, token-modifiers: [defaultLibrary]
+token-type: function, token-modifiers: [decorator, defaultLibrary]
 
 line: 4, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 4, column: 8, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 4, column: 11, length: 3, text: str
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 5, column: 1, length: 8, text: overload
-token-type: function, token-modifiers: [defaultLibrary]
+token-type: function, token-modifiers: [decorator, defaultLibrary]
 
 line: 6, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 6, column: 8, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 6, column: 11, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 7, column: 4, length: 3, text: foo
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 7, column: 8, length: 1, text: a
-token-type: parameter
+token-type: parameter, token-modifiers: [declaration]
 
 line: 7, column: 11, length: 3, text: str
 token-type: class, token-modifiers: [defaultLibrary]
@@ -1895,13 +2020,13 @@ print(名字)
         r#"
 # main.py
 line: 1, column: 0, length: 2, text: 名字
-token-type: variable, token-modifiers: [readonly]
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 5, text: print
 token-type: function, token-modifiers: [defaultLibrary]
 
 line: 2, column: 6, length: 2, text: 名字
-token-type: variable, token-modifiers: [readonly]
+token-type: variable
 "#,
     );
 }
@@ -1931,7 +2056,7 @@ token-type: function
 
 # lib.py
 line: 1, column: 4, length: 4, text: func
-token-type: function
+token-type: function, token-modifiers: [declaration]
 "#,
     );
 }
@@ -1961,7 +2086,7 @@ token-type: function
 
 # foo.py
 line: 1, column: 4, length: 3, text: bar
-token-type: function
+token-type: function, token-modifiers: [declaration]
 "#,
     );
 }
@@ -1986,7 +2111,10 @@ mymod.submod.Foo
         ],
         r#"
 # main.py
-line: 1, column: 7, length: 12, text: mymod.submod
+line: 1, column: 7, length: 5, text: mymod
+token-type: namespace
+
+line: 1, column: 13, length: 6, text: submod
 token-type: namespace
 
 line: 2, column: 0, length: 5, text: mymod
@@ -2001,7 +2129,7 @@ token-type: class
 
 # mymod.py
 line: 1, column: 4, length: 7, text: version
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 1, column: 17, length: 3, text: str
 token-type: class, token-modifiers: [defaultLibrary]
@@ -2009,7 +2137,7 @@ token-type: class, token-modifiers: [defaultLibrary]
 
 # mymod.submod.py
 line: 1, column: 6, length: 3, text: Foo
-token-type: class
+token-type: class, token-modifiers: [declaration]
 "#,
     );
 }
@@ -2028,7 +2156,7 @@ mymod.submod.Foo
         &[("main", code), ("mymod.submod", mymod_submod_init)],
         r#"
 # main.py
-line: 1, column: 7, length: 12, text: mymod.submod
+line: 1, column: 13, length: 6, text: submod
 token-type: namespace
 
 line: 2, column: 6, length: 6, text: submod
@@ -2040,7 +2168,7 @@ token-type: class
 
 # mymod.submod.py
 line: 1, column: 6, length: 3, text: Foo
-token-type: class
+token-type: class, token-modifiers: [declaration]
 "#,
     );
 }
@@ -2063,28 +2191,28 @@ finally:
         r#"
 # main.py
 line: 2, column: 10, length: 8, text: TryClass
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 3, column: 12, length: 6, text: method
-token-type: method
+token-type: method, token-modifiers: [declaration]
 
 line: 3, column: 19, length: 4, text: self
-token-type: parameter, token-modifiers: [selfParameter]
+token-type: parameter, token-modifiers: [declaration, selfParameter]
 
 line: 4, column: 7, length: 9, text: Exception
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 4, column: 20, length: 1, text: e
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 5, column: 10, length: 11, text: ExceptClass
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 7, column: 8, length: 9, text: else_func
-token-type: function
+token-type: function, token-modifiers: [declaration]
 
 line: 9, column: 8, length: 12, text: finally_func
-token-type: function
+token-type: function, token-modifiers: [declaration]
 "#,
     );
 }
@@ -2105,19 +2233,19 @@ line: 1, column: 5, length: 4, text: open
 token-type: function, token-modifiers: [defaultLibrary]
 
 line: 1, column: 24, length: 1, text: f
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 10, length: 9, text: WithClass
-token-type: class
+token-type: class, token-modifiers: [declaration]
 
 line: 3, column: 8, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 3, column: 11, length: 3, text: int
 token-type: class, token-modifiers: [defaultLibrary]
 
 line: 4, column: 8, length: 9, text: with_func
-token-type: function
+token-type: function, token-modifiers: [declaration]
 "#,
     );
 }
@@ -2133,16 +2261,16 @@ result = [x for x in items]
         r#"
 # main.py
 line: 1, column: 0, length: 5, text: items
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 0, length: 6, text: result
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 10, length: 1, text: x
 token-type: variable
 
 line: 2, column: 16, length: 1, text: x
-token-type: variable
+token-type: variable, token-modifiers: [declaration]
 
 line: 2, column: 21, length: 5, text: items
 token-type: variable
@@ -2154,6 +2282,7 @@ token-type: variable
 fn decoded_semantic_tokens(
     code: &str,
     include_syntax_tokens: bool,
+    limit_range: Option<TextRange>,
 ) -> Vec<(usize, usize, String, String)> {
     let (handles, state) =
         mk_multi_file_state_with_env(TestEnv::new(), &[("main", code)], Require::Exports, false);
@@ -2161,7 +2290,7 @@ fn decoded_semantic_tokens(
         .transaction()
         .semantic_tokens(
             handles.get("main").unwrap(),
-            None,
+            limit_range,
             None,
             include_syntax_tokens,
         )
@@ -2188,7 +2317,8 @@ fn decoded_semantic_tokens(
 
 /// Clients that do not augment syntax tokens rely on the full token stream for keyword
 /// highlighting, so every keyword must get a `keyword` token, and the stream must contain
-/// exactly the augmenting stream plus syntax tokens.
+/// exactly the augmenting stream plus syntax tokens. The `type` alias keyword appears
+/// in both streams.
 #[test]
 fn full_stream_covers_keywords_and_extends_augmenting_stream_test() {
     let code = r#"import os.path as osp
@@ -2258,7 +2388,7 @@ def soft(command):
 
 type Alias = list[int]
 "#;
-    let full = decoded_semantic_tokens(code, true);
+    let full = decoded_semantic_tokens(code, true, None);
     let keywords: BTreeSet<&str> = full
         .iter()
         .filter(|(_, _, _, token_type)| token_type == "keyword")
@@ -2275,9 +2405,2548 @@ type Alias = list[int]
     assert_eq!(expected_keywords, keywords);
 
     let syntax_token_types = ["comment", "keyword", "number", "operator", "string"];
-    let full_without_syntax: Vec<_> = full
+    let expected_augmenting: Vec<_> = full
         .into_iter()
-        .filter(|(_, _, _, token_type)| !syntax_token_types.contains(&token_type.as_str()))
+        .filter(|(_, _, text, token_type)| {
+            !syntax_token_types.contains(&token_type.as_str())
+                || (token_type == "keyword" && text == "type")
+        })
         .collect();
-    assert_eq!(decoded_semantic_tokens(code, false), full_without_syntax);
+    assert_eq!(
+        decoded_semantic_tokens(code, false, None),
+        expected_augmenting
+    );
+}
+
+#[test]
+fn type_alias_keyword_test() {
+    let code = r#"type Alias = int
+type Generic[T] = list[T]
+class Container:
+    type Nested = str
+type First = int; type Second = str
+type(0)
+def shadow():
+    type = 0
+    type
+"#;
+    for include_syntax_tokens in [false, true] {
+        let tokens: Vec<_> = decoded_semantic_tokens(code, include_syntax_tokens, None)
+            .into_iter()
+            .filter(|(_, _, text, _)| text == "type")
+            .collect();
+        let expected = [
+            (0, 0, "type", "keyword"),
+            (1, 0, "type", "keyword"),
+            (3, 4, "type", "keyword"),
+            (4, 0, "type", "keyword"),
+            (4, 18, "type", "keyword"),
+            (5, 0, "type", "class"),
+            (7, 4, "type", "variable"),
+            (8, 4, "type", "variable"),
+        ];
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(line, col, text, kind)| (line, col, text.to_owned(), kind.to_owned()))
+            .collect();
+        assert_eq!(tokens, expected);
+    }
+}
+
+#[test]
+fn type_alias_keyword_range_test() {
+    let code = "type Alias = int";
+    for include_syntax_tokens in [false, true] {
+        let expected = vec![(0, 0, "type".to_owned(), "keyword".to_owned())];
+        assert_eq!(
+            decoded_semantic_tokens(
+                code,
+                include_syntax_tokens,
+                Some(TextRange::new(TextSize::new(0), TextSize::new(4))),
+            ),
+            expected,
+        );
+        assert!(
+            decoded_semantic_tokens(
+                code,
+                include_syntax_tokens,
+                Some(TextRange::new(TextSize::new(4), TextSize::new(5))),
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn attribute_range_skips_classification_but_visits_receiver() {
+    let code = "a.b.c";
+    let (ast, errors, _) = Ast::parse(code, PySourceType::Python);
+    assert!(errors.is_empty());
+    for (start, end, expected_attributes, expected_tokens) in [
+        (0, 1, vec![], vec!["a"]),
+        (2, 3, vec!["b"], vec!["b"]),
+        (4, 5, vec!["c"], vec!["c"]),
+        (1, 2, vec![], vec![]),
+        (2, 2, vec![], vec![]),
+    ] {
+        let classified = RefCell::new(Vec::new());
+        let mut builder = SemanticTokenBuilder::new(
+            code,
+            &|_| false,
+            &|_| false,
+            Some(TextRange::new(TextSize::new(start), TextSize::new(end))),
+            Vec::new(),
+        );
+        builder.process_ast(
+            &ast,
+            &|attr| {
+                classified.borrow_mut().push(attr.attr.id.to_string());
+                Some((SemanticTokenTypes::Property, Vec::new()))
+            },
+            &|_| Some((SemanticTokenTypes::Variable, Vec::new())),
+            &|_, _| true,
+            &|_, _| false,
+        );
+        assert_eq!(*classified.borrow(), expected_attributes);
+        let tokens: Vec<_> = builder
+            .all_tokens_sorted()
+            .iter()
+            .map(|token| &code[token.range.start().to_usize()..token.range.end().to_usize()])
+            .collect();
+        assert_eq!(tokens, expected_tokens);
+    }
+}
+
+#[test]
+fn enum_member_on_expression_receiver_test() {
+    let code = r#"
+from enum import Enum
+
+class E(Enum):
+    A = 1
+    B = 2
+
+def make() -> E: ...
+es: list[E] = []
+make().A
+es[0].A
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 4, text: enum
+token-type: namespace
+
+line: 1, column: 17, length: 4, text: Enum
+token-type: enum
+
+line: 3, column: 6, length: 1, text: E
+token-type: enum, token-modifiers: [declaration]
+
+line: 3, column: 8, length: 4, text: Enum
+token-type: enum
+
+line: 4, column: 4, length: 1, text: A
+token-type: enumMember, token-modifiers: [declaration]
+
+line: 5, column: 4, length: 1, text: B
+token-type: enumMember, token-modifiers: [declaration]
+
+line: 7, column: 4, length: 4, text: make
+token-type: function, token-modifiers: [declaration]
+
+line: 7, column: 14, length: 1, text: E
+token-type: enum
+
+line: 8, column: 0, length: 2, text: es
+token-type: variable, token-modifiers: [declaration]
+
+line: 8, column: 4, length: 4, text: list
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 8, column: 9, length: 1, text: E
+token-type: enum
+
+line: 9, column: 0, length: 4, text: make
+token-type: function
+
+line: 9, column: 7, length: 1, text: A
+token-type: enumMember
+
+line: 10, column: 0, length: 2, text: es
+token-type: variable
+
+line: 10, column: 6, length: 1, text: A
+token-type: enumMember
+"#,
+    );
+}
+
+// `属性` has no letter case, so it is not a constant name.
+#[test]
+fn caseless_name_is_not_constant_test() {
+    let code = r#"
+属性 = 1
+CONST = 2
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 0, length: 2, text: 属性
+token-type: variable, token-modifiers: [declaration]
+
+line: 2, column: 0, length: 5, text: CONST
+token-type: variable, token-modifiers: [declaration, readonly]
+"#,
+    );
+}
+
+// Names declared `Final` are readonly.
+#[test]
+fn final_name_is_readonly_test() {
+    let code = r#"
+from typing import Final
+module_final: Final = 1
+parametrized_final: Final[int] = 2
+class C:
+    class_final: Final = 3
+    def __init__(self) -> None:
+        self.instance_final: Final = 4
+module_final
+C.class_final
+C().instance_final
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 12, text: module_final
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 2, column: 14, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 0, length: 18, text: parametrized_final
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 3, column: 20, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 26, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 6, length: 1, text: C
+token-type: class, token-modifiers: [declaration]
+
+line: 5, column: 4, length: 11, text: class_final
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 5, column: 17, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 8, length: 8, text: __init__
+token-type: method, token-modifiers: [declaration, magicFunction]
+
+line: 6, column: 17, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 7, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 7, column: 13, length: 14, text: instance_final
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 7, column: 29, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 8, column: 0, length: 12, text: module_final
+token-type: variable, token-modifiers: [readonly]
+
+line: 9, column: 0, length: 1, text: C
+token-type: class
+
+line: 9, column: 2, length: 11, text: class_final
+token-type: property, token-modifiers: [readonly]
+
+line: 10, column: 0, length: 1, text: C
+token-type: class
+
+line: 10, column: 4, length: 14, text: instance_final
+token-type: property, token-modifiers: [readonly]
+"#,
+    );
+}
+
+// A `@final` decoration forbids overrides, but it does not make a property readonly.
+#[test]
+fn final_decorated_property_is_not_readonly_test() {
+    let code = r#"
+from typing import final
+class C:
+    @final
+    @property
+    def p(self) -> int: ...
+    @p.setter
+    def p(self, value: int) -> None: ...
+C().p
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 5, text: final
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 2, column: 6, length: 1, text: C
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 5, length: 5, text: final
+token-type: function, token-modifiers: [decorator, defaultLibrary]
+
+line: 4, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 5, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 5, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 5, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 5, length: 1, text: p
+token-type: property, token-modifiers: [decorator]
+
+line: 6, column: 7, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 7, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 7, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 7, column: 16, length: 5, text: value
+token-type: parameter, token-modifiers: [declaration]
+
+line: 7, column: 23, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 8, column: 0, length: 1, text: C
+token-type: class
+
+line: 8, column: 4, length: 1, text: p
+token-type: property
+"#,
+    );
+}
+
+// An import alias of a constant stays readonly.
+#[test]
+fn renamed_import_of_constant_is_readonly_test() {
+    let lib = r#"
+from typing import Final
+MAX_SIZE = 1
+module_final: Final = 2
+ANNOTATED_MAX: int = 3
+"#;
+    let code = r#"
+from lib import MAX_SIZE as max_size, module_final as renamed_final
+from lib import ANNOTATED_MAX as annotated_max
+max_size
+renamed_final
+annotated_max
+"#;
+    assert_full_semantic_tokens(
+        &[("lib", lib), ("main", code)],
+        r#"
+# lib.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 8, text: MAX_SIZE
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 3, column: 0, length: 12, text: module_final
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 3, column: 14, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 0, length: 13, text: ANNOTATED_MAX
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 4, column: 15, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+
+# main.py
+line: 1, column: 5, length: 3, text: lib
+token-type: namespace
+
+line: 1, column: 16, length: 8, text: MAX_SIZE
+token-type: variable, token-modifiers: [readonly]
+
+line: 1, column: 28, length: 8, text: max_size
+token-type: variable, token-modifiers: [readonly]
+
+line: 1, column: 38, length: 12, text: module_final
+token-type: variable, token-modifiers: [readonly]
+
+line: 1, column: 54, length: 13, text: renamed_final
+token-type: variable, token-modifiers: [readonly]
+
+line: 2, column: 5, length: 3, text: lib
+token-type: namespace
+
+line: 2, column: 16, length: 13, text: ANNOTATED_MAX
+token-type: variable, token-modifiers: [readonly]
+
+line: 2, column: 33, length: 13, text: annotated_max
+token-type: variable, token-modifiers: [readonly]
+
+line: 3, column: 0, length: 8, text: max_size
+token-type: variable, token-modifiers: [readonly]
+
+line: 4, column: 0, length: 13, text: renamed_final
+token-type: variable, token-modifiers: [readonly]
+
+line: 5, column: 0, length: 13, text: annotated_max
+token-type: variable, token-modifiers: [readonly]
+"#,
+    );
+}
+
+// An attribute access of a constant is readonly.
+#[test]
+fn constant_attribute_is_readonly_test() {
+    let code = r#"
+class C:
+    CONST = 1
+    def __init__(self) -> None:
+        self.INSTANCE_CONST = 2
+        self.regular = 3
+C.CONST
+C().INSTANCE_CONST
+C().regular
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 1, text: C
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 4, length: 5, text: CONST
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 3, column: 8, length: 8, text: __init__
+token-type: method, token-modifiers: [declaration, magicFunction]
+
+line: 3, column: 17, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 4, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 4, column: 13, length: 14, text: INSTANCE_CONST
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 5, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 5, column: 13, length: 7, text: regular
+token-type: property, token-modifiers: [declaration]
+
+line: 6, column: 0, length: 1, text: C
+token-type: class
+
+line: 6, column: 2, length: 5, text: CONST
+token-type: property, token-modifiers: [readonly]
+
+line: 7, column: 0, length: 1, text: C
+token-type: class
+
+line: 7, column: 4, length: 14, text: INSTANCE_CONST
+token-type: property, token-modifiers: [readonly]
+
+line: 8, column: 0, length: 1, text: C
+token-type: class
+
+line: 8, column: 4, length: 7, text: regular
+token-type: property
+"#,
+    );
+}
+
+// The declaration of a property is a property, not a method.
+#[test]
+fn property_declaration_test() {
+    let code = r#"
+from functools import cached_property
+class C:
+    @property
+    def p(self) -> int: ...
+    @p.setter
+    def p(self, value: int) -> None: ...
+    @cached_property
+    def q(self) -> int: ...
+    def m(self) -> int: ...
+C().p
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 9, text: functools
+token-type: namespace
+
+line: 1, column: 22, length: 15, text: cached_property
+token-type: class
+
+line: 2, column: 6, length: 1, text: C
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 4, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 4, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 4, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 5, length: 1, text: p
+token-type: property, token-modifiers: [decorator]
+
+line: 5, column: 7, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 6, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 6, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 6, column: 16, length: 5, text: value
+token-type: parameter, token-modifiers: [declaration]
+
+line: 6, column: 23, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 7, column: 5, length: 15, text: cached_property
+token-type: class, token-modifiers: [decorator]
+
+line: 8, column: 8, length: 1, text: q
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 8, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 8, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 9, column: 8, length: 1, text: m
+token-type: method, token-modifiers: [declaration]
+
+line: 9, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 9, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 10, column: 0, length: 1, text: C
+token-type: class
+
+line: 10, column: 4, length: 1, text: p
+token-type: property
+"#,
+    );
+}
+
+#[test]
+fn readonly_property_test() {
+    let code = r#"
+from functools import cached_property
+
+class Box:
+    field: int
+
+    @property
+    def label(self) -> str:
+        return "box"
+
+    @property
+    def size(self) -> int:
+        return 1
+
+    @size.setter
+    def size(self, value: int) -> None: ...
+
+    @cached_property
+    def area(self) -> int:
+        return 1
+
+box = Box()
+box.field
+box.label
+box.size
+box.area
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 9, text: functools
+token-type: namespace
+
+line: 1, column: 22, length: 15, text: cached_property
+token-type: class
+
+line: 3, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+
+line: 4, column: 4, length: 5, text: field
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 11, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 7, column: 8, length: 5, text: label
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 7, column: 14, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 7, column: 23, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 10, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 11, column: 8, length: 4, text: size
+token-type: property, token-modifiers: [declaration]
+
+line: 11, column: 13, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 11, column: 22, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 14, column: 5, length: 4, text: size
+token-type: property, token-modifiers: [decorator]
+
+line: 14, column: 10, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 15, column: 8, length: 4, text: size
+token-type: property, token-modifiers: [declaration]
+
+line: 15, column: 13, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 15, column: 19, length: 5, text: value
+token-type: parameter, token-modifiers: [declaration]
+
+line: 15, column: 26, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 17, column: 5, length: 15, text: cached_property
+token-type: class, token-modifiers: [decorator]
+
+line: 18, column: 8, length: 4, text: area
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 18, column: 13, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 18, column: 22, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 21, column: 0, length: 3, text: box
+token-type: variable, token-modifiers: [declaration]
+
+line: 21, column: 6, length: 3, text: Box
+token-type: class
+
+line: 22, column: 0, length: 3, text: box
+token-type: variable
+
+line: 22, column: 4, length: 5, text: field
+token-type: property
+
+line: 23, column: 0, length: 3, text: box
+token-type: variable
+
+line: 23, column: 4, length: 5, text: label
+token-type: property, token-modifiers: [readonly]
+
+line: 24, column: 0, length: 3, text: box
+token-type: variable
+
+line: 24, column: 4, length: 4, text: size
+token-type: property
+
+line: 25, column: 0, length: 3, text: box
+token-type: variable
+
+line: 25, column: 4, length: 4, text: area
+token-type: property, token-modifiers: [readonly]
+"#,
+    );
+}
+
+#[test]
+fn readonly_property_renamed_import_test() {
+    let code = r#"
+from functools import cached_property as cp
+
+class Box:
+    @cp
+    def area(self) -> int:
+        return 1
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 9, text: functools
+token-type: namespace
+
+line: 1, column: 22, length: 15, text: cached_property
+token-type: class
+
+line: 1, column: 41, length: 2, text: cp
+token-type: class
+
+line: 3, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+
+line: 4, column: 5, length: 2, text: cp
+token-type: class, token-modifiers: [decorator]
+
+line: 5, column: 8, length: 4, text: area
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 5, column: 13, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 5, column: 22, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+"#,
+    );
+}
+
+#[test]
+fn readonly_property_setter_in_if_test() {
+    let code = r#"
+class Box:
+    @property
+    def value(self) -> int:
+        return 1
+
+    if True:
+        @value.setter
+        def value(self, v: int) -> None:
+            pass
+
+box = Box()
+box.value
+box.value = 2
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 3, column: 8, length: 5, text: value
+token-type: property, token-modifiers: [declaration]
+
+line: 3, column: 14, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 3, column: 23, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 7, column: 9, length: 5, text: value
+token-type: property, token-modifiers: [decorator]
+
+line: 7, column: 15, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 8, column: 12, length: 5, text: value
+token-type: property, token-modifiers: [declaration]
+
+line: 8, column: 18, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 8, column: 24, length: 1, text: v
+token-type: parameter, token-modifiers: [declaration]
+
+line: 8, column: 27, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 11, column: 0, length: 3, text: box
+token-type: variable, token-modifiers: [declaration]
+
+line: 11, column: 6, length: 3, text: Box
+token-type: class
+
+line: 12, column: 0, length: 3, text: box
+token-type: variable
+
+line: 12, column: 4, length: 5, text: value
+token-type: property
+
+line: 13, column: 0, length: 3, text: box
+token-type: variable
+
+line: 13, column: 4, length: 5, text: value
+token-type: property
+"#,
+    );
+}
+
+#[test]
+fn readonly_property_edge_cases_test() {
+    let code = r#"
+import functools
+
+class Box:
+    @property
+    def label(self) -> str:
+        return "box"
+
+class Big(Box):
+    pass
+
+class Writable(Box):
+    @Box.label.setter
+    def label(self, value: str) -> None: ...
+
+class Crate:
+    label: str
+
+class Cached:
+    @functools.cached_property
+    def area(self) -> int:
+        return 1
+
+def f(big: Big, writable: Writable, x: Box | Crate, cached: Cached) -> None:
+    big.label
+    writable.label
+    x.label
+    cached.area
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 7, length: 9, text: functools
+token-type: namespace
+
+line: 3, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+
+line: 4, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 5, column: 8, length: 5, text: label
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 5, column: 14, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 5, column: 23, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 8, column: 6, length: 3, text: Big
+token-type: class, token-modifiers: [declaration]
+
+line: 8, column: 10, length: 3, text: Box
+token-type: class
+
+line: 11, column: 6, length: 8, text: Writable
+token-type: class, token-modifiers: [declaration]
+
+line: 11, column: 15, length: 3, text: Box
+token-type: class
+
+line: 12, column: 5, length: 3, text: Box
+token-type: class, token-modifiers: [decorator]
+
+line: 12, column: 9, length: 5, text: label
+token-type: method, token-modifiers: [decorator]
+
+line: 12, column: 15, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 13, column: 8, length: 5, text: label
+token-type: property, token-modifiers: [declaration]
+
+line: 13, column: 14, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 13, column: 20, length: 5, text: value
+token-type: parameter, token-modifiers: [declaration]
+
+line: 13, column: 27, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 15, column: 6, length: 5, text: Crate
+token-type: class, token-modifiers: [declaration]
+
+line: 16, column: 4, length: 5, text: label
+token-type: variable, token-modifiers: [declaration]
+
+line: 16, column: 11, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 18, column: 6, length: 6, text: Cached
+token-type: class, token-modifiers: [declaration]
+
+line: 19, column: 5, length: 9, text: functools
+token-type: namespace, token-modifiers: [decorator]
+
+line: 19, column: 15, length: 15, text: cached_property
+token-type: class, token-modifiers: [decorator]
+
+line: 20, column: 8, length: 4, text: area
+token-type: property, token-modifiers: [declaration, readonly]
+
+line: 20, column: 13, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 20, column: 22, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 23, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 23, column: 6, length: 3, text: big
+token-type: parameter, token-modifiers: [declaration]
+
+line: 23, column: 11, length: 3, text: Big
+token-type: class
+
+line: 23, column: 16, length: 8, text: writable
+token-type: parameter, token-modifiers: [declaration]
+
+line: 23, column: 26, length: 8, text: Writable
+token-type: class
+
+line: 23, column: 36, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 23, column: 39, length: 3, text: Box
+token-type: class
+
+line: 23, column: 45, length: 5, text: Crate
+token-type: class
+
+line: 23, column: 52, length: 6, text: cached
+token-type: parameter, token-modifiers: [declaration]
+
+line: 23, column: 60, length: 6, text: Cached
+token-type: class
+
+line: 24, column: 4, length: 3, text: big
+token-type: parameter
+
+line: 24, column: 8, length: 5, text: label
+token-type: property, token-modifiers: [readonly]
+
+line: 25, column: 4, length: 8, text: writable
+token-type: parameter
+
+line: 25, column: 13, length: 5, text: label
+token-type: property
+
+line: 26, column: 4, length: 1, text: x
+token-type: parameter
+
+line: 26, column: 6, length: 5, text: label
+token-type: property
+
+line: 27, column: 4, length: 6, text: cached
+token-type: parameter
+
+line: 27, column: 11, length: 4, text: area
+token-type: property, token-modifiers: [readonly]
+"#,
+    );
+}
+
+#[test]
+fn readonly_property_access_paths_test() {
+    let code = r#"
+from collections.abc import Callable
+
+class Base:
+    @property
+    def callback(self) -> Callable[[], int]:
+        return lambda: 1
+
+    @property
+    def factory(self) -> type[int]:
+        return int
+
+    @property
+    def label(self) -> str:
+        return "base"
+
+    @property
+    def writable(self) -> int:
+        return 1
+
+    @writable.setter
+    def writable(self, value: int) -> None:
+        pass
+
+class Child(Base):
+    @Base.label.setter
+    def label(self, value: str) -> None:
+        pass
+
+    def read(self) -> None:
+        super().label
+        super().writable
+        super().callback
+
+class Field:
+    callback: Callable[[], int]
+    factory: type[int]
+
+def read(base: Base, mixed: Base | Field, child: Child) -> None:
+    base.callback
+    base.factory
+    base.label
+    mixed.callback
+    mixed.factory
+    child.label
+"#;
+    let (handles, state) =
+        mk_multi_file_state_with_env(TestEnv::new(), &[("main", code)], Require::Exports, true);
+    let legend = SemanticTokensLegends::lsp_semantic_token_legends();
+    let modifier_legend = SemanticTokensLegends::new();
+    for (access, kind, readonly) in [
+        ("base.callback", "property", true),
+        ("base.factory", "property", true),
+        ("base.label", "property", true),
+        ("mixed.callback", "method", false),
+        ("mixed.factory", "class", false),
+        ("child.label", "property", false),
+        ("super().label", "property", true),
+        ("super().writable", "property", false),
+        ("super().callback", "property", true),
+    ] {
+        let attribute = access.rsplit('.').next().unwrap();
+        let start = code.rfind(access).unwrap() + access.len() - attribute.len();
+        let range = TextRange::at(
+            TextSize::new(start as u32),
+            TextSize::new(attribute.len() as u32),
+        );
+        let tokens = state
+            .transaction()
+            .semantic_tokens(handles.get("main").unwrap(), Some(range), None, false)
+            .unwrap();
+        assert_eq!(tokens.len(), 1, "{access}");
+        assert_eq!(
+            legend.token_types[tokens[0].token_type as usize].as_str(),
+            kind,
+            "{access}",
+        );
+        assert_eq!(
+            modifier_legend
+                .get_modifiers(tokens[0].token_modifiers_bitset)
+                .iter()
+                .any(|modifier| modifier.as_str() == "readonly"),
+            readonly,
+            "{access}",
+        );
+    }
+}
+
+// An explicit `TypeAlias` is a type, like other type aliases.
+#[test]
+fn explicit_type_alias_test() {
+    let code = r#"
+from typing import TypeAlias
+Alias: TypeAlias = int | str
+x: Alias
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 9, text: TypeAlias
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 5, text: Alias
+token-type: type, token-modifiers: [declaration]
+
+line: 2, column: 7, length: 9, text: TypeAlias
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 25, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 3, length: 5, text: Alias
+token-type: type
+"#,
+    );
+}
+
+// An alias of an overloaded or generic function is a function, like an alias of a plain function.
+#[test]
+fn overloaded_function_alias_test() {
+    let code = r#"
+from typing import overload
+@overload
+def f(x: int) -> int: ...
+@overload
+def f(x: str) -> str: ...
+def f(x: int | str) -> int | str: return x
+def g() -> None: ...
+f_alias = f
+g_alias = g
+def h[T](x: T) -> T: return x
+h_alias = h
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 8, text: overload
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 2, column: 1, length: 8, text: overload
+token-type: function, token-modifiers: [decorator, defaultLibrary]
+
+line: 3, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 3, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 3, column: 9, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 17, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 1, length: 8, text: overload
+token-type: function, token-modifiers: [decorator, defaultLibrary]
+
+line: 5, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 5, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 9, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 17, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 6, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 6, column: 9, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 15, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 23, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 29, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 41, length: 1, text: x
+token-type: parameter
+
+line: 7, column: 4, length: 1, text: g
+token-type: function, token-modifiers: [declaration]
+
+line: 8, column: 0, length: 7, text: f_alias
+token-type: function, token-modifiers: [declaration]
+
+line: 8, column: 10, length: 1, text: f
+token-type: function
+
+line: 9, column: 0, length: 7, text: g_alias
+token-type: function, token-modifiers: [declaration]
+
+line: 9, column: 10, length: 1, text: g
+token-type: function
+
+line: 10, column: 4, length: 1, text: h
+token-type: function, token-modifiers: [declaration]
+
+line: 10, column: 6, length: 1, text: T
+token-type: typeParameter, token-modifiers: [declaration]
+
+line: 10, column: 9, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 10, column: 12, length: 1, text: T
+token-type: typeParameter
+
+line: 10, column: 18, length: 1, text: T
+token-type: typeParameter
+
+line: 10, column: 28, length: 1, text: x
+token-type: parameter
+
+line: 11, column: 0, length: 7, text: h_alias
+token-type: function, token-modifiers: [declaration]
+
+line: 11, column: 10, length: 1, text: h
+token-type: function
+"#,
+    );
+}
+
+// A module-level variable accessed through its module is a variable, not a property.
+#[test]
+fn module_variable_attribute_test() {
+    let lib = r#"
+from typing import Final
+value = 1
+CONST = 2
+final_value: Final = 3
+"#;
+    let code = r#"
+import lib
+lib.value
+lib.CONST
+lib.final_value
+"#;
+    assert_full_semantic_tokens(
+        &[("lib", lib), ("main", code)],
+        r#"
+# lib.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 5, text: value
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 0, length: 5, text: CONST
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 4, column: 0, length: 11, text: final_value
+token-type: variable, token-modifiers: [declaration, readonly]
+
+line: 4, column: 13, length: 5, text: Final
+token-type: class, token-modifiers: [defaultLibrary]
+
+
+# main.py
+line: 1, column: 7, length: 3, text: lib
+token-type: namespace
+
+line: 2, column: 0, length: 3, text: lib
+token-type: namespace
+
+line: 2, column: 4, length: 5, text: value
+token-type: variable
+
+line: 3, column: 0, length: 3, text: lib
+token-type: namespace
+
+line: 3, column: 4, length: 5, text: CONST
+token-type: variable, token-modifiers: [readonly]
+
+line: 4, column: 0, length: 3, text: lib
+token-type: namespace
+
+line: 4, column: 4, length: 11, text: final_value
+token-type: variable, token-modifiers: [readonly]
+"#,
+    );
+}
+
+// Names that do not resolve get no token.
+#[test]
+fn unresolved_names_test() {
+    let code = r#"
+from typing import Any
+from not_module import a as b
+from typing import not_exist
+class C: ...
+def f(x: Any, y) -> None:
+    x.attr
+    y.attr
+    C().missing
+import missing.mod as m
+"#;
+    let tokens: Vec<_> = decoded_semantic_tokens(code, false, None)
+        .into_iter()
+        .map(|(line, _, text, token_type)| format!("{line} {text}: {token_type}"))
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "1 typing: namespace",
+            "1 Any: class",
+            "3 typing: namespace",
+            "4 C: class",
+            "5 f: function",
+            "5 x: parameter",
+            "5 Any: class",
+            "5 y: parameter",
+            "6 x: parameter",
+            "7 y: parameter",
+            "8 C: class",
+        ]
+    );
+}
+
+// Each component of a dotted module name gets its own token.
+#[test]
+fn dotted_module_name_test() {
+    let code = r#"
+import os.path
+from os.path import join
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 7, length: 2, text: os
+token-type: namespace
+
+line: 1, column: 10, length: 4, text: path
+token-type: namespace
+
+line: 2, column: 5, length: 2, text: os
+token-type: namespace
+
+line: 2, column: 8, length: 4, text: path
+token-type: namespace
+
+line: 2, column: 20, length: 4, text: join
+token-type: function
+"#,
+    );
+}
+
+// Each component of a relative or aliased module name gets its own token. A dotted name with
+// whitespace around a dot gets one token.
+#[test]
+fn module_name_resolution_test() {
+    let code = r#"
+from .sub import x
+import os.path as p
+import os . path
+"#;
+    assert_full_semantic_tokens(
+        &[("pkg", ""), ("pkg.sub", "x = 1\n"), ("pkg.main", code)],
+        r#"
+# pkg.py
+
+# pkg.sub.py
+line: 0, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+
+# pkg.main.py
+line: 1, column: 6, length: 3, text: sub
+token-type: namespace
+
+line: 1, column: 17, length: 1, text: x
+token-type: variable
+
+line: 2, column: 7, length: 2, text: os
+token-type: namespace
+
+line: 2, column: 10, length: 4, text: path
+token-type: namespace
+
+line: 2, column: 18, length: 1, text: p
+token-type: namespace
+
+line: 3, column: 7, length: 9, text: os . path
+token-type: namespace
+"#,
+    );
+}
+
+// Names inside string annotations and `cast` type strings get tokens. Names inside other
+// strings do not.
+#[test]
+fn string_annotation_test() {
+    let code = r#"
+from typing import cast
+class Box: ...
+x: "Box" = Box()
+y: "list[Box]" = []
+z = cast("Box", object())
+logger = "Box.attr"
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 4, text: cast
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 2, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 4, length: 3, text: Box
+token-type: class
+
+line: 3, column: 11, length: 3, text: Box
+token-type: class
+
+line: 4, column: 0, length: 1, text: y
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 4, length: 4, text: list
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 9, length: 3, text: Box
+token-type: class
+
+line: 5, column: 0, length: 1, text: z
+token-type: variable, token-modifiers: [declaration]
+
+line: 5, column: 4, length: 4, text: cast
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 5, column: 10, length: 3, text: Box
+token-type: class
+
+line: 5, column: 16, length: 6, text: object
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 6, column: 0, length: 6, text: logger
+token-type: variable, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// Attributes in a forward reference get the same tokens as in an annotation without quotes.
+#[test]
+fn string_annotation_attribute_test() {
+    let code = r#"
+import mod
+import collections.abc
+from typing import cast
+x: "mod.Box"
+y: "list[mod.Box]"
+z = cast("mod.Box", object())
+w: "collections.abc.Sequence[int]"
+u: mod.Box
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code), ("mod", "class Box: ...\n")],
+        r#"
+# main.py
+line: 1, column: 7, length: 3, text: mod
+token-type: namespace
+
+line: 2, column: 7, length: 11, text: collections
+token-type: namespace
+
+line: 2, column: 19, length: 3, text: abc
+token-type: namespace
+
+line: 3, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 3, column: 19, length: 4, text: cast
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 4, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 4, length: 3, text: mod
+token-type: namespace
+
+line: 4, column: 8, length: 3, text: Box
+token-type: class
+
+line: 5, column: 0, length: 1, text: y
+token-type: variable, token-modifiers: [declaration]
+
+line: 5, column: 4, length: 4, text: list
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 9, length: 3, text: mod
+token-type: namespace
+
+line: 5, column: 13, length: 3, text: Box
+token-type: class
+
+line: 6, column: 0, length: 1, text: z
+token-type: variable, token-modifiers: [declaration]
+
+line: 6, column: 4, length: 4, text: cast
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 6, column: 10, length: 3, text: mod
+token-type: namespace
+
+line: 6, column: 14, length: 3, text: Box
+token-type: class
+
+line: 6, column: 20, length: 6, text: object
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 7, column: 0, length: 1, text: w
+token-type: variable, token-modifiers: [declaration]
+
+line: 7, column: 4, length: 11, text: collections
+token-type: namespace
+
+line: 7, column: 16, length: 3, text: abc
+token-type: namespace
+
+line: 7, column: 20, length: 8, text: Sequence
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 7, column: 29, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 8, column: 0, length: 1, text: u
+token-type: variable, token-modifiers: [declaration]
+
+line: 8, column: 3, length: 3, text: mod
+token-type: namespace
+
+line: 8, column: 7, length: 3, text: Box
+token-type: class
+
+
+# mod.py
+line: 0, column: 6, length: 3, text: Box
+token-type: class, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// Tokens must not overlap, so the string token is split around the names in a forward reference.
+#[test]
+fn string_annotation_with_syntax_tokens_test() {
+    let code = r#"
+class Box: ...
+x: "list[Box]"
+"#;
+    let tokens: Vec<_> = decoded_semantic_tokens(code, true, None)
+        .into_iter()
+        .filter(|(line, ..)| *line == 2)
+        .map(|(_, _, text, token_type)| format!("{text}: {token_type}"))
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "x: variable",
+            ":: operator",
+            "\": string",
+            "list: class",
+            "[: string",
+            "Box: class",
+            "]\": string",
+        ]
+    );
+}
+
+// A dictionary key in a type position is a field name, not a forward reference, so it gets no
+// token.
+#[test]
+fn inline_typed_dict_key_test() {
+    let code = r#"
+from typing import TypedDict
+as_var = 2
+td: TypedDict[{"as_var": int}]
+"#;
+    let tokens: Vec<_> = decoded_semantic_tokens(code, false, None)
+        .into_iter()
+        .filter(|(line, ..)| *line == 3)
+        .map(|(_, _, text, token_type)| format!("{text}: {token_type}"))
+        .collect();
+    assert_eq!(tokens, ["td: variable", "TypedDict: class", "int: class"]);
+}
+
+// Implicit module globals such as `__debug__` and `__name__` are constants. A string with the
+// same text is not a name, so it gets no token.
+#[test]
+fn implicit_module_global_test() {
+    let code = r#"
+__debug__
+__name__
+__file__
+if __name__ == "__main__":
+    print(__name__, "__name__")
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 0, length: 9, text: __debug__
+token-type: variable, token-modifiers: [readonly]
+
+line: 2, column: 0, length: 8, text: __name__
+token-type: variable, token-modifiers: [readonly]
+
+line: 3, column: 0, length: 8, text: __file__
+token-type: variable, token-modifiers: [readonly]
+
+line: 4, column: 3, length: 8, text: __name__
+token-type: variable, token-modifiers: [readonly]
+
+line: 5, column: 4, length: 5, text: print
+token-type: function, token-modifiers: [defaultLibrary]
+
+line: 5, column: 10, length: 8, text: __name__
+token-type: variable, token-modifiers: [readonly]
+"#,
+    );
+}
+
+// Keyword attributes in class patterns are properties.
+#[test]
+fn class_pattern_keyword_test() {
+    let code = r#"
+from dataclasses import dataclass
+@dataclass
+class P:
+    x: int
+def f(p: P) -> None:
+    match p:
+        case P(x=1):
+            pass
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 11, text: dataclasses
+token-type: namespace
+
+line: 1, column: 24, length: 9, text: dataclass
+token-type: function
+
+line: 2, column: 1, length: 9, text: dataclass
+token-type: function, token-modifiers: [decorator]
+
+line: 3, column: 6, length: 1, text: P
+token-type: class, token-modifiers: [declaration]
+
+line: 4, column: 4, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 7, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 5, column: 6, length: 1, text: p
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 9, length: 1, text: P
+token-type: class
+
+line: 6, column: 10, length: 1, text: p
+token-type: parameter
+
+line: 7, column: 13, length: 1, text: P
+token-type: class
+
+line: 7, column: 15, length: 1, text: x
+token-type: property
+"#,
+    );
+}
+
+// Escape sequences get tokens when the client augments syntax tokens. A raw string has none.
+#[test]
+fn escape_sequence_with_augmenting_client_test() {
+    let code = r#"
+s = "a\tb"
+r = r"a\tb"
+b = b"\x00"
+f = f"{s}\n"
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 0, length: 1, text: s
+token-type: variable, token-modifiers: [declaration]
+
+line: 1, column: 6, length: 2, text: \t
+token-type: string, token-modifiers: [escapeSequence]
+
+line: 2, column: 0, length: 1, text: r
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 0, length: 1, text: b
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 6, length: 4, text: \x00
+token-type: string, token-modifiers: [escapeSequence]
+
+line: 4, column: 0, length: 1, text: f
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 7, length: 1, text: s
+token-type: variable
+
+line: 4, column: 9, length: 2, text: \n
+token-type: string, token-modifiers: [escapeSequence]
+"#,
+    );
+}
+
+// A function that the solver special-cases is a function when accessed through its module.
+#[test]
+fn special_cased_module_function_test() {
+    let code = r#"
+import dataclasses
+dataclasses.field()
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 7, length: 11, text: dataclasses
+token-type: namespace
+
+line: 2, column: 0, length: 11, text: dataclasses
+token-type: namespace
+
+line: 2, column: 12, length: 5, text: field
+token-type: function
+"#,
+    );
+}
+
+// A method whose decorator returns a callable object is a method.
+#[test]
+fn decorated_method_call_test() {
+    let code = r#"
+from functools import lru_cache
+class A:
+    @lru_cache
+    def m(self) -> int: return 1
+A().m()
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 9, text: functools
+token-type: namespace
+
+line: 1, column: 22, length: 9, text: lru_cache
+token-type: function
+
+line: 2, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 5, length: 9, text: lru_cache
+token-type: function, token-modifiers: [decorator]
+
+line: 4, column: 8, length: 1, text: m
+token-type: method, token-modifiers: [declaration]
+
+line: 4, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 4, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 0, length: 1, text: A
+token-type: class
+
+line: 5, column: 4, length: 1, text: m
+token-type: method
+"#,
+    );
+}
+
+// A parameter stays a parameter after the body assigns to it.
+#[test]
+fn reassigned_parameter_test() {
+    let code = r#"
+def f(x):
+    x = str(x)
+    return x
+def g(x):
+    [x for x in "ab"]
+    def h():
+        x = 1
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 1, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 2, column: 4, length: 1, text: x
+token-type: parameter
+
+line: 2, column: 8, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 12, length: 1, text: x
+token-type: parameter
+
+line: 3, column: 11, length: 1, text: x
+token-type: parameter
+
+line: 4, column: 4, length: 1, text: g
+token-type: function, token-modifiers: [declaration]
+
+line: 4, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 5, length: 1, text: x
+token-type: variable
+
+line: 5, column: 11, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 6, column: 8, length: 1, text: h
+token-type: function, token-modifiers: [declaration]
+
+line: 7, column: 8, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// `cls` has its own modifier, like Pylance's `clsParameter` token type.
+#[test]
+fn cls_parameter_test() {
+    let code = r#"
+class A:
+    @classmethod
+    def create(cls) -> None:
+        cls
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 5, length: 11, text: classmethod
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 3, column: 8, length: 6, text: create
+token-type: method, token-modifiers: [declaration]
+
+line: 3, column: 15, length: 3, text: cls
+token-type: parameter, token-modifiers: [clsParameter, declaration]
+
+line: 4, column: 8, length: 3, text: cls
+token-type: parameter, token-modifiers: [clsParameter]
+"#,
+    );
+}
+
+// Every kind of type alias is a type.
+#[test]
+fn type_alias_kind_test() {
+    let code = r#"
+from typing import Literal
+Mode = Literal["a", "b"]
+IntOrStr = int | str
+type New = int
+def f(m: Mode, i: IntOrStr, n: New) -> None: ...
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 7, text: Literal
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 4, text: Mode
+token-type: type, token-modifiers: [declaration]
+
+line: 2, column: 7, length: 7, text: Literal
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 0, length: 8, text: IntOrStr
+token-type: type, token-modifiers: [declaration]
+
+line: 3, column: 11, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 17, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 0, length: 4, text: type
+token-type: keyword
+
+line: 4, column: 5, length: 3, text: New
+token-type: type, token-modifiers: [declaration]
+
+line: 4, column: 11, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 5, column: 6, length: 1, text: m
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 9, length: 4, text: Mode
+token-type: type
+
+line: 5, column: 15, length: 1, text: i
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 18, length: 8, text: IntOrStr
+token-type: type
+
+line: 5, column: 28, length: 1, text: n
+token-type: parameter, token-modifiers: [declaration]
+
+line: 5, column: 31, length: 3, text: New
+token-type: type
+"#,
+    );
+}
+
+// A dunder method has the `magicFunction` modifier, like Pylance's `magicFunction` token type.
+#[test]
+fn dunder_method_test() {
+    let code = r#"
+class A:
+    def __str__(self) -> str:
+        return ""
+A().__str__()
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 7, text: __str__
+token-type: method, token-modifiers: [declaration, magicFunction]
+
+line: 2, column: 16, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 2, column: 25, length: 3, text: str
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 4, column: 0, length: 1, text: A
+token-type: class
+
+line: 4, column: 4, length: 7, text: __str__
+token-type: method, token-modifiers: [magicFunction]
+"#,
+    );
+}
+
+// A keyword at a call site has the `keywordArgument` modifier.
+#[test]
+fn keyword_argument_test() {
+    let code = r#"
+def f(x: int) -> None: ...
+f(x=1)
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 1, column: 6, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 1, column: 9, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 1, text: f
+token-type: function
+
+line: 2, column: 2, length: 1, text: x
+token-type: parameter, token-modifiers: [keywordArgument]
+"#,
+    );
+}
+
+// A name used as a decorator has the `decorator` modifier.
+#[test]
+fn decorator_name_test() {
+    let code = r#"
+import functools
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class A:
+    @staticmethod
+    @functools.cache
+    def f() -> None: ...
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 7, length: 9, text: functools
+token-type: namespace
+
+line: 2, column: 5, length: 11, text: dataclasses
+token-type: namespace
+
+line: 2, column: 24, length: 9, text: dataclass
+token-type: function
+
+line: 3, column: 1, length: 9, text: dataclass
+token-type: function, token-modifiers: [decorator]
+
+line: 3, column: 11, length: 6, text: frozen
+token-type: parameter, token-modifiers: [keywordArgument]
+
+line: 4, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 5, column: 5, length: 12, text: staticmethod
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 6, column: 5, length: 9, text: functools
+token-type: namespace, token-modifiers: [decorator]
+
+line: 6, column: 15, length: 5, text: cache
+token-type: function, token-modifiers: [decorator]
+
+line: 7, column: 8, length: 1, text: f
+token-type: method, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// A definition site has the `declaration` modifier.
+#[test]
+fn declaration_modifier_test() {
+    let code = r#"
+class A[T]:
+    def f(self, x: int) -> None:
+        y = x
+        y
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 1, column: 8, length: 1, text: T
+token-type: typeParameter, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 1, text: f
+token-type: method, token-modifiers: [declaration]
+
+line: 2, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 2, column: 16, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 2, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 3, column: 8, length: 1, text: y
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 12, length: 1, text: x
+token-type: parameter
+
+line: 4, column: 8, length: 1, text: y
+token-type: variable
+"#,
+    );
+}
+
+// An async, static, or abstract function has the `async`, `static`, or `abstract` modifier.
+#[test]
+fn function_modifiers_test() {
+    let code = r#"
+from abc import ABC, abstractmethod
+class A(ABC):
+    @staticmethod
+    def s() -> None: ...
+    @abstractmethod
+    async def a(self) -> None: ...
+async def f(x: A) -> None:
+    await f(x)
+    A.s()
+    await x.a()
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 3, text: abc
+token-type: namespace
+
+line: 1, column: 16, length: 3, text: ABC
+token-type: class
+
+line: 1, column: 21, length: 14, text: abstractmethod
+token-type: function
+
+line: 2, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 3, text: ABC
+token-type: class
+
+line: 3, column: 5, length: 12, text: staticmethod
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 4, column: 8, length: 1, text: s
+token-type: method, token-modifiers: [declaration, static]
+
+line: 5, column: 5, length: 14, text: abstractmethod
+token-type: function, token-modifiers: [decorator]
+
+line: 6, column: 14, length: 1, text: a
+token-type: method, token-modifiers: [abstract, async, declaration]
+
+line: 6, column: 16, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 7, column: 10, length: 1, text: f
+token-type: function, token-modifiers: [async, declaration]
+
+line: 7, column: 12, length: 1, text: x
+token-type: parameter, token-modifiers: [declaration]
+
+line: 7, column: 15, length: 1, text: A
+token-type: class
+
+line: 8, column: 10, length: 1, text: f
+token-type: function, token-modifiers: [async]
+
+line: 8, column: 12, length: 1, text: x
+token-type: parameter
+
+line: 9, column: 4, length: 1, text: A
+token-type: class
+
+line: 9, column: 6, length: 1, text: s
+token-type: method, token-modifiers: [static]
+
+line: 10, column: 10, length: 1, text: x
+token-type: parameter
+
+line: 10, column: 12, length: 1, text: a
+token-type: method, token-modifiers: [abstract, async]
+"#,
+    );
+}
+
+// The first assignment to `self.x` declares the attribute, so it has the `declaration` modifier.
+#[test]
+fn attribute_declaration_test() {
+    let code = r#"
+class A:
+    def __init__(self) -> None:
+        self.x = 1
+    def f(self) -> None:
+        self.x = 2
+        self.x
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 8, text: __init__
+token-type: method, token-modifiers: [declaration, magicFunction]
+
+line: 2, column: 17, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 3, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 3, column: 13, length: 1, text: x
+token-type: property, token-modifiers: [declaration]
+
+line: 4, column: 8, length: 1, text: f
+token-type: method, token-modifiers: [declaration]
+
+line: 4, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 5, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 5, column: 13, length: 1, text: x
+token-type: property
+
+line: 6, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 6, column: 13, length: 1, text: x
+token-type: property
+"#,
+    );
+}
+
+// `a_long_name_14.x` in `main` has the same offset as the declaring `self.x` in `lib`, but it
+// assigns an attribute that `lib` declares, so it has no `declaration` modifier.
+#[test]
+fn attribute_declaration_in_other_module_test() {
+    let lib = r#"
+class A:
+    def __init__(self) -> None:
+        self.x = 1
+"#;
+    let code = r#"
+from lib import A
+a_long_name_14 = A()
+a_long_name_14.x = 2
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code), ("lib", lib)],
+        r#"
+# main.py
+line: 1, column: 5, length: 3, text: lib
+token-type: namespace
+
+line: 1, column: 16, length: 1, text: A
+token-type: class
+
+line: 2, column: 0, length: 14, text: a_long_name_14
+token-type: variable, token-modifiers: [declaration]
+
+line: 2, column: 17, length: 1, text: A
+token-type: class
+
+line: 3, column: 0, length: 14, text: a_long_name_14
+token-type: variable
+
+line: 3, column: 15, length: 1, text: x
+token-type: property
+
+
+# lib.py
+line: 1, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 8, text: __init__
+token-type: method, token-modifiers: [declaration, magicFunction]
+
+line: 2, column: 17, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 3, column: 8, length: 4, text: self
+token-type: parameter, token-modifiers: [selfParameter]
+
+line: 3, column: 13, length: 1, text: x
+token-type: property, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// Only the first definition of a name in its scope has the `declaration` modifier.
+#[test]
+fn redefinition_declaration_test() {
+    let code = r#"
+x: int
+x = 1
+y = z = 1
+y = z = 2
+def f() -> None:
+    a = 1
+    a = 2
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 0, length: 1, text: x
+token-type: variable, token-modifiers: [declaration]
+
+line: 1, column: 3, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 0, length: 1, text: x
+token-type: variable
+
+line: 3, column: 0, length: 1, text: y
+token-type: variable, token-modifiers: [declaration]
+
+line: 3, column: 4, length: 1, text: z
+token-type: variable, token-modifiers: [declaration]
+
+line: 4, column: 0, length: 1, text: y
+token-type: variable
+
+line: 4, column: 4, length: 1, text: z
+token-type: variable
+
+line: 5, column: 4, length: 1, text: f
+token-type: function, token-modifiers: [declaration]
+
+line: 6, column: 4, length: 1, text: a
+token-type: variable, token-modifiers: [declaration]
+
+line: 7, column: 4, length: 1, text: a
+token-type: variable
+"#,
+    );
+}
+
+// Every name in a dotted decorator has the `decorator` modifier.
+#[test]
+fn dotted_decorator_test() {
+    let code = r#"
+import functools
+class A:
+    @property
+    def p(self) -> int: return 1
+    @p.setter
+    def p(self, v: int) -> None: ...
+def outer(deco) -> None:
+    @deco.method
+    def h() -> None: ...
+@functools.cache
+def k() -> None: ...
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 7, length: 9, text: functools
+token-type: namespace
+
+line: 2, column: 6, length: 1, text: A
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 5, length: 8, text: property
+token-type: class, token-modifiers: [decorator, defaultLibrary]
+
+line: 4, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 4, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 4, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 5, length: 1, text: p
+token-type: property, token-modifiers: [decorator]
+
+line: 5, column: 7, length: 6, text: setter
+token-type: method, token-modifiers: [decorator]
+
+line: 6, column: 8, length: 1, text: p
+token-type: property, token-modifiers: [declaration]
+
+line: 6, column: 10, length: 4, text: self
+token-type: parameter, token-modifiers: [declaration, selfParameter]
+
+line: 6, column: 16, length: 1, text: v
+token-type: parameter, token-modifiers: [declaration]
+
+line: 6, column: 19, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 7, column: 4, length: 5, text: outer
+token-type: function, token-modifiers: [declaration]
+
+line: 7, column: 10, length: 4, text: deco
+token-type: parameter, token-modifiers: [declaration]
+
+line: 8, column: 5, length: 4, text: deco
+token-type: parameter, token-modifiers: [decorator]
+
+line: 9, column: 8, length: 1, text: h
+token-type: function, token-modifiers: [declaration]
+
+line: 10, column: 1, length: 9, text: functools
+token-type: namespace, token-modifiers: [decorator]
+
+line: 10, column: 11, length: 5, text: cache
+token-type: function, token-modifiers: [decorator]
+
+line: 11, column: 4, length: 1, text: k
+token-type: function, token-modifiers: [declaration]
+"#,
+    );
+}
+
+// An alias of a class with a constant name is a class. An explicit `TypeAlias` of a `Literal` is a
+// type.
+#[test]
+fn class_alias_test() {
+    let code = r#"
+from typing import Literal, TypeAlias
+class _W: ...
+WIDGET = _W
+X = int
+Mode: TypeAlias = Literal["r", "w"]
+"#;
+    assert_full_semantic_tokens(
+        &[("main", code)],
+        r#"
+# main.py
+line: 1, column: 5, length: 6, text: typing
+token-type: namespace
+
+line: 1, column: 19, length: 7, text: Literal
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 1, column: 28, length: 9, text: TypeAlias
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 2, column: 6, length: 2, text: _W
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 0, length: 6, text: WIDGET
+token-type: class, token-modifiers: [declaration]
+
+line: 3, column: 9, length: 2, text: _W
+token-type: class
+
+line: 4, column: 0, length: 1, text: X
+token-type: class, token-modifiers: [declaration]
+
+line: 4, column: 4, length: 3, text: int
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 0, length: 4, text: Mode
+token-type: type, token-modifiers: [declaration]
+
+line: 5, column: 6, length: 9, text: TypeAlias
+token-type: class, token-modifiers: [defaultLibrary]
+
+line: 5, column: 18, length: 7, text: Literal
+token-type: class, token-modifiers: [defaultLibrary]
+"#,
+    );
+}
+
+// Before Python 3.11, `value` and `name` of an enum member are `types.DynamicClassAttribute`
+// descriptors. They are properties, not methods.
+#[test]
+fn enum_value_test() {
+    let code = r#"
+from enum import Enum
+class E(Enum):
+    A = 1
+E.A.value
+E.A.name
+"#;
+    assert_full_semantic_tokens_with_syntax_and_env(
+        &[("main", code)],
+        false,
+        TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+        r#"
+# main.py
+line: 1, column: 5, length: 4, text: enum
+token-type: namespace
+
+line: 1, column: 17, length: 4, text: Enum
+token-type: enum
+
+line: 2, column: 6, length: 1, text: E
+token-type: enum, token-modifiers: [declaration]
+
+line: 2, column: 8, length: 4, text: Enum
+token-type: enum
+
+line: 3, column: 4, length: 1, text: A
+token-type: enumMember, token-modifiers: [declaration]
+
+line: 4, column: 0, length: 1, text: E
+token-type: enum
+
+line: 4, column: 2, length: 1, text: A
+token-type: enumMember
+
+line: 4, column: 4, length: 5, text: value
+token-type: property
+
+line: 5, column: 0, length: 1, text: E
+token-type: enum
+
+line: 5, column: 2, length: 1, text: A
+token-type: enumMember
+
+line: 5, column: 4, length: 4, text: name
+token-type: property
+"#,
+    );
 }

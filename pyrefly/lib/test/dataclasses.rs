@@ -11,6 +11,43 @@ use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
+    test_dataclass_defaults_do_not_make_constructor_partially_unknown,
+    TestEnv::new().enable_partially_unknown_type_error(),
+    r#"
+from dataclasses import dataclass, field
+from typing import Callable
+
+@dataclass
+class C:
+    value: int = 0
+
+@dataclass
+class D:
+    value: int = field(default=0)
+    values: list[int] = field(default_factory=list)
+
+init: Callable[[C, int], None] = C.__init__
+field_init: Callable[[D, int, list[int]], None] = D.__init__
+C()
+D()
+"#,
+);
+
+testcase!(
+    test_dataclass_default_display_does_not_check_unprovided_argument,
+    r#"
+from dataclasses import dataclass, field
+from typing import Literal, Sequence
+
+@dataclass
+class C:
+    values: Sequence[Literal["enabled"]] = field(default=("enabled",))
+
+C()
+"#,
+);
+
+testcase!(
     test_def,
     r#"
 from typing import assert_type
@@ -20,6 +57,82 @@ class Data:
     x: int
     y: str
 assert_type(Data, type[Data])
+    "#,
+);
+
+testcase!(
+    test_dataclass_default_solves_type_var,
+    r#"
+from dataclasses import dataclass, field
+from typing import assert_type
+
+class Explicit[T]:
+    def __init__(self, x: T = 5) -> None:
+        self.x = x
+
+@dataclass
+class Generated[T]:
+    x: T = 5  # E: `Literal[5]` is not assignable to `T`
+
+@dataclass
+class FromField[T]:
+    x: T = field(default=5)  # E: `int` is not assignable to `T`
+
+assert_type(Explicit(), Explicit[int])
+assert_type(Generated(), Generated[int])
+assert_type(Generated(5), Generated[int])
+assert_type(Generated("a"), Generated[str])
+assert_type(FromField(), FromField[int])
+    "#,
+);
+
+testcase!(
+    test_dataclass_inherited_default_type_var,
+    r#"
+from dataclasses import dataclass
+from typing import assert_type
+
+@dataclass
+class Base[T]:
+    x: T
+    y: frozenset[T] = frozenset()
+
+@dataclass
+class Child[S](Base[S]):
+    pass
+
+assert_type(Child(1), Child[int])
+    "#,
+);
+
+testcase!(
+    test_dataclass_default_factory_type_var,
+    r#"
+from dataclasses import dataclass, field
+from typing import assert_type
+
+@dataclass
+class A[T]:
+    x: T
+    y: list[T] = field(default_factory=lambda: [])
+
+assert_type(A(1), A[int])
+    "#,
+);
+
+testcase!(
+    test_dataclass_generic_descriptor_default,
+    r#"
+from dataclasses import dataclass
+from typing import Any
+
+class BadDesc[T]:
+    def __get__(self, obj: Any, owner: Any) -> int: ...
+    def __set__(self, obj: Any, value: str) -> None: ...
+
+@dataclass
+class A[T]:
+    x: BadDesc[T] = BadDesc()  # E: Cannot set field `x` to data descriptor `BadDesc` with inconsistent types
     "#,
 );
 
@@ -256,8 +369,8 @@ class Bar:
     x: int
 
 def f(obj: Union[Foo, Bar]):
-    replace(obj, x=0)  # E: `Bar` is not assignable to upper bound `DataclassInstance`
-    replace(obj, x="oops")  # E: `Bar` is not assignable to upper bound `DataclassInstance`  # E: Argument `Literal['oops']` is not assignable to parameter `x` with type `int`
+    replace(obj, x=0)  # E: While checking parameter `obj`: `Bar` is not assignable to upper bound `DataclassInstance` of type variable `_DataclassT`
+    replace(obj, x="oops")  # E: While checking parameter `obj`: `Bar` is not assignable to upper bound `DataclassInstance` of type variable `_DataclassT`  # E: Argument `Literal['oops']` is not assignable to parameter `x` with type `int`
     "#,
 );
 
@@ -1331,6 +1444,26 @@ class InheritsGe(OverridesGe):  # E: Cannot safely extend dataclass `D` with `or
     pass
 
 InheritsGe(1) >= 3
+    "#,
+);
+
+// The error is at the base it is about, not at another base of the class.
+testcase!(
+    test_parent_dataclass_with_order_among_bases,
+    r#"
+from dataclasses import dataclass
+@dataclass(order=True)
+class D:
+    x: int
+
+class Other:
+    pass
+
+class C(
+    Other,
+    D,  # E: Cannot safely extend dataclass `D` with `order=True`
+):
+    pass
     "#,
 );
 
@@ -2717,7 +2850,7 @@ C(42)
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2923
+// https://github.com/pyrefly-org/pyrefly/issues/2923
 testcase!(
     test_dataclass_on_named_tuple,
     r#"
@@ -2732,7 +2865,7 @@ dataclass(Coord)  # E: Cannot apply `@dataclass` to NamedTuple `Coord`
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2921
+// https://github.com/pyrefly-org/pyrefly/issues/2921
 testcase!(
     test_dataclass_on_protocol,
     r#"
@@ -2760,7 +2893,7 @@ dataclass(Color)  # E: Cannot apply `@dataclass` to Enum `Color`
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2921
+// https://github.com/pyrefly-org/pyrefly/issues/2921
 testcase!(
     test_dataclass_decorator_on_protocol,
     r#"
@@ -2781,7 +2914,7 @@ class DC2(Protocol, DC):  # E: If `Protocol` is included as a base class, all ot
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2921
+// https://github.com/pyrefly-org/pyrefly/issues/2921
 testcase!(
     test_dataclass_protocol_fields_in_subclass,
     r#"
@@ -2803,7 +2936,7 @@ Child("bad", "ok")  # E: Argument `Literal['bad']` is not assignable to paramete
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/3751
+// https://github.com/pyrefly-org/pyrefly/issues/3751
 testcase!(
     test_dataclass_decorator_on_named_tuple,
     r#"
@@ -2816,7 +2949,7 @@ class Foo(NamedTuple):  # E: Cannot apply `@dataclass` to NamedTuple
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/2920
+// https://github.com/pyrefly-org/pyrefly/issues/2920
 testcase!(
     test_frozen_dataclass_override_setattr_delattr,
     r#"
@@ -2948,5 +3081,50 @@ class C:
 
 c = C(self="test")
 assert_type(c.self, str)
+"#,
+);
+
+// A dataclass checks the descriptors of its own fields. A base class reports its own fields in its
+// own module.
+testcase!(
+    test_dataclass_does_not_check_inherited_descriptor_fields,
+    TestEnv::one(
+        "foo",
+        r#"
+from dataclasses import dataclass
+
+class NonData:
+    def __get__(self, obj: object, objtype: object) -> int: ...
+
+@dataclass
+class Base:
+    x: NonData = NonData()  # E: Cannot set field `x` to non-data descriptor `NonData`
+"#,
+    ),
+    r#"
+from dataclasses import dataclass
+from foo import Base
+
+@dataclass
+class Child(Base):
+    y: int = 0
+"#,
+);
+
+// Building `__init__` resolves a descriptor's `__set__` only for its type. A `__set__` that cannot
+// be resolved is reported where it is defined, not again at the field.
+testcase!(
+    test_dataclass_init_does_not_report_descriptor_setter,
+    r#"
+from dataclasses import dataclass
+
+class D:
+    def __get__(self, obj: object, objtype: object) -> int: ...
+    @property
+    def __set__(self, extra: int) -> None: ...  # E: Property getter cannot take extra required parameter `extra`
+
+@dataclass
+class C:
+    x: D = D()
 "#,
 );

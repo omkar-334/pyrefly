@@ -935,6 +935,84 @@ def foo(x: int | None) -> None:
 );
 
 testcase!(
+    test_type_eq_excludes_subclasses,
+    r#"
+import datetime
+from enum import Enum
+from typing import Literal, reveal_type
+
+class A: ...
+class B(A): ...
+class C(B): ...
+
+def exact(x: A | B | C):
+    if type(x) is B:
+        reveal_type(x)  # E: revealed type: B
+    else:
+        reveal_type(x)  # E: revealed type: A | B | C
+    if type(x) == A:
+        reveal_type(x)  # E: revealed type: A
+
+def from_supertype(x: object):
+    if type(x) is B:
+        reveal_type(x)  # E: revealed type: B
+
+def stdlib(x: datetime.datetime | datetime.date):
+    if type(x) is datetime.date:
+        reveal_type(x)  # E: revealed type: date
+
+def bool_is_not_int(x: Literal[True] | bool | int | str):
+    if type(x) is int:
+        reveal_type(x)  # E: revealed type: int
+
+class Color(Enum):
+    RED = 1
+
+def enum_literal(x: Literal[Color.RED] | int):
+    if type(x) is Color:
+        reveal_type(x)  # E: revealed type: Color
+
+class MyList[T](list[T]): ...
+
+def generic(x: MyList[int] | list[int]):
+    if type(x) is list:
+        reveal_type(x)  # E: revealed type: list[int]
+    "#,
+);
+
+testcase!(
+    test_type_eq_keeps_subclasses_when_unsure,
+    r#"
+from typing import NewType, Protocol, reveal_type, runtime_checkable
+
+class A: ...
+class B(A): ...
+
+def class_object(x: A | B, cls: type[A]):
+    # `cls` may hold `B` at runtime.
+    if type(x) is cls:
+        reveal_type(x)  # E: revealed type: A | B
+
+UserId = NewType("UserId", int)
+
+def new_type(x: UserId | str):
+    # At runtime, `type(UserId(1))` is `int`.
+    if type(x) is int:
+        reveal_type(x)  # E: revealed type: UserId
+
+@runtime_checkable
+class P(Protocol): ...
+class Q(P, Protocol): ...
+class Impl(P): ...
+
+def protocols(x: Q | Impl | int):
+    # Protocols are structural, so we leave these to `isinstance` narrowing.
+    if type(x) is P:
+        reveal_type(x)  # E: revealed type: Impl | P | int
+    "#,
+);
+
+testcase!(
     test_type_not_eq_final,
     r#"
 from typing import assert_type
@@ -1078,6 +1156,20 @@ def test2(x: str | tuple[int, str] | tuple[int, str, str]) -> str:
     assert_type(x, tuple[int, str, str])
     _, _, s = x
     return s
+"#,
+);
+
+testcase!(
+    test_isinstance_protocol_keeps_only_matching_union_members,
+    r#"
+from os import PathLike
+from pathlib import Path
+from typing import IO, assert_type
+def f(path: Path | IO[bytes], name: str | IO[bytes]) -> None:
+    if isinstance(path, PathLike):
+        assert_type(path, Path)
+    if isinstance(name, (str, PathLike)):
+        assert_type(name, str)
 "#,
 );
 
@@ -1227,7 +1319,7 @@ from typing import Any, Iterable, assert_type
 # `Iterable[Any]` overlaps with both `str` and `bytes` (both are iterable).
 # In the negative branch of `isinstance(a, (str, bytes))` we should still
 # remove the `str` and `bytes` alternatives from the remaining union.
-# Regression test for facebook/pyrefly#3412.
+# Regression test for pyrefly-org/pyrefly#3412.
 def f(a: float | str | bytes | Iterable[Any]) -> None:
     if isinstance(a, (str, bytes)):
         pass
@@ -1310,6 +1402,67 @@ def f(cls: type[int], x: int | str) -> None:
 );
 
 testcase!(
+    test_is_not_instance_gradual_intersection,
+    r#"
+from typing import Any, reveal_type
+
+def f(found: list[Any]) -> None:
+    value = min(found, key=len)
+    reveal_type(value)  # E: revealed type: Sized & Any
+    if isinstance(value, str):
+        return
+    reveal_type(value)  # E: revealed type: Sized & Any
+    "#,
+);
+
+testcase!(
+    test_is_not_instance_gradual_base,
+    r#"
+from typing import Any, Self, TypedDict, assert_type
+
+def make_base() -> Any:
+    return object
+
+class Mul: ...
+
+class FloorDiv(make_base()):
+    def check(self) -> None:
+        if not isinstance(self, Mul):
+            assert_type(self, Self)
+
+class Inherited(FloorDiv): ...
+
+class Data(TypedDict):
+    value: int
+
+def gradual_left(x: FloorDiv) -> None:
+    if not isinstance(x, Mul):
+        assert_type(x, FloorDiv)
+
+def gradual_right(x: str) -> None:
+    if not isinstance(x, FloorDiv):
+        assert_type(x, str)
+
+def inherited_base(x: Inherited) -> None:
+    if not isinstance(x, Mul):
+        assert_type(x, Inherited)
+
+def union_member(x: FloorDiv | Mul) -> None:
+    if not isinstance(x, Mul):
+        assert_type(x, FloorDiv)
+
+def typed_dict(x: Data) -> None:
+    if not isinstance(x, FloorDiv):
+        assert_type(x, Data)
+
+# An Any type argument does not make the runtime class uncertain.
+def generic_argument(x: list[Any] | int) -> None:
+    if not isinstance(x, list):
+        assert_type(x, int)
+"#,
+);
+
+testcase!(
     test_is_not_instance_alias,
     r#"
 from typing import TypeAlias, assert_type
@@ -1348,6 +1501,50 @@ def f(cls: type[int], x: type[int] | type[str]):
     if not issubclass(x, cls):
         # cls might be a subclass of int, so x can still be int here
         assert_type(x, type[int] | type[str])
+    "#,
+);
+
+testcase!(
+    test_not_issubclass_never_stays_never,
+    r#"
+from typing import Never, assert_type
+
+def f(x: Never) -> None:
+    if issubclass(x, dict):
+        assert_type(x, Never)
+    else:
+        assert_type(x, Never)
+    issubclass(x, set)
+    "#,
+);
+
+testcase!(
+    test_not_issubclass_preserves_non_class_members,
+    r#"
+from typing import Never, assert_type
+
+def f(x: type[int] | str) -> None:
+    if not issubclass(x, dict):  # E: Argument `str | type[int]` is not assignable to parameter `cls` with type `type`
+        assert_type(x, type[int] | str)
+
+def g(x: type[int] | type[str] | bytes) -> None:
+    if not issubclass(x, str):  # E: Argument `bytes | type[int | str]` is not assignable to parameter `cls` with type `type`
+        assert_type(x, type[int] | bytes)
+
+def h(x: int | str) -> None:
+    if issubclass(x, dict):  # E: Argument `int | str` is not assignable to parameter `cls` with type `type`
+        return
+    assert_type(x, int | str)
+
+def k(cls: type[int], x: type[int] | str) -> None:
+    # `cls` may be a subclass of `int`, so the class objects cannot be narrowed either.
+    if not issubclass(x, cls):  # E: Argument `str | type[int]` is not assignable to parameter `cls` with type `type`
+        assert_type(x, type[int] | str)
+
+def m(x: type[int]) -> None:
+    if issubclass(x, str):
+        if not issubclass(x, bytes):
+            assert_type(x, Never)
     "#,
 );
 
@@ -2354,7 +2551,7 @@ def test_literal_string(x: str | None, values: set[LiteralString]) -> None:
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5178
+// https://github.com/pyrefly-org/pyrefly/issues/5178
 testcase!(
     test_positive_equality_non_literal,
     r#"
@@ -2923,7 +3120,7 @@ def test(x: tuple[int, int], y: tuple[int, *tuple[int, ...], int], z: tuple[int,
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1616
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1616
 testcase!(
     test_dict_literal_key_isinstance_narrowing,
     r#"
@@ -3164,7 +3361,7 @@ class C:
         return True
 
 class D:
-    def guard_missing_self() -> TypeGuard[int]: # E: Type guard functions must accept at least one positional argument
+    def guard_missing_self() -> TypeGuard[int]: # E: Type guard functions must accept at least one positional argument  # E: Instance method `guard_missing_self` must accept the instance as its first positional parameter
         return True
 "#,
 );
@@ -3232,7 +3429,7 @@ class C:
         return True
 
 class D:
-    def guard_missing_self() -> TypeIs[int]: # E: Type guard functions must accept at least one positional argument
+    def guard_missing_self() -> TypeIs[int]: # E: Type guard functions must accept at least one positional argument  # E: Instance method `guard_missing_self` must accept the instance as its first positional parameter
         return True
 "#,
 );
@@ -3463,7 +3660,7 @@ class C:
     key: bytes
 
 def test(c: C, d: dict[str, int]) -> None:
-    if c.key in d:
+    if c.key in d:  # E: Membership test `in` is always False
         assert_type(c, C)
         assert_type(c.key, Never)
     "#,
@@ -3611,7 +3808,7 @@ def f(x: int):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1592
+// https://github.com/pyrefly-org/pyrefly/issues/1592
 testcase!(
     test_disjoint_bases_subclasses,
     r#"
@@ -4023,11 +4220,11 @@ def f(x: A):
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1642
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1642
 testcase!(
     test_typed_dict_truthiness_narrowing,
     r#"
-from typing import TypedDict, assert_type, NotRequired
+from typing import TypedDict, assert_type, NotRequired, reveal_type
 class RequiredDict(TypedDict):
     val: int
 class EmptyDict(TypedDict):
@@ -4036,7 +4233,7 @@ def test_narrowing(x: RequiredDict | None, y: EmptyDict | None):
     xval = x and x['val']
     assert_type(xval, int | None)
     yval = y and y.get('val')
-    assert_type(yval, int | None | EmptyDict)
+    reveal_type(yval)  # E: revealed type: (EmptyDict & Falsy) | int | None
 "#,
 );
 
@@ -4173,7 +4370,7 @@ def f[T: str](x: T) -> TypeGuard[T]:
     return True
 
 def g(x: int | str):
-    if f(x):  # E: `int | str` is not assignable to upper bound `str` of type variable `T`
+    if f(x):  # E: While checking parameter `x`: `int | str` is not assignable to upper bound `str` of type variable `T`
         pass
     "#,
 );
@@ -4244,7 +4441,7 @@ def f(inputs: Sequence[int]):
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/1570
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/1570
 testcase!(
     test_narrow_not_in_dict,
     r#"
@@ -4258,7 +4455,7 @@ def example(variable: str | None) -> str:
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/1575
+// https://github.com/pyrefly-org/pyrefly/issues/1575
 testcase!(
     test_typevar_isinstance_narrow_else,
     r#"
@@ -4299,7 +4496,7 @@ def test3(x: V) -> V:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2607
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2607
 testcase!(
     test_narrow_sequence_to_tuple_return,
     r#"
@@ -4312,7 +4509,7 @@ def f(x: Sequence[int]) -> tuple[int, ...]:
 "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2607
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2607
 testcase!(
     test_narrow_sequence_to_tuple_assert_type,
     r#"
@@ -4755,14 +4952,14 @@ def g(x: A | B | C) -> None:
 testcase!(
     test_class_may_be_falsy,
     r#"
-from typing import assert_type
+from typing import reveal_type
 
 class MyClass:
     name: str
 
 def myfn(x: MyClass | None):
     # `x` could be a falsy instance of a subclass of `MyClass`
-    assert_type(x and x.name, MyClass | str | None)
+    reveal_type(x and x.name)  # E: (MyClass & Falsy) | str | None
     "#,
 );
 
@@ -4783,7 +4980,7 @@ def myfn(x: MyClass | None):
 testcase!(
     test_class_with_bool_may_be_falsy,
     r#"
-from typing import assert_type, final
+from typing import reveal_type, final
 
 @final
 class MyClass:
@@ -4791,7 +4988,7 @@ class MyClass:
     def __bool__(self) -> bool: ...
 
 def myfn(x: MyClass | None):
-    assert_type(x and x.name, MyClass | str | None)
+    reveal_type(x and x.name)  # E: (MyClass & Falsy) | str | None
     "#,
 );
 
@@ -4904,7 +5101,7 @@ def test_dict(x: dict[str, object] | dict[Never, object]):
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5159
+// https://github.com/pyrefly-org/pyrefly/issues/5159
 testcase!(
     test_truthiness_narrow_typevar,
     r#"
@@ -4996,7 +5193,94 @@ def custom[T: Falsy](value: T) -> T:
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5255
+// https://github.com/pyrefly-org/pyrefly/issues/5544
+testcase!(
+    test_narrow_error_any_join,
+    r#"
+import missing_module  # pyrefly: ignore[missing-import]
+from typing import Any, assert_type, reveal_type
+
+def not_none() -> None:
+    value = missing_module.get()
+    if value is not None:
+        pass
+    assert_type(value, Any)
+    reveal_type(value)  # E: revealed type: Unknown
+    value[0]
+
+def is_none() -> None:
+    value = missing_module.get()
+    if value is None:
+        pass
+    assert_type(value, Any)
+    value[0]
+
+def instance() -> None:
+    value = missing_module.get()
+    if isinstance(value, int):
+        pass
+    assert_type(value, Any)
+    value[0]
+
+def alternatives() -> None:
+    value = missing_module.get()
+    if isinstance(value, int) or isinstance(value, str):
+        assert_type(value, int | str)
+    assert_type(value, Any)
+"#,
+);
+
+testcase!(
+    test_narrow_any_join_boundaries,
+    r#"
+import missing_module  # pyrefly: ignore[missing-import]
+from typing import Any, assert_type, reveal_type
+
+def explicit(value: Any) -> None:
+    if value is not None:
+        pass
+    assert_type(value, Any)
+    if isinstance(value, int) or isinstance(value, str):
+        assert_type(value, int | str)
+    assert_type(value, Any)
+
+def implicit(value) -> None:
+    if value is not None:
+        pass
+    assert_type(value, Any)
+    value[0]
+
+def reassigned(flag: bool) -> None:
+    value = missing_module.get()
+    if flag:
+        value = None
+    reveal_type(value)  # E: revealed type: Unknown | None
+    value[0]  # E: `None` is not subscriptable
+
+class Box:
+    value: object
+
+def facet_reassigned(box: Box, flag: bool) -> None:
+    box.value = missing_module.get()
+    if flag:
+        box.value = None
+    reveal_type(box.value)  # E: revealed type: Unknown | None
+    box.value[0]  # E: `None` is not subscriptable
+
+def annotated(value: Any | None) -> None:
+    assert_type(value, Any | None)
+    value[0]  # E: `None` is not subscriptable
+
+def terminated() -> None:
+    value = missing_module.get()
+    if value is not None:
+        return
+    assert_type(value, None)
+    value[0]  # E: `None` is not subscriptable
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5255
 testcase!(
     test_narrow_or_placeholder_gradual,
     r#"
@@ -5060,7 +5344,78 @@ def preserve_facets_and_subtypes(x: A, flag: bool) -> None:
     "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5147
+// https://github.com/pyrefly-org/pyrefly/issues/5546
+testcase!(
+    test_narrow_or_to_class_extending_any,
+    r#"
+from typing import Any, TypeGuard, reveal_type
+
+class C(Any):
+    pass
+
+def has(cls: type) -> TypeGuard[type[C]]:
+    return hasattr(cls, "tag")
+
+def has2(cls: type) -> TypeGuard[type[C]]:
+    return hasattr(cls, "tag")
+
+def is_c(x: object) -> TypeGuard[C]:
+    return True
+
+def repeated_guard(t: type[object]) -> None:
+    if has(t) or has(t):
+        reveal_type(t)  # E: revealed type: type[C]
+        t.tag
+
+def different_guards(t: type[object]) -> None:
+    if has(t) or has2(t):
+        reveal_type(t)  # E: revealed type: type[C]
+
+def instance_guard(x: object) -> None:
+    if is_c(x) or is_c(x):
+        reveal_type(x)  # E: revealed type: C
+
+def one_branch_does_not_narrow(t: type[object]) -> None:
+    if has(t) or isinstance(t, type):
+        reveal_type(t)  # E: revealed type: type[object]
+
+def gradual_base(x) -> None:
+    if isinstance(x, int) or isinstance(x, str):
+        reveal_type(x)  # E: revealed type: int | str
+
+class Holder:
+    t: type[object]
+
+def attribute(o: Holder) -> None:
+    if has(o.t) or has(o.t):
+        reveal_type(o.t)  # E: revealed type: type[C]
+
+def control_flow_merge(t: type[object], flag: bool) -> None:
+    if flag:
+        if not has(t):
+            return
+    else:
+        if not has2(t):
+            return
+    reveal_type(t)  # E: revealed type: type[C]
+
+def covering_branches(x: bool) -> None:
+    # The branches are `Literal[True]` and `Literal[False]`, which together cover `bool`.
+    if x or not x:
+        reveal_type(x)  # E: revealed type: bool
+
+blocked: list[str] = []
+
+def takes_int(x: int) -> None: ...
+
+def base_contains_any(x: int | Any | None) -> None:
+    if x is None or x in blocked:
+        return
+    takes_int(x)
+    "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5147
 testcase!(
     test_isinstance_union_with_typevar_classinfo,
     r#"
@@ -5135,5 +5490,449 @@ def f(a: Fraction | str, b: UserString | int) -> None:
         assert_type(a, Fraction)
     if b == "x":
         assert_type(b, UserString)
+    "#,
+);
+
+testcase!(
+    test_narrow_tuple_elements_any_is_none,
+    r#"
+from typing import assert_type
+
+def f(a: int | None, b: str | None):
+    values = (a, b)
+    if any(v is None for v in values):
+        assert_type(values, tuple[int | None, str | None])
+        raise ValueError()
+    assert_type(values, tuple[int, str])
+
+def g(a: int | None, b: str | None):
+    values = (a, b)
+    if all(v is not None for v in values):
+        assert_type(values, tuple[int, str])
+    else:
+        assert_type(values, tuple[int | None, str | None])
+
+def h(a: int | None, b: str | None):
+    values = (a, b)
+    if any(v is None for v in values if v != 0):
+        raise ValueError()
+    assert_type(values, tuple[int | None, str | None])
+    "#,
+);
+
+testcase!(
+    test_narrow_tuple_elements_none_check_drops_impossible_members,
+    r#"
+from typing import assert_type
+
+def f(values: tuple[None, str] | tuple[int, int] | tuple[int | None]):
+    if any(v is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[int, int] | tuple[int])
+
+def g(values: tuple[None, str] | tuple[int, int] | tuple[int | None]):
+    if all(v is not None for v in values):
+        assert_type(values, tuple[int, int] | tuple[int])
+    "#,
+);
+
+testcase!(
+    test_narrow_tuple_elements_none_check_alias_and_shadowing,
+    r#"
+from typing import Iterable, assert_type
+
+def mixed_any(values: tuple[int | None, str | None], use_builtin: bool):
+    if use_builtin:
+        check = any
+    else:
+        def check(it: Iterable[bool]) -> bool:
+            return False
+    if check(v is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[int | None, str | None])
+
+def mixed_all(values: tuple[int | None, str | None], use_builtin: bool):
+    if use_builtin:
+        check = all
+    else:
+        def check(it: Iterable[bool]) -> bool:
+            return True
+    if check(v is not None for v in values):
+        assert_type(values, tuple[int | None, str | None])
+
+def shadowed(values: tuple[int | None, str | None]):
+    def any(it: Iterable[bool]) -> bool:
+        return False
+    if any(v is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[int | None, str | None])
+    "#,
+);
+
+testcase!(
+    test_narrow_tuple_elements_none_check_through_variable,
+    r#"
+from typing import assert_type
+
+def f(a: int | None, b: str | None):
+    values = (a, b)
+    ok = all(v is not None for v in values)
+    if ok:
+        assert_type(values, tuple[int, str])
+    "#,
+);
+
+// Every branch refers to the same builtin, including through shared alias bindings.
+testcase!(
+    test_special_export_phi_shared_ancestors,
+    r#"
+from typing import Any, assert_type, cast
+
+def merged_len(values: tuple[int] | tuple[int, int], flag: bool):
+    if flag:
+        size = len
+    else:
+        size = len
+    if size(values) == 1:
+        assert_type(values, tuple[int])
+
+def conditional_len(values: tuple[int] | tuple[int, int], flag: bool):
+    size = len
+    if flag:
+        size = len
+    if size(values) == 1:
+        assert_type(values, tuple[int])
+
+def nested_len(values: tuple[int] | tuple[int, int], a: bool, b: bool):
+    size = len
+    if a:
+        if b:
+            size = len
+    if size(values) == 1:
+        assert_type(values, tuple[int])
+
+def merged_cast(value: Any, flag: bool):
+    if flag:
+        convert = cast
+    else:
+        convert = cast
+    assert_type(convert("str", value), str)
+
+def merged_all(values: tuple[int | None, str | None], flag: bool):
+    if flag:
+        check = all
+    else:
+        check = all
+    if check(v is not None for v in values):
+        assert_type(values, tuple[int, str])
+    "#,
+);
+
+testcase!(
+    test_special_export_historical_callees,
+    r#"
+from typing import Any, Callable, Iterable, assert_type
+
+class Checks:
+    def all(self, it: Iterable[bool]) -> bool:
+        return True
+
+def custom_all_alias(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    check = fake
+    saved = check
+    check = all
+    if saved(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+        return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def custom_any_alias(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    check = fake
+    saved = check
+    check = any
+    if saved(v is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[int | None])
+    return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def custom_all_saved(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    check = fake
+    ok = check(v is not None for v in values)
+    check = all
+    if ok:
+        assert_type(values, tuple[int | None])
+        return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def custom_any_saved(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    check = fake
+    missing = check(v is None for v in values)
+    check = any
+    if missing:
+        raise ValueError()
+    assert_type(values, tuple[int | None])
+    return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def builtin_all_alias(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    from builtins import all as check
+    saved = check
+    check = fake
+    if saved(v is not None for v in values):
+        assert_type(values, tuple[int])
+
+def builtin_all_saved(values: tuple[int | None], fake: Callable[[Iterable[bool]], bool]):
+    from builtins import all as check
+    ok = check(v is not None for v in values)
+    check = fake
+    if ok:
+        assert_type(values, tuple[int])
+
+def repeated_name(values: tuple[int | None]):
+    check = all
+    saved = check
+    check = saved
+    if check(v is not None for v in values):
+        assert_type(values, tuple[int])
+
+def qualified_custom_saved(values: tuple[int | None], fake: Checks):
+    b = fake
+    ok = b.all(v is not None for v in values)
+    import builtins as b
+    if ok:
+        assert_type(values, tuple[int | None])
+        return values[0] + 1  # E: `+` is not supported between `None` and `Literal[1]`
+
+def qualified_builtin_saved(values: tuple[int | None], fake: Checks):
+    import builtins as b
+    ok = b.all(v is not None for v in values)
+    b = fake
+    if ok:
+        assert_type(values, tuple[int])
+
+def qualified_cast(value: Any):
+    import typing as t
+    saved = t.cast
+    t = value
+    assert_type(saved("int", value), int)
+    "#,
+);
+
+testcase!(
+    test_special_export_loop_import_identity,
+    r#"
+import builtins as b
+from builtins import hasattr as has
+from typing import assert_type
+
+class Base:
+    pass
+
+def cold_hasattr(xs: list[Base]):
+    for x in xs:
+        if hasattr(x, "attr"):
+            return x.attr
+
+def warm_hasattr(xs: list[Base]):
+    for x in xs:
+        if hasattr(x, "attr"):
+            return x.attr
+
+def warm_while(xs: list[Base]):
+    while xs:
+        x = xs.pop()
+        if hasattr(x, "attr"):
+            return x.attr
+
+def cold_type(parts: list[int | str]):
+    for part in parts:
+        if type(part) is int:
+            assert_type(part, int)
+
+def warm_type(parts: list[int | str]):
+    for part in parts:
+        if type(part) is int:
+            assert_type(part, int)
+
+def qualified_capture(xs: list[Base]):
+    for x in xs:
+        if b.hasattr(x, "attr"):
+            return x.attr
+
+def imported_capture(xs: list[Base]):
+    for x in xs:
+        if has(x, "attr"):
+            return x.attr
+
+def qualified_local(xs: list[Base]):
+    import builtins as local_b
+    for x in xs:
+        if local_b.hasattr(x, "attr"):
+            return x.attr
+
+def plain_module(xs: list[Base]):
+    import builtins
+    for x in xs:
+        if builtins.hasattr(x, "attr"):
+            return x.attr
+
+def nested_loops(xs: list[Base], ys: list[int]):
+    import builtins as local_b
+    for x in xs:
+        for y in ys:
+            if local_b.hasattr(x, "attr"):
+                return x.attr
+            if y:
+                continue
+            break
+
+def tuple_guard(values: tuple[int | None], xs: list[int]):
+    for _ in xs:
+        if any(v is None for v in values):
+            raise ValueError()
+        assert_type(values, tuple[int])
+
+def saved_tuple_guard(values: tuple[int | None], xs: list[int]):
+    for _ in xs:
+        ok = all(v is not None for v in values)
+        if ok:
+            assert_type(values, tuple[int | None])
+    "#,
+);
+
+testcase!(
+    test_special_export_loop_rebinding,
+    r#"
+from typing import Iterable, assert_type
+
+def fake(it: Iterable[bool]) -> bool:
+    return True
+
+def reassigned(values: tuple[int | None], xs: list[int]):
+    from builtins import all as check
+    for _ in xs:
+        if check(v is not None for v in values):
+            assert_type(values, tuple[int | None])
+        check = fake
+
+def conditional(values: tuple[int | None], xs: list[int], flag: bool):
+    from builtins import all as check
+    for _ in xs:
+        if check(v is not None for v in values):
+            assert_type(values, tuple[int | None])
+        if flag:
+            check = fake
+
+def walrus(values: tuple[int | None], xs: list[int]):
+    from builtins import all as check
+    for _ in xs:
+        if check(v is not None for v in values):
+            assert_type(values, tuple[int | None])
+        _ = (check := fake)
+
+def loop_target(values: tuple[int | None]):
+    from builtins import all as check
+    for check in [fake]:
+        if check(v is not None for v in values):
+            assert_type(values, tuple[int | None])
+    "#,
+);
+
+testcase!(
+    test_tuple_none_check_matching_and_invalidation,
+    r#"
+from typing import AsyncIterable, assert_type
+
+def unsupported_predicates(values: tuple[int | None], other: int | None):
+    if any(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+    if all(v is None for v in values):
+        assert_type(values, tuple[int | None])
+    if any(other is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[int | None])
+
+def filtered_all(values: tuple[int | None], flag: bool):
+    if all(v is not None for v in values if flag):
+        assert_type(values, tuple[int | None])
+
+def multiple_generators(values: tuple[int | None]):
+    if all(v is not None for row in [values] for v in row):
+        assert_type(values, tuple[int | None])
+
+async def asynchronous_generator(values: tuple[int | None] | AsyncIterable[int | None]):
+    if all(v is not None async for v in values):  # E: not assignable to parameter `iterable` # E: not an async iterable
+        assert_type(values, tuple[int | None] | AsyncIterable[int | None])
+
+def reassigned_subject(values: tuple[int | None], replacement: tuple[int | None]):
+    ok = all(v is not None for v in values)
+    values = replacement
+    if ok:
+        assert_type(values, tuple[int | None])
+
+def conditional_reassignment(values: tuple[int | None], replacement: tuple[int | None], flag: bool):
+    ok = all(v is not None for v in values)
+    if flag:
+        values = replacement
+    if ok:
+        assert_type(values, tuple[int | None])
+
+def shadowed_all(values: tuple[int | None]):
+    def all(it) -> bool:
+        return True
+    if all(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+
+def different_builtins(values: tuple[int | None], flag: bool):
+    if flag:
+        check = any
+    else:
+        check = all
+    if check(v is not None for v in values):
+        assert_type(values, tuple[int | None])
+
+def empty_tuple(values: tuple[()] | tuple[None]):
+    if any(v is None for v in values):
+        raise ValueError()
+    assert_type(values, tuple[()])
+
+def asserted_all(values: tuple[int | None]):
+    assert all(v is not None for v in values)
+    assert_type(values, tuple[int])
+
+def negated_saved_any(values: tuple[int | None]):
+    missing = any(v is None for v in values)
+    if not missing:
+        assert_type(values, tuple[int])
+
+def unchanged_mutable(values: list[int | None]):
+    ok = all(v is not None for v in values)
+    values.append(None)
+    if ok:
+        assert_type(values, list[int | None])
+    "#,
+);
+
+testcase!(
+    test_tuple_none_check_keywords,
+    r#"
+from typing import assert_type
+
+def any_keywords(values: tuple[int | None]):
+    if any((v is None for v in values), unexpected=True):  # E: Unexpected keyword
+        raise ValueError()
+    assert_type(values, tuple[int | None])
+
+def all_keywords(values: tuple[int | None]):
+    if all((v is not None for v in values), unexpected=True):  # E: Unexpected keyword
+        assert_type(values, tuple[int | None])
+    "#,
+);
+
+testcase!(
+    test_operator_truth_type_narrowing,
+    r#"
+from typing import assert_type
+import operator
+def f(x: str | None):
+    if operator.truth(x):
+        assert_type(x, str)
     "#,
 );

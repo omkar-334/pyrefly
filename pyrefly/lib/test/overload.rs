@@ -11,6 +11,589 @@ use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
+    test_overload_error_keeps_non_lambda_input_types,
+    r#"
+from typing import overload
+
+@overload
+def consume(items: list[str], *, label: int) -> None: ...
+@overload
+def consume(items: list[bytes], *, label: str) -> None: ...
+def consume(items, *, label): ...
+
+consume([], label=None)  # E: called with arguments: (list[@_], label=None)
+consume([1], label=None)  # E: called with arguments: (list[int], label=None)
+consume({"value": 1}, label=None)  # E: called with arguments: (dict[str, int], label=None)
+consume(list[int](), label=None)  # E: called with arguments: (list[int], label=None)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_constructor_details,
+    r#"
+from missing_backend import Array, Other  # E: Cannot find module `missing_backend`
+
+class Model:
+    def __new__(cls, array: Array, other: Other) -> "Model":
+        return super().__new__(cls)
+
+    def __init__(self, array: Array, other: Other) -> None:
+        pass
+
+def construct(array: Array, other: Other) -> Model:
+    return Model(array, other)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_overload,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def transform(x: Array[int]) -> Array[str]: ...
+@overload
+def transform(x: int) -> str: ...
+def transform(x: Any) -> Any: ...
+
+assert_type(transform(1), str)
+"#,
+);
+
+// Return-only recovery does not affect the input contract used for overload preference.
+testcase!(
+    test_signature_unresolved_import_return_only,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def transform(x: int) -> Array: ...
+@overload
+def transform(x: int) -> str: ...
+def transform(x: Any) -> Any: ...
+
+assert_type(transform(1), Any)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_call,
+    r#"
+from typing import Any, assert_type
+from missing_backend import Array, Other  # E: Cannot find module `missing_backend`
+import another_missing_backend as backend  # E: Cannot find module `another_missing_backend`
+
+def transform(x: Array, y: Other) -> backend.Array[int]:
+    return x
+
+assert_type(transform(1, 2), Any)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_nested,
+    r#"
+from typing import Any, Callable, assert_type
+from missing_backend import Array, Other  # E: Cannot find module `missing_backend`
+
+def transform(
+    x: list[Array], callback: Callable[[Other], Array]
+) -> list[Array]:
+    return x
+
+assert_type(transform([], lambda x: x), list[Any])
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_alias,
+    r#"
+from typing import Any, assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+Alias = Array[int]
+def transform(x: Alias) -> Alias:
+    return x
+
+assert_type(transform(1), Any)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_controls,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def explicit_any(x: Any) -> Any: ...
+@overload
+def explicit_any(x: int) -> str: ...
+def explicit_any(x: Any) -> Any: ...
+assert_type(explicit_any(1), Any)
+
+def other_error(x: Undefined) -> Undefined:  # E: Could not find name `Undefined`  # E: Could not find name `Undefined`
+    return x
+assert_type(other_error(1), Any)
+
+# A missing argument is not a missing type in the declared signature.
+def identity[T](x: T) -> T:
+    return x
+assert_type(identity(Array()), Any)
+
+# Missing-import recovery remains gradual for ordinary assignments.
+x: Array = 1
+s: str = x
+x = s
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_missing_export,
+    TestEnv::one("backend", ""),
+    r#"
+from typing import Any, assert_type, overload
+from backend import Array  # E: Could not import `Array` from `backend`
+
+@overload
+def transform(x: Array) -> Any: ...
+@overload
+def transform(x: int) -> str: ...
+def transform(x: Any) -> Any: ...
+assert_type(transform(1), str)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_contextual_return,
+    r#"
+from typing import assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def transform[T](x: Array) -> list[T]:
+    raise RuntimeError
+
+result: list[str] = transform(1)
+assert_type(result, list[str])
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_operator,
+    r#"
+from typing import assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+class Left:
+    def __add__(self, other: Array) -> str:
+        return "left"
+
+class Right:
+    def __radd__(self, other: object) -> int:
+        return 0
+
+assert_type(Left() + Right(), str)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_generic_class,
+    r#"
+from typing import Any, Callable, assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def identity[**P, R](f: Callable[P, R]) -> Callable[P, R]:
+    return f
+
+class Box[T]:
+    @identity
+    def get(self) -> T:
+        raise RuntimeError
+
+def exercise(box: Box[Array], values: list[Array]) -> None:
+    # Receiver substitution does not make these defined generic contracts unavailable.
+    assert_type(box.get(), Any)
+    values.append(1)
+    assert_type(values.pop(), Any)
+    assert_type(values[0], Any)
+    assert_type(values + [1], list[Any])
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_dataclass,
+    r#"
+from dataclasses import dataclass
+from typing import assert_type
+from missing_backend import Array, Other  # E: Cannot find module `missing_backend`
+
+@dataclass
+class Model:
+    array: Array
+    other: Other
+
+assert_type(Model(1, 2), Model)
+
+@dataclass
+class GenericModel[T]:
+    value: T
+
+def exercise(model: type[GenericModel[Array]]) -> None:
+    assert_type(model(1), GenericModel[Array])
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_all_overloads,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array, Other  # E: Cannot find module `missing_backend`
+
+@overload
+def transform(x: Array) -> int: ...
+@overload
+def transform(x: Other, y: Other) -> str: ...
+def transform(x: Any, y: Any = None) -> Any: ...
+
+assert_type(transform(1), int)
+assert_type(transform(1, 2), str)
+
+@overload
+def ambiguous(x: Array) -> int: ...
+@overload
+def ambiguous(x: Other) -> str: ...
+def ambiguous(x: Any) -> Any: ...
+
+assert_type(ambiguous(1), int)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_callable_alias,
+    r#"
+from typing import Any, Callable, assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def exercise(transform: Callable[[Array], Array]) -> None:
+    assert_type(transform(1), Any)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_usable_union,
+    r#"
+from typing import Any, Literal, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def repeat(value: int | Array, *, eager: Literal[True]) -> list[int]: ...
+@overload
+def repeat(value: int | Array, *, eager: Literal[False] = False) -> tuple[int, ...]: ...
+def repeat(value: Any, *, eager: bool = False) -> Any: ...
+
+assert_type(repeat(7, eager=True), list[int])
+assert_type(repeat(7), tuple[int, ...])
+
+def scalar(value: int | Array) -> int:
+    return 0
+
+assert_type(scalar(7), int)
+assert_type(scalar("bad"), int)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_optional_input,
+    r#"
+from typing import assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def optional(value: int, extra: Array | None = None) -> int:
+    return value
+
+assert_type(optional(7), int)
+assert_type(optional(7, None), int)
+assert_type(optional(7, object()), int)
+extra = object()
+assert_type(optional(7, extra), int)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_argument_errors,
+    r#"
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def mixed(value: int | Array, count: int) -> str:
+    return "result"
+
+mixed(7, "bad")  # E: Argument
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_callable_input,
+    r#"
+from typing import Callable, assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def consume(callback: Callable[[], int | Array]) -> int:
+    return 0
+
+def callback() -> int:
+    return 7
+
+assert_type(consume(callback), int)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_any_argument,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def choose(value: Array) -> str: ...
+@overload
+def choose(value: int) -> bool: ...
+def choose(value: Any) -> Any: ...
+
+def exercise(value: Any) -> None:
+    assert_type(choose(value), str)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_bound_input,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def choose[T: int](value: list[T] | Array) -> str: ...
+@overload
+def choose(value: list[str]) -> bool: ...
+def choose(value: Any) -> Any: ...
+
+values: list[str] = ["bad"]
+assert_type(choose(values), bool)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_lambda_context,
+    r#"
+from typing import Any, Callable, assert_type
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def consume(callback: Callable[[Array], int]) -> int:
+    return 0
+
+consume(lambda value: assert_type(value, Any) or 0)
+"#,
+);
+
+testcase!(
+    test_signature_unresolved_import_contextual_binding,
+    TestEnv::new().enable_implicit_any_lambda_error(),
+    r#"
+from typing import Callable
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+def use(callback: Callable[[int], int], extra: Array | None = None) -> None:
+    pass
+
+def exercise(flag: bool) -> None:
+    use((lambda value: value) if flag else (lambda value: value))
+"#,
+);
+
+// Reproductions from https://github.com/pyrefly-org/pyrefly/issues/5634.
+testcase!(
+    test_missing_import_overload_fallback,
+    r#"
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar, assert_type, overload
+from missing_backend import Tensor, Order, foo  # E: Cannot find module `missing_backend`
+
+@overload
+def compare(a: Tensor, kind: Literal["equal"], b: Tensor) -> bool: ...
+@overload
+def compare(a: Tensor, kind: str, b: Tensor) -> Tensor: ...
+def compare(a: Tensor, kind: str, b: Tensor) -> bool | Tensor:
+    return a == b
+
+def exercise(x: Tensor, y: Tensor) -> None:
+    assert_type(compare(x, "equal", y), bool)
+    compare(x, 1, y)  # E: No matching overload found
+
+def plain(a: int, order: Order = "K") -> int:
+    return a
+
+@overload
+def ones_like(a: int, order: Order = "K") -> int: ...
+@overload
+def ones_like(a: str, order: Order = "K") -> str: ...
+def ones_like(a: int | str, order: Order = "K") -> int | str:
+    return a
+
+assert_type(plain(1), int)
+assert_type(ones_like(1), int)
+assert_type(ones_like("x"), str)
+
+R = TypeVar("R")
+def ident(x: R) -> Callable[[R], R]:
+    raise RuntimeError
+
+assert_type(ident(foo)(1), Any)
+"#,
+);
+
+testcase!(
+    test_missing_import_overload_order,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def missing_first(value: Array, other: Any) -> Array: ...
+@overload
+def missing_first(value: int, other: Any) -> str: ...
+def missing_first(value: Any, other: Any) -> Any: ...
+
+@overload
+def known_first(value: int, other: Any) -> str: ...
+@overload
+def known_first(value: Array, other: Any) -> Array: ...
+def known_first(value: Any, other: Any) -> Any: ...
+
+def exercise(other: Any) -> None:
+    assert_type(missing_first(1, other), str)
+    assert_type(known_first(1, other), str)
+"#,
+);
+
+testcase!(
+    test_missing_import_overload_gradual_argument,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def alpha(cutoff: float) -> float: ...
+@overload
+def alpha(cutoff: Array) -> Array: ...
+def alpha(cutoff: Any) -> Any:
+    return cutoff
+
+def exercise(value: Any) -> None:
+    assert_type(alpha(value), Any)
+    assert_type(alpha(cutoff=value), Any)
+    assert_type(alpha(1.0), float)
+
+# Unannotated arguments must retain the same gradual behavior.
+def unannotated(value) -> None:
+    alpha(value)[:, None]
+"#,
+);
+
+testcase!(
+    test_missing_import_overload_gradual_argument_spec,
+    TestEnv::new().enable_spec_compliant_overloads(),
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array  # E: Cannot find module `missing_backend`
+
+@overload
+def alpha(cutoff: Array) -> Array: ...
+@overload
+def alpha(cutoff: float) -> float: ...
+def alpha(cutoff: Any) -> Any:
+    return cutoff
+
+def exercise(value: Any) -> None:
+    assert_type(alpha(value), Any)
+    assert_type(alpha(cutoff=value), Any)
+    assert_type(alpha(1.0), float)
+"#,
+);
+
+testcase!(
+    test_missing_import_return_only_fallback,
+    r#"
+from typing import Any, Literal, TypedDict, assert_type, overload
+from missing_backend import Frame  # E: Cannot find module `missing_backend`
+
+class Row(TypedDict):
+    frame: Frame
+
+class OptionalRow(TypedDict, total=False):
+    frame: Frame
+
+@overload
+def to(value: int, backend: Literal["torch"]) -> Frame: ...
+@overload
+def to(value: int, backend: str) -> int: ...
+def to(value: int, backend: str) -> Any:
+    raise RuntimeError
+
+def exercise(row: Row, optional: OptionalRow) -> None:
+    assert_type(row.get("frame"), Any)
+    assert_type(optional.get("frame"), Any | None)
+    row.get("frame").head()
+    assert_type(to(1, "torch"), Any)
+    to(1, "torch").cpu()
+"#,
+);
+
+testcase!(
+    test_missing_import_input_preference_boundary,
+    r#"
+from typing import Any, assert_type, overload
+from missing_backend import Array, Device  # E: Cannot find module `missing_backend`
+
+@overload
+def known_arm(value: int | Array) -> list[int]: ...
+@overload
+def known_arm(value: object) -> object: ...
+def known_arm(value: Any) -> Any:
+    raise RuntimeError
+
+@overload
+def omitted(value: int, device: Device | None = None) -> list[int]: ...
+@overload
+def omitted(value: object) -> object: ...
+def omitted(value: Any, device: Any = None) -> Any:
+    raise RuntimeError
+
+# Input-wide preference includes known union arms and omitted optional annotations.
+assert_type(known_arm(7), object)
+assert_type(omitted(7), object)
+"#,
+);
+
+testcase!(
+    test_overload_expansion_keeps_lambda_context,
+    TestEnv::new().enable_implicit_any_lambda_error(),
+    r#"
+from typing import Callable, overload, assert_type
+
+@overload
+def f(callback: Callable[[int], None], value: int) -> int: ...
+@overload
+def f(callback: Callable[[str], None], value: str) -> str: ...
+def f(callback, value) -> int | str: ...
+
+def g(value: int | str) -> None:
+    assert_type(f(lambda arg: None, value), int | str)
+    assert_type(f(value=value, callback=lambda arg: None), int | str)
+"#,
+);
+
+testcase!(
     test_py,
     r#"
 from typing import overload, assert_type
@@ -166,7 +749,7 @@ def body_docstring_then_pass(x: int | str) -> int | str:
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2867
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2867
 testcase!(
     test_urlunparse_prefers_string_overload_for_parse_result,
     r#"
@@ -270,17 +853,34 @@ from typing import assert_type, overload
 
 class A:
     @overload
-    def B(self, x: int) -> B: ...
+    def B(self, x: int) -> B: ...  # E: `B` is uninitialized
     @overload
-    def B(self, x: str) -> B: ...
+    def B(self, x: str) -> B: ...  # E: Expected a type form, got instance of `(self: Self@A, x: int) -> B`
     def B(self, x):
         return B()
 
 class B:
     x: int
+    "#,
+);
 
-assert_type(A().B(0).x, int)
-assert_type(A().B("1").x, int)
+// With postponed annotations, every `-> B` refers to the method `B`, not the class.
+testcase!(
+    test_overload_method_name_matches_class_postponed,
+    r#"
+from __future__ import annotations
+from typing import assert_type, overload
+
+class A:
+    @overload
+    def B(self, x: int) -> B: ...  # E: Expected a type form, got class attribute `B` of type `Overload[
+    @overload
+    def B(self, x: str) -> B: ...  # E: Expected a type form, got instance of `(self: Self@A, x: int) -> B`
+    def B(self, x):
+        return B()
+
+class B:
+    x: int
     "#,
 );
 
@@ -827,7 +1427,7 @@ testcase!(
 from typing import Callable, overload
 class defaulty[K, V]:
     @overload
-    def __init__(self: defaulty[str, V], **kwargs: V) -> None: ... # E: `__init__` method self type cannot reference class type parameter `V`
+    def __init__(self: "defaulty[str, V]", **kwargs: V) -> None: ... # E: `__init__` method self type cannot reference class type parameter `V`
     @overload
     def __init__(self, default_factory: Callable[[], V] | None, /) -> None: ...
     def __init__(self, *args, **kwargs) -> None:
@@ -1067,7 +1667,8 @@ assert_type(astream(diff=False), AsyncIterator[FullState])
 testcase!(
     test_overloaded_async_iterator_coroutine_factory,
     r#"
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator
+from types import CoroutineType
 from typing import Any, assert_type, overload
 
 async def stream[T](value: T) -> AsyncIterator[T]:
@@ -1084,7 +1685,7 @@ def factory(value: int | str) -> Any:
     return make_stream(value)
 
 async def check() -> None:
-    result = assert_type(factory(1), Coroutine[Any, Any, AsyncIterator[int]])
+    result = assert_type(factory(1), CoroutineType[Any, Any, AsyncIterator[int]])
     assert_type(await result, AsyncIterator[int])
     assert_type(await factory("value"), AsyncIterator[str])
     "#,
@@ -1119,7 +1720,8 @@ async def check() -> None:
 testcase!(
     test_overloaded_async_iterator_inconsistent_impl,
     r#"
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator
+from types import CoroutineType
 from typing import Any, Protocol, assert_type, overload
 
 class StreamFactory(Protocol):
@@ -1136,10 +1738,10 @@ async def stream(value: int | str) -> AsyncIterator[int | str]:
     yield value
 
 async def check(factory: StreamFactory) -> None:
-    result = assert_type(stream(1), Coroutine[Any, Any, AsyncIterator[int]])
+    result = assert_type(stream(1), CoroutineType[Any, Any, AsyncIterator[int]])
     assert_type(await result, AsyncIterator[int])
     assert_type(await stream("value"), AsyncIterator[str])
-    result_from_protocol = assert_type(factory.stream(1), Coroutine[Any, Any, AsyncIterator[int]])
+    result_from_protocol = assert_type(factory.stream(1), CoroutineType[Any, Any, AsyncIterator[int]])
     assert_type(await result_from_protocol, AsyncIterator[int])
     assert_type(await factory.stream("value"), AsyncIterator[str])
     "#,
@@ -1366,6 +1968,47 @@ def f(x: E) -> str:
 def g(x: E):
     assert_type(f(x), Literal['X', 'Y'])
     "#,
+);
+
+testcase!(
+    test_do_not_expand_flag_arguments,
+    r#"
+from enum import Flag, IntFlag
+from typing import Literal, assert_type, overload
+
+class BaseFlag(Flag):
+    pass
+
+class Bits(BaseFlag):
+    A = 1
+    B = 2
+
+class IntBits(IntFlag):
+    A = 1
+    B = 2
+
+@overload
+def choose(value: Literal[Bits.A]) -> Literal["A"]: ...
+@overload
+def choose(value: Literal[Bits.B]) -> Literal["B"]: ...
+def choose(value: Bits) -> str:
+    return value.name or ""
+
+@overload
+def choose_int(value: Literal[IntBits.A]) -> Literal["A"]: ...
+@overload
+def choose_int(value: Literal[IntBits.B]) -> Literal["B"]: ...
+def choose_int(value: IntBits) -> str:
+    return value.name or ""
+
+def check(value: Bits, int_value: IntBits) -> None:
+    choose(value)  # E: No matching overload found for function `choose`
+    choose_int(int_value)  # E: No matching overload found for function `choose_int`
+
+def check_members(value: Literal[Bits.A, Bits.B], int_value: Literal[IntBits.A, IntBits.B]) -> None:
+    assert_type(choose(value), Literal["A", "B"])
+    assert_type(choose_int(int_value), Literal["A", "B"])
+"#,
 );
 
 testcase!(
@@ -1839,6 +2482,40 @@ g(x=1, y="hello")  # E: No matching overload found for function `g` called with 
     "#,
 );
 
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5074
+testcase!(
+    test_overload_error_shows_lambda_argument_types,
+    r#"
+from typing import Callable, overload
+
+class Key:
+    # Returning `object` keeps `Key` from satisfying `SupportsRichComparison`.
+    def __lt__(self, other: object) -> object:
+        return object()
+
+def sort_values(values: list[Key]) -> None:
+    values.sort(key=lambda value: value)  # E: No matching overload found for function `list.sort` called with arguments: (key=(value: Key) -> Key)
+
+class C:
+    @overload
+    def m(self, callback: Callable[[int], int], y: int) -> None: ...
+    @overload
+    def m(self, callback: Callable[[str], str], y: str) -> None: ...
+    def m(self, callback, y): ...
+
+# The lambda returns `None`, so like the one above it fails its check against the closest overload.
+C().m(lambda v: None, 1.5)  # E: No matching overload found for function `C.m` called with arguments: ((v: int) -> None, float)
+
+@overload
+def va(*args: Callable[[int], int]) -> None: ...
+@overload
+def va(*args: Callable[[str], str]) -> None: ...
+def va(*args): ...
+
+va(lambda v: None)  # E: No matching overload found for function `va` called with arguments: ((v: int) -> None)
+    "#,
+);
+
 testcase!(
     test_overload_error_shows_call_error,
     r#"
@@ -1851,6 +2528,39 @@ def f(x: str) -> str: ...
 def f(x): return x
 
 f(3.14)  # E: `float` is not assignable to parameter `x` with type `int`
+    "#,
+);
+
+// Regression test for https://github.com/facebook/pyrefly/issues/5217
+testcase!(
+    test_overload_error_bad_self_argument,
+    r#"
+from typing import assert_type, overload
+
+class A:
+    @overload
+    def meth(self, a: int) -> int: ...
+    @overload
+    def meth(self, a: str) -> str: ...
+    def meth(self, a: int | str) -> int | str: ...
+
+class B:
+    meth = A.meth
+
+class C[T]:
+    @overload
+    def f(self: "C[int]", x: int) -> int: ...
+    @overload
+    def f(self: "C[str]", x: str) -> str: ...
+    def f(self, x: int | str) -> int | str: ...
+
+def test(b: B, c: C[str], d: C[bytes]):
+    # No overload accepts `b`, so it is reported once, and the arguments are still matched.
+    assert_type(b.meth(1), int)  # E: Argument `B` is not assignable to parameter `self` with type `A` in function `A.meth`
+    b.meth(1.5)  # E: Argument `B` is not assignable to parameter `self`  # E: No matching overload found for function `A.meth` called with arguments: (float)
+    # Only the overload whose `self` accepts `c` is matched.
+    c.f(1)  # E: Argument `Literal[1]` is not assignable to parameter `x` with type `str`
+    d.f(1)  # E: Argument `C[bytes]` is not assignable to parameter `self` with type `C[int]`
     "#,
 );
 
@@ -2056,7 +2766,7 @@ def demo_variadic(s: tuple[int, ...]):
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2600.
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2600.
 testcase!(
     test_materialization_does_not_leak_into_partial_contained,
     r#"
@@ -2097,7 +2807,7 @@ def test(x: A[None], y: A[Any]) -> None:
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/2043
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/2043
 testcase!(
     test_overload_paramspec_unify_with_ellipsis_callable,
     r#"
@@ -2333,7 +3043,7 @@ assert_type(f(x), Any)
     "#,
 );
 
-// Regression test for https://github.com/facebook/pyrefly/issues/3161
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/3161
 testcase!(
     test_overload_unpacked_tuple_varargs,
     r#"
@@ -2692,9 +3402,9 @@ class Pandas: ...
 
 class D:
     @overload
-    def __get__(self, instance: Frame[Any], owner: type[Frame[Pandas]]) -> int: ...
+    def __get__(self, instance: "Frame[Any]", owner: "type[Frame[Pandas]]") -> int: ...
     @overload
-    def __get__(self, instance: object, owner: type[Frame[Pandas]]) -> str: ...
+    def __get__(self, instance: object, owner: "type[Frame[Pandas]]") -> str: ...
     def __get__(self, instance: Any, owner: Any) -> Any: ...
 
 class Frame[T]:
@@ -2720,9 +3430,9 @@ def apply[A, B](f: Callable[[A], B], y: A) -> B: ...
 
 class C[T]:
     @overload
-    def __call__(self: C[int], other: int) -> C[int]: ...
+    def __call__(self: "C[int]", other: int) -> "C[int]": ...
     @overload
-    def __call__(self: C[float], other: float) -> C[float]: ...
+    def __call__(self: "C[float]", other: float) -> "C[float]": ...
     def __call__(self, other: object) -> object: ...
     def radd[X, Y](self: CallP[X, Y], other: X) -> Y: ...
 
@@ -2750,12 +3460,12 @@ class D[T]:
     @overload
     def m(self, other: int) -> str: ...
     @overload
-    def m(self: D[str], other: float) -> Never: ...
+    def m(self: "D[str]", other: float) -> Never: ...
     def m(self, other: object) -> object: ...
 
 def f(d: D[Any]):
-    add(g, 1)  # E: `str` is not assignable to upper bound `int` of type variable `B`
-    add(d.m, 1)  # E: `str` is not assignable to upper bound `int` of type variable `B`
+    add(g, 1)  # E: While checking parameter `f`: `str` is not assignable to upper bound `int` of type variable `B`
+    add(d.m, 1)  # E: While checking parameter `f`: `str` is not assignable to upper bound `int` of type variable `B`
     "#,
 );
 
@@ -2770,7 +3480,7 @@ class LHS:
     @overload
     def __divmod__(self, other: RHS) -> tuple[RHS, RHS]: ...
     @overload
-    def __divmod__(self, other: object) -> tuple[LHS, LHS]: ...
+    def __divmod__(self, other: object) -> "tuple[LHS, LHS]": ...
     def __divmod__(self, other: object) -> tuple[object, object]: ...
 
 def f(lhs: LHS, rhs: RHS):
@@ -2818,12 +3528,12 @@ class D[T]:
     @overload
     def __radd__(self, other: int) -> str: ...
     @overload
-    def __radd__(self: D[str], other: float) -> Never: ...
+    def __radd__(self: "D[str]", other: float) -> Never: ...
     def __radd__(self, other: object) -> object: ...
 
 def f(c: C, d: D[Any]):
-    add(c, 1)  # E: `str` is not assignable to upper bound `int` of type variable `B`
-    add(d, 1)  # E: `str` is not assignable to upper bound `int` of type variable `B`
+    add(c, 1)  # E: While checking parameter `x`: `str` is not assignable to upper bound `int` of type variable `B`
+    add(d, 1)  # E: While checking parameter `x`: `str` is not assignable to upper bound `int` of type variable `B`
     "#,
 );
 
@@ -2844,9 +3554,9 @@ def radd[A, B](x: SupportsRAdd[A, B], y: A) -> B: ...
 
 class C[T]:
     @overload
-    def _proto_radd(self: C[int], other: int) -> C[int]: ...
+    def _proto_radd(self: "C[int]", other: int) -> "C[int]": ...
     @overload
-    def _proto_radd(self: C[float], other: float) -> C[float]: ...
+    def _proto_radd(self: "C[float]", other: float) -> "C[float]": ...
     def _proto_radd(self, other: object) -> object: ...
     def __radd__[X, Y](self: ProtoRAdd[X, Y], other: X) -> Y: ...
 
@@ -2871,7 +3581,7 @@ class LHS:
     @overload
     def __divmod__(self, other: RHS) -> tuple[RHS, RHS]: ...
     @overload
-    def __divmod__(self, other: object) -> tuple[LHS, LHS]: ...
+    def __divmod__(self, other: object) -> "tuple[LHS, LHS]": ...
     def __divmod__(self, other: object) -> tuple[object, object]: ...
 
 assert_type(my_divmod(LHS(), 1), tuple[LHS, LHS])
@@ -2939,7 +3649,7 @@ def f(box: Box[Any]) -> None:
 "#,
 );
 
-// https://github.com/facebook/pyrefly/issues/5396
+// https://github.com/pyrefly-org/pyrefly/issues/5396
 testcase!(
     test_overload_lambda_parameter_after_boolop,
     TestEnv::new().enable_unknown_attribute_access_error(),
